@@ -648,9 +648,10 @@ impl NubiClient {
     /// Open (or find) the thread on message `index` of `room_id` and return
     /// its room id. The engine answers the existing thread when there is one.
     pub async fn open_thread(&self, room_id: &str, index: u64) -> anyhow::Result<String> {
+        // The thread's room meta, flattened: its id is `id`.
         #[derive(serde::Deserialize)]
         struct Thread {
-            room_id: Option<String>,
+            id: Option<String>,
         }
         let resp = self
             .client
@@ -675,7 +676,8 @@ impl NubiClient {
             );
         }
         let t: Thread = resp.json().await?;
-        Ok(t.room_id
+        Ok(t.id
+            .filter(|id| !id.is_empty())
             .unwrap_or_else(|| format!("thread.{}.{}", room_id, index)))
     }
 
