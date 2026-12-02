@@ -42,6 +42,10 @@ pub struct MockState {
     /// Statuses to answer the next posts with, in order, before accepting
     /// one. A 429 comes with `Retry-After: 0`.
     pub post_failures: Vec<u16>,
+    /// Every thread opened: (room, message index).
+    pub threads_opened: Vec<(String, u64)>,
+    /// Statuses to answer the next thread opens with, before opening one.
+    pub thread_failures: Vec<u16>,
     /// Every post attempt: (room, message_id), refused ones included.
     pub post_attempts: Vec<(String, String)>,
     /// Statuses to answer the next `GET /v1/me` with, before answering it.
@@ -81,6 +85,10 @@ impl MockEngine {
             .route(
                 "/v1/spaces/{space}/rooms/{room}/messages",
                 post(post_message).get(history),
+            )
+            .route(
+                "/v1/spaces/{space}/rooms/{room}/messages/{index}/thread",
+                post(open_thread),
             )
             .route("/v1/spaces/{space}/rooms/{room}/typing", post(typing))
             .route("/v1/spaces/{space}/rooms/{room}/offset", post(offset))
@@ -184,6 +192,19 @@ async fn post_message(
     }
     s.posts.push((room, body));
     (StatusCode::CREATED, Json(json!({"global_index": 1}))).into_response()
+}
+
+async fn open_thread(
+    State(s): Shared,
+    Path((_space, room, index)): Path<(String, String, u64)>,
+) -> Response {
+    let mut s = s.lock().unwrap();
+    if !s.thread_failures.is_empty() {
+        let status = StatusCode::from_u16(s.thread_failures.remove(0)).unwrap();
+        return (status, "nope").into_response();
+    }
+    s.threads_opened.push((room.clone(), index));
+    Json(json!({"room_id": format!("thread.{room}.{index}")})).into_response()
 }
 
 async fn me(State(s): Shared) -> Response {

@@ -140,6 +140,11 @@ pub struct AgentConfig {
     /// all of them (ms). A launcher whose senders type in bursts (a support
     /// customer's three short lines) sets it higher than the default.
     pub coalesce_ms: u64,
+    /// Post the agent's own notices (a turn that failed) in a thread on the
+    /// message that started the turn, never at the top of the room. For a
+    /// launcher whose room's top level reaches someone outside nubi (a
+    /// WhatsApp customer), who must not see them.
+    pub notices_in_thread: bool,
     pub mcp_url: Option<String>,
     /// How often the typing indicator is refreshed while a turn runs; 0
     /// sets it once and leaves it.
@@ -201,6 +206,7 @@ impl Default for AgentConfig {
             answer_since_all_rooms: false,
             ignore_bots: false,
             coalesce_ms: COALESCE_WINDOW_MS,
+            notices_in_thread: false,
             mcp_url: None,
             heartbeat_interval_secs: 5,
             llm_base_url: None,
@@ -2359,6 +2365,24 @@ impl Shared {
         }
     }
 
+    /// Where the agent's own notice about the turn on message `index` goes:
+    /// the room itself, or with `notices_in_thread` the thread on that
+    /// message (a thread room stays where it is). When the thread can't be
+    /// opened the notice still goes to the thread's id, which fails rather
+    /// than falling back to the top of the room.
+    async fn notice_room(&self, room_id: &str, index: u64) -> String {
+        if !self.config.notices_in_thread || room_id.starts_with("thread.") {
+            return room_id.to_string();
+        }
+        match self.nubi.open_thread(room_id, index).await {
+            Ok(thread) => thread,
+            Err(e) => {
+                eprintln!("[nubi-agent] {}", e);
+                format!("thread.{}.{}", room_id, index)
+            }
+        }
+    }
+
     /// One turn: run the harness for every pending message in the room, post
     /// what it says, and tell the room when that could not be done.
     #[tracing::instrument(name = "agent.turn", skip_all, fields(room = %room_id, harness = ?self.config.harness))]
@@ -2553,10 +2577,11 @@ impl Shared {
                     "Couldn't finish that one ({}). Try again or ping me.",
                     short(&cause, 160)
                 );
+                let notice_room = self.notice_room(room_id, newest.index).await;
                 if let Err(e) = self
                     .nubi
                     .post(
-                        room_id,
+                        &notice_room,
                         Outgoing {
                             text: &apology,
                             ..Default::default()
@@ -3700,6 +3725,72 @@ mod tests {
         assert_eq!(engine.state().posts.len(), 1, "nothing more was posted");
         let journal = agent.shared.journal_tail("general");
         assert!(journal.last().unwrap().contains("answered via tools"));
+    }
+
+    #[tokio::test]
+    async fn notices_in_thread_keep_a_failure_off_the_top_of_the_room() {
+        let engine = MockEngine::start(MockState::default()).await;
+        let config = AgentConfig {
+            notices_in_thread: true,
+            ..AgentConfig::default()
+        };
+        let (agent, fake) = agent(&engine, config).await;
+        fake.error_runs.store(100, Ordering::SeqCst);
+
+        // A failed turn in a room: the notice goes to the thread on the
+        // message that started it, nothing to the room itself.
+        agent
+            .shared
+            .reply("wa-room", &[trigger_at(4, "wa-0123456789abcdef", "halo")])
+            .await
+            .unwrap();
+        {
+            let st = engine.state();
+            assert_eq!(st.threads_opened, vec![("wa-room".to_string(), 4)]);
+            assert_eq!(st.posts.len(), 1);
+            assert_eq!(st.posts[0].0, "thread.wa-room.4");
+        }
+        assert!(posted_texts(&engine)[0].starts_with("Couldn't finish that one"));
+
+        // The thread can't be opened: still no post at the top of the room.
+        engine.state().thread_failures.push(500);
+        agent
+            .shared
+            .reply("wa-room", &[trigger_at(7, "wa-0123456789abcdef", "?")])
+            .await
+            .unwrap();
+        assert!(
+            engine
+                .state()
+                .post_attempts
+                .iter()
+                .all(|(room, _)| room != "wa-room"),
+            "nothing was posted to the top of the room"
+        );
+
+        // A turn in a thread stays in that thread.
+        agent
+            .shared
+            .reply(
+                "thread.wa-room.4",
+                &[trigger_at(2, "staff", "@support-bot ?")],
+            )
+            .await
+            .unwrap();
+        let st = engine.state();
+        assert_eq!(st.threads_opened.len(), 1, "no thread on a thread");
+        assert_eq!(st.posts.last().unwrap().0, "thread.wa-room.4");
+    }
+
+    #[tokio::test]
+    async fn without_notices_in_thread_a_failure_goes_to_the_room() {
+        let engine = MockEngine::start(MockState::default()).await;
+        let (agent, fake) = agent(&engine, AgentConfig::default()).await;
+        fake.error_runs.store(100, Ordering::SeqCst);
+        agent.shared.reply("general", &[trigger()]).await.unwrap();
+        let st = engine.state();
+        assert!(st.threads_opened.is_empty());
+        assert_eq!(st.posts[0].0, "general");
     }
 
     #[tokio::test]

@@ -109,6 +109,11 @@ struct Args {
     #[arg(long, env = "NUBI_COALESCE_MS", help_heading = "Tuning")]
     coalesce_ms: Option<String>,
 
+    /// Post the agent's own notices (a failed turn) in a thread on the
+    /// message that started the turn instead of at the top of the room
+    #[arg(long, env = "NUBI_NOTICES_IN_THREAD", help_heading = "Agent")]
+    notices_in_thread: bool,
+
     /// Keep one Claude Code session up per room (the default) instead of
     /// one run per message: what the agent starts in the background keeps
     /// running, and it is woken when that finishes. It answers with
@@ -480,6 +485,7 @@ async fn main() -> anyhow::Result<()> {
         answer_since_all_rooms: args.answer_since_all_rooms,
         ignore_bots: args.ignore_bots,
         coalesce_ms: nubi_agent::agent::coalesce_ms_from(args.coalesce_ms.as_deref()),
+        notices_in_thread: args.notices_in_thread,
         live_sessions: args.live_sessions && !args.no_live_sessions,
         live_max: args.live_max,
         live_idle_secs: args.live_idle_secs,
