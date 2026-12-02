@@ -104,6 +104,11 @@ struct Args {
     #[arg(long, env = "NUBI_IGNORE_BOTS", help_heading = "Agent")]
     ignore_bots: bool,
 
+    /// How long (ms) a room's burst of messages settles before one turn
+    /// answers them all; 0 to 10000, default 500. Not a number: the default
+    #[arg(long, env = "NUBI_COALESCE_MS", help_heading = "Tuning")]
+    coalesce_ms: Option<String>,
+
     /// Keep one Claude Code session up per room (the default) instead of
     /// one run per message: what the agent starts in the background keeps
     /// running, and it is woken when that finishes. It answers with
@@ -474,6 +479,7 @@ async fn main() -> anyhow::Result<()> {
         answer_since_ms: args.answer_since_ms,
         answer_since_all_rooms: args.answer_since_all_rooms,
         ignore_bots: args.ignore_bots,
+        coalesce_ms: nubi_agent::agent::coalesce_ms_from(args.coalesce_ms.as_deref()),
         live_sessions: args.live_sessions && !args.no_live_sessions,
         live_max: args.live_max,
         live_idle_secs: args.live_idle_secs,

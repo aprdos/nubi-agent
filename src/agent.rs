@@ -24,9 +24,31 @@ use crate::skills::{CompositeSkillLoader, RoomSkillLoader, Skill, SkillLoader};
 use crate::status::{State as StatusState, Status, StatusReporter};
 use crate::types::{file_kind_word, FileRef, LogEntry, MandateUpdate, SendMessage, SseData};
 
-/// How long a room's incoming burst is allowed to settle before we answer.
+/// How long a room's incoming burst is allowed to settle before we answer,
+/// unless the launcher says otherwise (`AgentConfig::coalesce_ms`).
 /// Everything that arrived by then is answered in one turn.
-const COALESCE_WINDOW_MS: u64 = 500;
+pub const COALESCE_WINDOW_MS: u64 = 500;
+
+/// The longest settle window a launcher may ask for.
+pub const MAX_COALESCE_MS: u64 = 10_000;
+
+/// The settle window from `NUBI_COALESCE_MS`: unset means the default; a
+/// value that isn't a number means the default too (with a warning, rather
+/// than refusing to start); a number past [`MAX_COALESCE_MS`] is clamped.
+pub fn coalesce_ms_from(raw: Option<&str>) -> u64 {
+    let Some(raw) = raw else {
+        return COALESCE_WINDOW_MS;
+    };
+    match raw.trim().parse::<u64>() {
+        Ok(ms) => ms.min(MAX_COALESCE_MS),
+        Err(_) => {
+            eprintln!(
+                "[nubi-agent] NUBI_COALESCE_MS={raw:?} is not a number of milliseconds; using {COALESCE_WINDOW_MS}"
+            );
+            COALESCE_WINDOW_MS
+        }
+    }
+}
 
 /// How often pending read offsets are pushed to the server.
 const OFFSET_FLUSH_SECS: u64 = 2;
@@ -114,6 +136,10 @@ pub struct AgentConfig {
     /// Leave mentions from bots (agents) unanswered; answer only people.
     /// For a launcher whose agent may be woken by people only.
     pub ignore_bots: bool,
+    /// How long a room's burst of messages settles before one turn answers
+    /// all of them (ms). A launcher whose senders type in bursts (a support
+    /// customer's three short lines) sets it higher than the default.
+    pub coalesce_ms: u64,
     pub mcp_url: Option<String>,
     /// How often the typing indicator is refreshed while a turn runs; 0
     /// sets it once and leaves it.
@@ -174,6 +200,7 @@ impl Default for AgentConfig {
             answer_since_ms: None,
             answer_since_all_rooms: false,
             ignore_bots: false,
+            coalesce_ms: COALESCE_WINDOW_MS,
             mcp_url: None,
             heartbeat_interval_secs: 5,
             llm_base_url: None,
@@ -1453,7 +1480,12 @@ impl Shared {
             return Ok(());
         }
 
-        if self.config.ignore_bots && self.sender_is_bot(&entry.sender).await {
+        // An outside person (a WhatsApp customer) has no agent card to look
+        // up, and is who a support agent is there to answer.
+        if self.config.ignore_bots
+            && !entry.is_external_person()
+            && self.sender_is_bot(&entry.sender).await
+        {
             eprintln!(
                 "[nubi-agent] {}: ignored mention from bot {}",
                 room_id, entry.sender
@@ -2270,7 +2302,7 @@ impl Shared {
     /// the others; a room and its threads take turns (see [`FamilyTurn`]).
     async fn serve_room(self: Arc<Self>, room_id: String) {
         loop {
-            tokio::time::sleep(Duration::from_millis(COALESCE_WINDOW_MS)).await;
+            tokio::time::sleep(Duration::from_millis(self.config.coalesce_ms)).await;
 
             let wait = self.buffer.lock().unwrap().rate_limit_remaining(&room_id);
             if let Some(wait) = wait {
@@ -3776,6 +3808,7 @@ mod tests {
             global_index: index,
             sender: sender.into(),
             timestamp_ms: now_ms(),
+            sender_kind: None,
             payload: crate::types::Payload {
                 payload_type: "message".into(),
                 parts: vec![crate::types::Part {
@@ -4020,6 +4053,117 @@ mod tests {
         assert_eq!(fake.runs.load(Ordering::SeqCst), 2);
         let rooms: Vec<String> = engine.state().posts.iter().map(|p| p.0.clone()).collect();
         assert!(rooms.contains(&"general".to_string()) && rooms.contains(&"docs".to_string()));
+    }
+
+    fn sse_external(
+        room: &str,
+        index: u64,
+        sender: &str,
+        kind: Option<&str>,
+        text: &str,
+    ) -> String {
+        let mut entry = serde_json::json!({
+            "global_index": index,
+            "sender": sender,
+            "timestamp_ms": now_ms(),
+            "payload": {"type": "message", "parts": [{"kind": "text", "text": text}]}
+        });
+        if let Some(kind) = kind {
+            entry["sender_kind"] = kind.into();
+            entry["sender_name"] = "Rina".into();
+        }
+        serde_json::json!({"room_id": room, "entry": entry}).to_string()
+    }
+
+    #[tokio::test]
+    async fn ignore_bots_still_answers_an_external_person() {
+        // No agent cards at all: every sender below is unknown to the engine.
+        let engine = MockEngine::start(MockState::default()).await;
+        let config = AgentConfig {
+            ignore_bots: true,
+            ..AgentConfig::default()
+        };
+        let (agent, fake) = agent(&engine, config).await;
+        let shared = &agent.shared;
+        // A `wa-` id without the engine's mark: a bot.
+        shared
+            .ingest(&sse_external(
+                "general",
+                1,
+                "wa-0123456789abcdef",
+                None,
+                "@support-bot halo",
+            ))
+            .await
+            .unwrap();
+        // The mark on an id outside the reserved pattern: a bot.
+        shared
+            .ingest(&sse_external(
+                "general",
+                2,
+                "ghost",
+                Some("external"),
+                "@support-bot halo",
+            ))
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(COALESCE_WINDOW_MS + 300)).await;
+        assert_eq!(fake.runs.load(Ordering::SeqCst), 0);
+        // Both: a customer, answered.
+        shared
+            .ingest(&sse_external(
+                "general",
+                3,
+                "wa-0123456789abcdef",
+                Some("external"),
+                "@support-bot ada stok?",
+            ))
+            .await
+            .unwrap();
+        posts_reach(&engine, 1).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(fake.runs.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn a_burst_inside_the_coalesce_window_is_one_turn() {
+        let engine = MockEngine::start(MockState::default()).await;
+        let config = AgentConfig {
+            coalesce_ms: 1_500,
+            rate_limit_ms: 0,
+            ..AgentConfig::default()
+        };
+        let (agent, fake) = agent(&engine, config).await;
+        let shared = &agent.shared;
+        // Three lines typed a few hundred ms apart: past the default 500 ms
+        // window end to end, inside this one.
+        for (i, text) in [(1, "halo"), (2, "mau tanya"), (3, "serum masih ada?")] {
+            shared
+                .ingest(&sse("general", i, &format!("@support-bot {text}")))
+                .await
+                .unwrap();
+            tokio::time::sleep(Duration::from_millis(300)).await;
+        }
+        posts_reach(&engine, 1).await;
+        tokio::time::sleep(Duration::from_millis(1_800)).await;
+        assert_eq!(
+            fake.runs.load(Ordering::SeqCst),
+            1,
+            "one turn for the burst"
+        );
+        assert_eq!(engine.state().posts.len(), 1);
+    }
+
+    #[test]
+    fn the_coalesce_window_defaults_clamps_and_survives_garbage() {
+        assert_eq!(coalesce_ms_from(None), COALESCE_WINDOW_MS);
+        assert_eq!(coalesce_ms_from(Some("5000")), 5_000);
+        assert_eq!(coalesce_ms_from(Some(" 0 ")), 0);
+        assert_eq!(coalesce_ms_from(Some("60000")), MAX_COALESCE_MS);
+        assert_eq!(coalesce_ms_from(Some("5s")), COALESCE_WINDOW_MS);
+        assert_eq!(coalesce_ms_from(Some("-1")), COALESCE_WINDOW_MS);
+        assert_eq!(coalesce_ms_from(Some("")), COALESCE_WINDOW_MS);
+        assert_eq!(AgentConfig::default().coalesce_ms, COALESCE_WINDOW_MS);
     }
 
     #[tokio::test]
@@ -5405,6 +5549,7 @@ done
                         global_index: i,
                         sender: "alice".into(),
                         timestamp_ms: now_ms(),
+                        sender_kind: None,
                         payload: crate::types::Payload {
                             payload_type: "message".into(),
                             parts: vec![crate::types::Part {

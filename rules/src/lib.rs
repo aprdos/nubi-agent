@@ -107,6 +107,55 @@ pub fn normalize_id(raw: &str) -> &str {
     raw.trim().trim_start_matches('@').trim()
 }
 
+/// The `sender_kind` the engine puts on a message posted for someone outside
+/// nubi (a WhatsApp customer, through the adapter's `external-messages`).
+pub const EXTERNAL_SENDER_KIND: &str = "external";
+
+/// Whether a message comes from an outside person (a WhatsApp customer) and
+/// so counts as a person, not a bot, though the sender has no agent card.
+///
+/// Both must hold: the engine marked it `sender_kind: "external"`, and the
+/// sender is `wa-` followed by 16 lowercase hex digits, the id the engine
+/// reserves for these senders (K-WA K1). Either alone is not enough: a field
+/// without the reserved id, or a `wa-` id without the field, stays a bot.
+pub fn is_external_person(sender: &str, sender_kind: Option<&str>) -> bool {
+    sender_kind == Some(EXTERNAL_SENDER_KIND) && is_external_sender_id(sender)
+}
+
+/// `^wa-[0-9a-f]{16}$`.
+fn is_external_sender_id(sender: &str) -> bool {
+    sender.strip_prefix("wa-").is_some_and(|hex| {
+        hex.len() == 16 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    })
+}
+
+#[cfg(test)]
+mod external_tests {
+    use super::*;
+
+    #[test]
+    fn an_external_person_needs_both_the_kind_and_the_reserved_id() {
+        let ext = Some("external");
+        assert!(is_external_person("wa-0123456789abcdef", ext));
+        // No kind (an engine before K-WA, or a message from an agent): a bot.
+        assert!(!is_external_person("wa-0123456789abcdef", None));
+        assert!(!is_external_person("wa-0123456789abcdef", Some("agent")));
+        // The kind on an id outside the pattern: a bot.
+        for sender in [
+            "aprido",
+            "wa-0123456789ABCDEF",
+            "wa-0123456789abcde",
+            "wa-0123456789abcdef0",
+            "wa-0123456789abcdeg",
+            "wa:0123456789abcdef",
+            "xwa-0123456789abcdef",
+            "wa-",
+        ] {
+            assert!(!is_external_person(sender, ext), "{sender}");
+        }
+    }
+}
+
 #[cfg(test)]
 mod to_and_cc_tests {
     use super::*;
