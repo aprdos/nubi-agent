@@ -4379,6 +4379,7 @@ done
             cwd: None,
             prompt_key: 1,
             mandate_hash: None,
+            files: Vec::new(),
         }
     }
 

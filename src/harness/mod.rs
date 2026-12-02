@@ -167,6 +167,10 @@ pub struct Invocation {
     pub stdin: Option<String>,
     /// The harness writes its final answer here instead of to stdout.
     pub output_file: Option<PathBuf>,
+    /// Live sessions only: files written (0600) right before the CLI starts
+    /// and removed when its session ends, for what only that session may
+    /// read (a room-scoped MCP config carrying the token).
+    pub files: Vec<(PathBuf, String)>,
 }
 
 impl Invocation {
@@ -883,6 +887,9 @@ impl CliRuntime {
     /// again whenever the skills change: some CLIs (Gemini, OpenCode) read
     /// the prompt from a file written here rather than from each invocation.
     fn prepare_harness(&self) -> anyhow::Result<()> {
+        // Room-scoped MCP configs a crashed run left behind: each holds the
+        // token, and no session of this run uses them.
+        let _ = std::fs::remove_dir_all(self.settings.state_dir().join(claude::MCP_SCOPE_DIR));
         let (prompt, hash) = self.system_prompt_and_hash();
         self.harness
             .prepare(&self.settings, &prompt, hash.as_deref())?;
@@ -1553,6 +1560,7 @@ impl AgentRuntime for CliRuntime {
             cwd: self.settings.workspace.clone(),
             prompt_key: crate::live::prompt_key(&system_prompt),
             mandate_hash,
+            files: inv.files,
         })
     }
 
