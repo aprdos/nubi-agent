@@ -24,12 +24,14 @@ use crate::skills::{CompositeSkillLoader, RoomSkillLoader, Skill, SkillLoader};
 use crate::status::{State as StatusState, Status, StatusReporter};
 use crate::types::{file_kind_word, FileRef, LogEntry, MandateUpdate, SendMessage, SseData};
 
-/// How long a room's incoming burst is allowed to settle before we answer,
-/// unless the launcher says otherwise (`AgentConfig::coalesce_ms`).
-/// Everything that arrived by then is answered in one turn.
+/// How long a room must be quiet before we answer its burst, unless the
+/// launcher says otherwise (`AgentConfig::coalesce_ms`). Each new message
+/// starts the wait again, up to [`MAX_COALESCE_MS`] after the first one;
+/// everything that arrived by then is answered in one turn.
 pub const COALESCE_WINDOW_MS: u64 = 500;
 
-/// The longest settle window a launcher may ask for.
+/// The longest settle window a launcher may ask for, and the longest a
+/// burst that keeps going is held before it is answered.
 pub const MAX_COALESCE_MS: u64 = 10_000;
 
 /// The settle window from `NUBI_COALESCE_MS`: unset means the default; a
@@ -500,6 +502,9 @@ fn tools_summary(sent_to: &[String]) -> String {
 struct Dispatch {
     pending: HashMap<String, Vec<Trigger>>,
     active: HashSet<String>,
+    /// When each room's latest message was queued: its settle window runs
+    /// from there.
+    last_queued: HashMap<String, std::time::Instant>,
 }
 
 /// Read positions: highest index delivered per room, what the server has
@@ -2293,6 +2298,9 @@ impl Shared {
             .entry(room_id.to_string())
             .or_default()
             .push(trigger);
+        dispatch
+            .last_queued
+            .insert(room_id.to_string(), std::time::Instant::now());
         if !dispatch.active.insert(room_id.to_string()) {
             return;
         }
@@ -2303,12 +2311,38 @@ impl Shared {
         tokio::spawn(async move { shared.serve_room(room_id).await });
     }
 
+    /// Wait until `room_id` has been quiet for the settle window: each new
+    /// message pushes the answer back, but never past [`MAX_COALESCE_MS`]
+    /// from now, so a customer typing on and on still gets one.
+    async fn settle(&self, room_id: &str) {
+        let window = Duration::from_millis(self.config.coalesce_ms);
+        let start = std::time::Instant::now();
+        let latest = start + window.max(Duration::from_millis(MAX_COALESCE_MS));
+        loop {
+            let last = self
+                .dispatch
+                .lock()
+                .unwrap()
+                .last_queued
+                .get(room_id)
+                .copied()
+                .unwrap_or(start)
+                .max(start);
+            let due = (last + window).min(latest);
+            let now = std::time::Instant::now();
+            if now >= due {
+                return;
+            }
+            tokio::time::sleep(due - now).await;
+        }
+    }
+
     /// Answer a room's pending messages, all at once, until none are left.
     /// Unrelated rooms run independently, so a slow reply in one doesn't stall
     /// the others; a room and its threads take turns (see [`FamilyTurn`]).
     async fn serve_room(self: Arc<Self>, room_id: String) {
         loop {
-            tokio::time::sleep(Duration::from_millis(self.config.coalesce_ms)).await;
+            self.settle(&room_id).await;
 
             let wait = self.buffer.lock().unwrap().rate_limit_remaining(&room_id);
             if let Some(wait) = wait {
@@ -2321,6 +2355,7 @@ impl Shared {
                 let mut dispatch = self.dispatch.lock().unwrap();
                 if dispatch.pending.get(&room_id).is_none_or(|p| p.is_empty()) {
                     dispatch.active.remove(&room_id);
+                    dispatch.last_queued.remove(&room_id);
                     drop(dispatch);
                     self.prune_families();
                     return;
@@ -3752,6 +3787,15 @@ mod tests {
         }
         assert!(posted_texts(&engine)[0].starts_with("Couldn't finish that one"));
 
+        // The thread's id is the one the engine answers with.
+        engine.state().thread_ids.push("thread.wa-room.5x".into());
+        agent
+            .shared
+            .reply("wa-room", &[trigger_at(5, "wa-0123456789abcdef", "halo?")])
+            .await
+            .unwrap();
+        assert_eq!(engine.state().posts.last().unwrap().0, "thread.wa-room.5x");
+
         // The thread can't be opened: still no post at the top of the room.
         engine.state().thread_failures.push(500);
         agent
@@ -3778,7 +3822,8 @@ mod tests {
             .await
             .unwrap();
         let st = engine.state();
-        assert_eq!(st.threads_opened.len(), 1, "no thread on a thread");
+        // Two opened above (#4 and #5), none here.
+        assert_eq!(st.threads_opened.len(), 2, "no thread on a thread");
         assert_eq!(st.posts.last().unwrap().0, "thread.wa-room.4");
     }
 
@@ -4242,6 +4287,32 @@ mod tests {
             1,
             "one turn for the burst"
         );
+        assert_eq!(engine.state().posts.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_customer_typing_past_the_window_still_gets_one_turn() {
+        let engine = MockEngine::start(MockState::default()).await;
+        let config = AgentConfig {
+            coalesce_ms: 600,
+            rate_limit_ms: 0,
+            ..AgentConfig::default()
+        };
+        let (agent, fake) = agent(&engine, config).await;
+        let shared = &agent.shared;
+        // Five lines 400 ms apart: 1.6 s end to end, past a fixed 600 ms
+        // window, but never 600 ms quiet until the last.
+        for i in 1..=5 {
+            shared
+                .ingest(&sse("general", i, &format!("@support-bot line {i}")))
+                .await
+                .unwrap();
+            tokio::time::sleep(Duration::from_millis(400)).await;
+        }
+        assert_eq!(fake.runs.load(Ordering::SeqCst), 0, "still typing");
+        posts_reach(&engine, 1).await;
+        tokio::time::sleep(Duration::from_millis(800)).await;
+        assert_eq!(fake.runs.load(Ordering::SeqCst), 1, "one turn for it all");
         assert_eq!(engine.state().posts.len(), 1);
     }
 

@@ -46,6 +46,9 @@ pub struct MockState {
     pub threads_opened: Vec<(String, u64)>,
     /// Statuses to answer the next thread opens with, before opening one.
     pub thread_failures: Vec<u16>,
+    /// The id the next thread opens answer with, in place of
+    /// `thread.{room}.{index}`.
+    pub thread_ids: Vec<String>,
     /// Every post attempt: (room, message_id), refused ones included.
     pub post_attempts: Vec<(String, String)>,
     /// Statuses to answer the next `GET /v1/me` with, before answering it.
@@ -204,7 +207,13 @@ async fn open_thread(
         return (status, "nope").into_response();
     }
     s.threads_opened.push((room.clone(), index));
-    Json(json!({"room_id": format!("thread.{room}.{index}")})).into_response()
+    let id = if s.thread_ids.is_empty() {
+        format!("thread.{room}.{index}")
+    } else {
+        s.thread_ids.remove(0)
+    };
+    // The engine's CreateThreadResp: the room meta flattened, plus `created`.
+    Json(json!({"id": id, "is_public": false, "created": true})).into_response()
 }
 
 async fn me(State(s): Shared) -> Response {
