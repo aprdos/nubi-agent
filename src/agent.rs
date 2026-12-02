@@ -145,6 +145,9 @@ pub struct AgentConfig {
     /// launcher whose room's top level reaches someone outside nubi (a
     /// WhatsApp customer), who must not see them.
     pub notices_in_thread: bool,
+    /// Name each live session's room to the MCP server
+    /// ([`crate::harness::Settings::mcp_room_scope`]).
+    pub mcp_room_scope: bool,
     pub mcp_url: Option<String>,
     /// How often the typing indicator is refreshed while a turn runs; 0
     /// sets it once and leaves it.
@@ -207,6 +210,7 @@ impl Default for AgentConfig {
             ignore_bots: false,
             coalesce_ms: COALESCE_WINDOW_MS,
             notices_in_thread: false,
+            mcp_room_scope: false,
             mcp_url: None,
             heartbeat_interval_secs: 5,
             llm_base_url: None,
@@ -414,7 +418,7 @@ fn append_journal(path: &Path, line: &str) {
 }
 
 /// The room a family is named after: a thread's parent, else the room itself.
-fn family_of(room_id: &str) -> String {
+pub(crate) fn family_of(room_id: &str) -> String {
     parse_thread_room(room_id)
         .map(|(parent, _)| parent)
         .unwrap_or_else(|| room_id.to_string())
@@ -741,6 +745,7 @@ impl Agent {
             .with_turn_timeout(Duration::from_secs(config.turn_timeout_secs.max(1)))
             .with_team_memory(team_memory)
             .with_live(config.live_sessions)
+            .with_mcp_room_scope(config.mcp_room_scope)
     }
 
     /// Wire the shared state together and inject the ad-hoc skills.
@@ -3228,7 +3233,10 @@ impl Shared {
 
         // Run the harness CLI, or hand the message to the room's live session
         let scope = self.send_scope_file(&self.live_key(room_id));
-        let result = match self.runtime.live_command(session, scope.as_deref()) {
+        let result = match self
+            .runtime
+            .live_command(session, scope.as_deref(), Some(room_id))
+        {
             Some(cmd) => self.live_run(room_id, prompt, cmd, expects_reply).await,
             None => self.runtime.run(prompt, session).await,
         };
@@ -3508,6 +3516,7 @@ mod tests {
             &self,
             _session: Option<&Session>,
             _send_scope: Option<&Path>,
+            _room: Option<&str>,
         ) -> Option<LiveCommand> {
             self.0.live_cmd.read().unwrap().clone()
         }

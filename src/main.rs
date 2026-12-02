@@ -114,6 +114,12 @@ struct Args {
     #[arg(long, env = "NUBI_NOTICES_IN_THREAD", help_heading = "Agent")]
     notices_in_thread: bool,
 
+    /// Give each room's live session (Claude Code) its own MCP config with an
+    /// X-Nubi-Scope-Room header naming its room, for a proxy in front of
+    /// nubi-mcp that keeps every session to its own room
+    #[arg(long, env = "NUBI_MCP_ROOM_SCOPE", help_heading = "Agent")]
+    mcp_room_scope: bool,
+
     /// Keep one Claude Code session up per room (the default) instead of
     /// one run per message: what the agent starts in the background keeps
     /// running, and it is woken when that finishes. It answers with
@@ -486,6 +492,7 @@ async fn main() -> anyhow::Result<()> {
         ignore_bots: args.ignore_bots,
         coalesce_ms: nubi_agent::agent::coalesce_ms_from(args.coalesce_ms.as_deref()),
         notices_in_thread: args.notices_in_thread,
+        mcp_room_scope: args.mcp_room_scope,
         live_sessions: args.live_sessions && !args.no_live_sessions,
         live_max: args.live_max,
         live_idle_secs: args.live_idle_secs,
