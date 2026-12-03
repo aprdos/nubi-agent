@@ -167,17 +167,20 @@ pub trait AgentRuntime: Send + Sync {
     ///
     /// `send_scope` is the file the turn's send lock is written to (see
     /// [`Self::send_scope_file`]).
+    ///
+    /// `room` is the room the session serves (a thread's own id).
     fn live_command(
         &self,
         _session: Option<&Session>,
         _send_scope: Option<&std::path::Path>,
+        _room: Option<&str>,
     ) -> Option<crate::live::LiveCommand> {
         None
     }
 
     /// Whether turns run in live sessions at all.
     fn live_enabled(&self) -> bool {
-        self.live_command(None, None).is_some()
+        self.live_command(None, None, None).is_some()
     }
 
     /// Where the send lock of the live session `live_key` is written before

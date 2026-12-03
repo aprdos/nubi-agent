@@ -46,6 +46,8 @@ pub struct LiveCommand {
     /// with another one is restarted before its next turn.
     pub prompt_key: u64,
     pub mandate_hash: Option<String>,
+    /// Written (0600) before the CLI starts, removed when the session ends.
+    pub files: Vec<(PathBuf, String)>,
 }
 
 /// One finished turn.
@@ -277,6 +279,8 @@ pub struct LiveSession {
     pub prompt_key: u64,
     pub mandate_hash: Option<String>,
     started: Instant,
+    /// [`LiveCommand::files`], removed on [`Self::stop`].
+    files: Mutex<Vec<PathBuf>>,
 }
 
 impl LiveSession {
@@ -285,6 +289,14 @@ impl LiveSession {
         cmd: &LiveCommand,
         spontaneous: mpsc::UnboundedSender<LiveTurn>,
     ) -> anyhow::Result<Arc<Self>> {
+        let mut written = Vec::new();
+        for (path, contents) in &cmd.files {
+            if let Err(e) = crate::harness::write_private(path, contents) {
+                remove_files(&written);
+                return Err(e.context(format!("writing {}", path.display())));
+            }
+            written.push(path.clone());
+        }
         let mut c = Command::new(&cmd.program);
         c.args(&cmd.args)
             .env_clear()
@@ -298,7 +310,13 @@ impl LiveSession {
         if let Some(dir) = &cmd.cwd {
             c.current_dir(dir);
         }
-        let mut child = c.spawn()?;
+        let mut child = match c.spawn() {
+            Ok(child) => child,
+            Err(e) => {
+                remove_files(&written);
+                return Err(e.into());
+            }
+        };
         let stdin = child.stdin.take().expect("piped");
         let stdout = child.stdout.take().expect("piped");
         let session = Self::from_io(
@@ -309,6 +327,7 @@ impl LiveSession {
             spontaneous,
         );
         *session.child.lock().unwrap() = Some(child);
+        *session.files.lock().unwrap() = written;
         Ok(session)
     }
 
@@ -340,6 +359,7 @@ impl LiveSession {
             prompt_key,
             mandate_hash,
             started: Instant::now(),
+            files: Mutex::new(Vec::new()),
         })
     }
 
@@ -465,7 +485,14 @@ impl LiveSession {
             }
             drop(child);
         }
+        remove_files(&std::mem::take(&mut *self.files.lock().unwrap()));
         self.state.lock().unwrap().end();
+    }
+}
+
+fn remove_files(paths: &[PathBuf]) {
+    for p in paths {
+        let _ = std::fs::remove_file(p);
     }
 }
 
@@ -490,6 +517,54 @@ pub fn prompt_key(system_prompt: &str) -> u64 {
 mod tests {
     use super::*;
     use tokio::io::{duplex, AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    fn file_cmd(files: Vec<(PathBuf, String)>) -> LiveCommand {
+        LiveCommand {
+            program: "sh".into(),
+            args: vec!["-c".into(), "cat >/dev/null".into()],
+            env: vec![("PATH".into(), std::env::var_os("PATH").unwrap_or_default())],
+            cwd: None,
+            prompt_key: 1,
+            mandate_hash: None,
+            files,
+        }
+    }
+
+    /// A session's own files exist (0600) only while it runs.
+    #[tokio::test]
+    async fn a_sessions_files_live_as_long_as_it_does() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("scope").join("wa1.json");
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let session = LiveSession::spawn(&file_cmd(vec![(path.clone(), "{}".into())]), tx).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "{}");
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        session.stop();
+        assert!(!path.exists());
+    }
+
+    /// A file it can't write keeps the session from starting at all, and
+    /// leaves none of the others behind.
+    #[tokio::test]
+    async fn a_session_whose_file_cannot_be_written_does_not_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let ok = dir.path().join("ok.json");
+        // A regular file where the directory should be.
+        let blocker = dir.path().join("blocker");
+        std::fs::write(&blocker, "").unwrap();
+        let bad = blocker.join("wa1.json");
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let err = LiveSession::spawn(
+            &file_cmd(vec![(ok.clone(), "{}".into()), (bad, "{}".into())]),
+            tx,
+        )
+        .err()
+        .unwrap();
+        assert!(err.to_string().contains("writing"), "{err}");
+        assert!(!ok.exists());
+    }
 
     /// A fake CLI on the other end of the pipes: what it reads, and a way to
     /// print events.

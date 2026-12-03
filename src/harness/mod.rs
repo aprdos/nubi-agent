@@ -114,6 +114,10 @@ pub struct Settings {
     /// Extra env vars, by exact name, the CLI gets from nubi-agent's
     /// environment on top of [`BASE_ENV`] and its own prefixes.
     pub pass_env: Vec<String>,
+    /// Give each room's live session its own MCP config, naming the room in
+    /// an `X-Nubi-Scope-Room` header (the room, or a thread's parent), so a
+    /// proxy in front of nubi-mcp can keep that session to its room.
+    pub mcp_room_scope: bool,
 }
 
 impl Default for Settings {
@@ -136,6 +140,7 @@ impl Default for Settings {
             team_memory: None,
             live: false,
             pass_env: Vec::new(),
+            mcp_room_scope: false,
         }
     }
 }
@@ -162,6 +167,10 @@ pub struct Invocation {
     pub stdin: Option<String>,
     /// The harness writes its final answer here instead of to stdout.
     pub output_file: Option<PathBuf>,
+    /// Live sessions only: files written (0600) right before the CLI starts
+    /// and removed when its session ends, for what only that session may
+    /// read (a room-scoped MCP config carrying the token).
+    pub files: Vec<(PathBuf, String)>,
 }
 
 impl Invocation {
@@ -300,12 +309,16 @@ pub trait Harness: Send + Sync {
     /// `send_scope`, when given, is the file the turn's send lock is written
     /// to (see [`crate::send_guard`]); only a harness that answers
     /// [`Self::send_guard`] registers the hook that reads it.
+    ///
+    /// `room`, when given, is the room the session serves, for
+    /// [`Settings::mcp_room_scope`].
     fn live_invocation(
         &self,
         _settings: &Settings,
         _system_prompt: &str,
         _session: Option<&Session>,
         _send_scope: Option<&Path>,
+        _room: Option<&str>,
     ) -> Option<Invocation> {
         None
     }
@@ -807,6 +820,11 @@ impl CliRuntime {
         self
     }
 
+    pub fn with_mcp_room_scope(mut self, on: bool) -> Self {
+        self.settings.mcp_room_scope = on;
+        self
+    }
+
     /// Whether this runtime will run live sessions: asked for, the harness
     /// can, and the agent has nubi_send to answer with.
     pub fn live_enabled(&self) -> bool {
@@ -814,7 +832,7 @@ impl CliRuntime {
             && self.settings.mcp.is_some()
             && self
                 .harness
-                .live_invocation(&self.settings, "", None, None)
+                .live_invocation(&self.settings, "", None, None, None)
                 .is_some()
     }
 
@@ -869,6 +887,9 @@ impl CliRuntime {
     /// again whenever the skills change: some CLIs (Gemini, OpenCode) read
     /// the prompt from a file written here rather than from each invocation.
     fn prepare_harness(&self) -> anyhow::Result<()> {
+        // Room-scoped MCP configs a crashed run left behind: each holds the
+        // token, and no session of this run uses them.
+        let _ = std::fs::remove_dir_all(self.settings.state_dir().join(claude::MCP_SCOPE_DIR));
         let (prompt, hash) = self.system_prompt_and_hash();
         self.harness
             .prepare(&self.settings, &prompt, hash.as_deref())?;
@@ -1512,15 +1533,20 @@ impl AgentRuntime for CliRuntime {
         &self,
         session: Option<&Session>,
         send_scope: Option<&Path>,
+        room: Option<&str>,
     ) -> Option<crate::live::LiveCommand> {
         if !self.live_enabled() {
             return None;
         }
         let (system_prompt, mandate_hash) = self.system_prompt_and_hash();
         let send_scope = send_scope.filter(|_| self.harness.send_guard());
-        let inv =
-            self.harness
-                .live_invocation(&self.settings, &system_prompt, session, send_scope)?;
+        let inv = self.harness.live_invocation(
+            &self.settings,
+            &system_prompt,
+            session,
+            send_scope,
+            room,
+        )?;
         let mut env = inherited_env(
             std::env::vars_os(),
             self.harness.as_ref(),
@@ -1534,6 +1560,7 @@ impl AgentRuntime for CliRuntime {
             cwd: self.settings.workspace.clone(),
             prompt_key: crate::live::prompt_key(&system_prompt),
             mandate_hash,
+            files: inv.files,
         })
     }
 
@@ -2208,7 +2235,7 @@ mod tests {
         s.compact_at_pct = Some(60);
         s.compact_window = Some(200_000);
         let live = claude::Claude
-            .live_invocation(&s, "SYS", None, None)
+            .live_invocation(&s, "SYS", None, None, None)
             .expect("claude has live sessions");
         assert_eq!(env(&live, "CLAUDE_AUTOCOMPACT_PCT_OVERRIDE"), Some("60"));
         assert_eq!(
@@ -2234,7 +2261,7 @@ mod tests {
         assert_eq!(env(&inv, "ENABLE_TOOL_SEARCH"), Some("false"));
         assert_eq!(env(&inv, "ANTHROPIC_BASE_URL"), Some("http://gateway/llm"));
         let live = claude::Claude
-            .live_invocation(&s, "SYS", None, None)
+            .live_invocation(&s, "SYS", None, None, None)
             .unwrap();
         assert_eq!(env(&live, "ENABLE_TOOL_SEARCH"), Some("false"));
 
@@ -3061,7 +3088,7 @@ mod tests {
             scope.parent(),
             "an unsafe key stays in the directory"
         );
-        let cmd = rt.live_command(None, Some(&scope)).unwrap();
+        let cmd = rt.live_command(None, Some(&scope), None).unwrap();
         let at = cmd
             .args
             .iter()
@@ -3074,7 +3101,7 @@ mod tests {
         assert!(command.contains("hook pre-tool-use --scope"), "{command}");
         assert!(command.contains(&*scope.to_string_lossy()), "{command}");
         // Without a scope file, no hook.
-        let cmd = rt.live_command(None, None).unwrap();
+        let cmd = rt.live_command(None, None, None).unwrap();
         assert!(!cmd.args.iter().any(|a| a == "--settings"));
         // Other harnesses run no live session, so no lock either.
         let codex = CliRuntime::new(HarnessKind::Codex, "bot")
@@ -3097,7 +3124,7 @@ mod tests {
         let rt = CliRuntime::new(HarnessKind::Claude, "bot")
             .with_mcp(mcp())
             .with_live(true);
-        let cmd = rt.live_command(None, None).expect("live");
+        let cmd = rt.live_command(None, None, None).expect("live");
         assert_eq!(cmd.program, "claude");
         let args = cmd.args.join(" ");
         assert!(args.contains("--input-format stream-json"), "{args}");
@@ -3111,17 +3138,17 @@ mod tests {
 
         // No MCP server: nothing to answer with, so per-turn runs as before.
         let rt = CliRuntime::new(HarnessKind::Claude, "bot").with_live(true);
-        assert!(rt.live_command(None, None).is_none());
+        assert!(rt.live_command(None, None, None).is_none());
         assert!(!rt.build_system_prompt().contains("Waiting on something"));
         // Not asked for.
         let rt = CliRuntime::new(HarnessKind::Claude, "bot").with_mcp(mcp());
-        assert!(rt.live_command(None, None).is_none());
+        assert!(rt.live_command(None, None, None).is_none());
         assert!(rt.build_system_prompt().contains("set post to false"));
         // A harness without live sessions.
         let rt = CliRuntime::new(HarnessKind::Codex, "bot")
             .with_mcp(mcp())
             .with_live(true);
-        assert!(rt.live_command(None, None).is_none());
+        assert!(rt.live_command(None, None, None).is_none());
     }
 
     #[test]

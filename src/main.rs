@@ -114,6 +114,13 @@ struct Args {
     #[arg(long, env = "NUBI_NOTICES_IN_THREAD", help_heading = "Agent")]
     notices_in_thread: bool,
 
+    /// Give each room's live session (Claude Code) its own MCP config with an
+    /// X-Nubi-Scope-Room header naming its room, for a proxy in front of
+    /// nubi-mcp that keeps every session to its own room. Needs Claude Code
+    /// and live sessions; a one-shot run then gets no nubi tools
+    #[arg(long, env = "NUBI_MCP_ROOM_SCOPE", help_heading = "Agent")]
+    mcp_room_scope: bool,
+
     /// Keep one Claude Code session up per room (the default) instead of
     /// one run per message: what the agent starts in the background keeps
     /// running, and it is woken when that finishes. It answers with
@@ -416,6 +423,22 @@ async fn resolve_compact_window(args: &Args) -> Option<u32> {
     Some(w)
 }
 
+/// `--mcp-room-scope` works only through Claude Code's live sessions; with
+/// anything else every run would go without nubi tools (or, for another CLI,
+/// unscoped), so the agent refuses to start rather than run that way.
+fn check_mcp_room_scope(args: &Args) -> Result<(), String> {
+    if !args.mcp_room_scope {
+        return Ok(());
+    }
+    if !matches!(args.harness, HarnessKind::Claude) {
+        return Err("NUBI_MCP_ROOM_SCOPE needs --harness claude".into());
+    }
+    if !args.live_sessions || args.no_live_sessions {
+        return Err("NUBI_MCP_ROOM_SCOPE needs live sessions (NUBI_LIVE_SESSIONS on)".into());
+    }
+    Ok(())
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     nubi_agent::hardening::deny_same_user_inspection();
@@ -424,6 +447,10 @@ async fn main() -> anyhow::Result<()> {
         std::process::exit(run_hook(argv[1..].to_vec()));
     }
     let args = Args::parse();
+    if let Err(e) = check_mcp_room_scope(&args) {
+        eprintln!("nubi-agent: {e}");
+        std::process::exit(2);
+    }
 
     nubi_agent::telemetry::init_telemetry("nubi-agent");
 
@@ -486,6 +513,7 @@ async fn main() -> anyhow::Result<()> {
         ignore_bots: args.ignore_bots,
         coalesce_ms: nubi_agent::agent::coalesce_ms_from(args.coalesce_ms.as_deref()),
         notices_in_thread: args.notices_in_thread,
+        mcp_room_scope: args.mcp_room_scope,
         live_sessions: args.live_sessions && !args.no_live_sessions,
         live_max: args.live_max,
         live_idle_secs: args.live_idle_secs,
@@ -587,8 +615,8 @@ fn infer_provider(base_url: Option<&str>, harness: HarnessKind) -> String {
 #[cfg(test)]
 mod tests {
     use super::HarnessKind;
+    use super::{check_mcp_room_scope, Args, COMPACT_WINDOW_FALLBACK, HOSTED_ENGINE};
     use super::{default_mcp_url, infer_provider, lookup_model_window, resolve_compact_window};
-    use super::{Args, COMPACT_WINDOW_FALLBACK, HOSTED_ENGINE};
     use clap::{CommandFactory, Parser};
 
     #[test]
@@ -665,6 +693,26 @@ mod tests {
         assert!(live(&["--live-sessions"]));
         assert!(!live(&["--no-live-sessions"]));
         assert!(!live(&["--live-sessions=false"]));
+    }
+
+    /// Room scope works only through Claude Code's live sessions, so it
+    /// refuses to start any other way instead of running unscoped or mute.
+    #[test]
+    fn room_scope_refuses_to_start_without_live_claude_sessions() {
+        let check = |argv: &[&str]| {
+            let a = Args::try_parse_from(["nubi-agent", "--token", "nubi_x"].iter().chain(argv))
+                .unwrap();
+            check_mcp_room_scope(&a)
+        };
+        assert!(check(&["--mcp-room-scope"]).is_ok());
+        assert!(check(&["--no-live-sessions"]).is_ok());
+        assert!(check(&["--mcp-room-scope", "--no-live-sessions"])
+            .unwrap_err()
+            .contains("live sessions"));
+        assert!(check(&["--mcp-room-scope", "--live-sessions=false"]).is_err());
+        assert!(check(&["--mcp-room-scope", "--harness", "codex"])
+            .unwrap_err()
+            .contains("claude"));
     }
 
     /// The help text tells a newcomer the two things they need and never
