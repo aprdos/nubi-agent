@@ -225,6 +225,7 @@ mod tests {
             global_index: index,
             sender: sender.to_string(),
             timestamp_ms: ts,
+            sender_kind: None,
             payload: Payload {
                 payload_type: "message".to_string(),
                 parts: vec![Part {

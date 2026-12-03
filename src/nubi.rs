@@ -645,6 +645,42 @@ impl NubiClient {
         Ok(())
     }
 
+    /// Open (or find) the thread on message `index` of `room_id` and return
+    /// its room id. The engine answers the existing thread when there is one.
+    pub async fn open_thread(&self, room_id: &str, index: u64) -> anyhow::Result<String> {
+        // The thread's room meta, flattened: its id is `id`.
+        #[derive(serde::Deserialize)]
+        struct Thread {
+            id: Option<String>,
+        }
+        let resp = self
+            .client
+            .post(format!(
+                "{}/v1/spaces/{}/rooms/{}/messages/{}/thread",
+                self.base_url, self.space, room_id, index
+            ))
+            .header("Authorization", format!("Bearer {}", self.token))
+            .json(&serde_json::json!({}))
+            .send()
+            .await?;
+        let status = resp.status();
+        crate::telemetry::record_nubi_request("POST", &status.as_u16().to_string(), "thread");
+        if !status.is_success() {
+            let body = resp.text().await.unwrap_or_default();
+            anyhow::bail!(
+                "Failed to open a thread on {}#{}: {} - {}",
+                room_id,
+                index,
+                status,
+                short(&body)
+            );
+        }
+        let t: Thread = resp.json().await?;
+        Ok(t.id
+            .filter(|id| !id.is_empty())
+            .unwrap_or_else(|| format!("thread.{}.{}", room_id, index)))
+    }
+
     /// Set typing status in a room
     pub async fn set_typing(&self, room_id: &str, typing: bool) -> anyhow::Result<()> {
         let resp = match self

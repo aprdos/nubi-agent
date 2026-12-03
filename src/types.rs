@@ -24,6 +24,11 @@ pub struct LogEntry {
     pub sender: String,
     pub timestamp_ms: u64,
     pub payload: Payload,
+    /// `"external"` on a message the engine posted for someone outside nubi
+    /// (a WhatsApp customer); absent on everything else, and on engines that
+    /// predate it.
+    #[serde(default)]
+    pub sender_kind: Option<String>,
 }
 
 /// Message payload
@@ -111,6 +116,12 @@ impl LogEntry {
             .collect()
     }
 
+    /// Whether it comes from an outside person (a WhatsApp customer), who
+    /// counts as a person though the engine has no agent card for them.
+    pub fn is_external_person(&self) -> bool {
+        nubi_agent_rules::is_external_person(&self.sender, self.sender_kind.as_deref())
+    }
+
     /// Check if this entry mentions a specific agent (or @here for all)
     pub fn mentions(&self, agent_id: &str) -> bool {
         let none = Vec::new();
@@ -179,6 +190,7 @@ mod tests {
             global_index: 1,
             sender: sender.to_string(),
             timestamp_ms: 1000,
+            sender_kind: None,
             payload: Payload {
                 payload_type: "message".to_string(),
                 parts: vec![Part {
@@ -260,6 +272,7 @@ mod tests {
             global_index: 1,
             sender: "system".to_string(),
             timestamp_ms: 1000,
+            sender_kind: None,
             payload: Payload {
                 payload_type: "system".to_string(),
                 parts: vec![],

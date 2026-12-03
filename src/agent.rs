@@ -24,9 +24,33 @@ use crate::skills::{CompositeSkillLoader, RoomSkillLoader, Skill, SkillLoader};
 use crate::status::{State as StatusState, Status, StatusReporter};
 use crate::types::{file_kind_word, FileRef, LogEntry, MandateUpdate, SendMessage, SseData};
 
-/// How long a room's incoming burst is allowed to settle before we answer.
-/// Everything that arrived by then is answered in one turn.
-const COALESCE_WINDOW_MS: u64 = 500;
+/// How long a room must be quiet before we answer its burst, unless the
+/// launcher says otherwise (`AgentConfig::coalesce_ms`). Each new message
+/// starts the wait again, up to [`MAX_COALESCE_MS`] after the first one;
+/// everything that arrived by then is answered in one turn.
+pub const COALESCE_WINDOW_MS: u64 = 500;
+
+/// The longest settle window a launcher may ask for, and the longest a
+/// burst that keeps going is held before it is answered.
+pub const MAX_COALESCE_MS: u64 = 10_000;
+
+/// The settle window from `NUBI_COALESCE_MS`: unset means the default; a
+/// value that isn't a number means the default too (with a warning, rather
+/// than refusing to start); a number past [`MAX_COALESCE_MS`] is clamped.
+pub fn coalesce_ms_from(raw: Option<&str>) -> u64 {
+    let Some(raw) = raw else {
+        return COALESCE_WINDOW_MS;
+    };
+    match raw.trim().parse::<u64>() {
+        Ok(ms) => ms.min(MAX_COALESCE_MS),
+        Err(_) => {
+            eprintln!(
+                "[nubi-agent] NUBI_COALESCE_MS={raw:?} is not a number of milliseconds; using {COALESCE_WINDOW_MS}"
+            );
+            COALESCE_WINDOW_MS
+        }
+    }
+}
 
 /// How often pending read offsets are pushed to the server.
 const OFFSET_FLUSH_SECS: u64 = 2;
@@ -114,6 +138,15 @@ pub struct AgentConfig {
     /// Leave mentions from bots (agents) unanswered; answer only people.
     /// For a launcher whose agent may be woken by people only.
     pub ignore_bots: bool,
+    /// How long a room's burst of messages settles before one turn answers
+    /// all of them (ms). A launcher whose senders type in bursts (a support
+    /// customer's three short lines) sets it higher than the default.
+    pub coalesce_ms: u64,
+    /// Post the agent's own notices (a turn that failed) in a thread on the
+    /// message that started the turn, never at the top of the room. For a
+    /// launcher whose room's top level reaches someone outside nubi (a
+    /// WhatsApp customer), who must not see them.
+    pub notices_in_thread: bool,
     pub mcp_url: Option<String>,
     /// How often the typing indicator is refreshed while a turn runs; 0
     /// sets it once and leaves it.
@@ -174,6 +207,8 @@ impl Default for AgentConfig {
             answer_since_ms: None,
             answer_since_all_rooms: false,
             ignore_bots: false,
+            coalesce_ms: COALESCE_WINDOW_MS,
+            notices_in_thread: false,
             mcp_url: None,
             heartbeat_interval_secs: 5,
             llm_base_url: None,
@@ -467,6 +502,9 @@ fn tools_summary(sent_to: &[String]) -> String {
 struct Dispatch {
     pending: HashMap<String, Vec<Trigger>>,
     active: HashSet<String>,
+    /// When each room's latest message was queued: its settle window runs
+    /// from there.
+    last_queued: HashMap<String, std::time::Instant>,
 }
 
 /// Read positions: highest index delivered per room, what the server has
@@ -1453,7 +1491,12 @@ impl Shared {
             return Ok(());
         }
 
-        if self.config.ignore_bots && self.sender_is_bot(&entry.sender).await {
+        // An outside person (a WhatsApp customer) has no agent card to look
+        // up, and is who a support agent is there to answer.
+        if self.config.ignore_bots
+            && !entry.is_external_person()
+            && self.sender_is_bot(&entry.sender).await
+        {
             eprintln!(
                 "[nubi-agent] {}: ignored mention from bot {}",
                 room_id, entry.sender
@@ -2255,6 +2298,9 @@ impl Shared {
             .entry(room_id.to_string())
             .or_default()
             .push(trigger);
+        dispatch
+            .last_queued
+            .insert(room_id.to_string(), std::time::Instant::now());
         if !dispatch.active.insert(room_id.to_string()) {
             return;
         }
@@ -2265,12 +2311,38 @@ impl Shared {
         tokio::spawn(async move { shared.serve_room(room_id).await });
     }
 
+    /// Wait until `room_id` has been quiet for the settle window: each new
+    /// message pushes the answer back, but never past [`MAX_COALESCE_MS`]
+    /// from now, so a customer typing on and on still gets one.
+    async fn settle(&self, room_id: &str) {
+        let window = Duration::from_millis(self.config.coalesce_ms);
+        let start = std::time::Instant::now();
+        let latest = start + window.max(Duration::from_millis(MAX_COALESCE_MS));
+        loop {
+            let last = self
+                .dispatch
+                .lock()
+                .unwrap()
+                .last_queued
+                .get(room_id)
+                .copied()
+                .unwrap_or(start)
+                .max(start);
+            let due = (last + window).min(latest);
+            let now = std::time::Instant::now();
+            if now >= due {
+                return;
+            }
+            tokio::time::sleep(due - now).await;
+        }
+    }
+
     /// Answer a room's pending messages, all at once, until none are left.
     /// Unrelated rooms run independently, so a slow reply in one doesn't stall
     /// the others; a room and its threads take turns (see [`FamilyTurn`]).
     async fn serve_room(self: Arc<Self>, room_id: String) {
         loop {
-            tokio::time::sleep(Duration::from_millis(COALESCE_WINDOW_MS)).await;
+            self.settle(&room_id).await;
 
             let wait = self.buffer.lock().unwrap().rate_limit_remaining(&room_id);
             if let Some(wait) = wait {
@@ -2283,6 +2355,7 @@ impl Shared {
                 let mut dispatch = self.dispatch.lock().unwrap();
                 if dispatch.pending.get(&room_id).is_none_or(|p| p.is_empty()) {
                     dispatch.active.remove(&room_id);
+                    dispatch.last_queued.remove(&room_id);
                     drop(dispatch);
                     self.prune_families();
                     return;
@@ -2323,6 +2396,24 @@ impl Shared {
                     tokio::time::sleep(REFUSED_RETRY).await;
                 }
                 Err(e) => eprintln!("[nubi-agent] Error in {}: {}", room_id, e),
+            }
+        }
+    }
+
+    /// Where the agent's own notice about the turn on message `index` goes:
+    /// the room itself, or with `notices_in_thread` the thread on that
+    /// message (a thread room stays where it is). When the thread can't be
+    /// opened the notice still goes to the thread's id, which fails rather
+    /// than falling back to the top of the room.
+    async fn notice_room(&self, room_id: &str, index: u64) -> String {
+        if !self.config.notices_in_thread || room_id.starts_with("thread.") {
+            return room_id.to_string();
+        }
+        match self.nubi.open_thread(room_id, index).await {
+            Ok(thread) => thread,
+            Err(e) => {
+                eprintln!("[nubi-agent] {}", e);
+                format!("thread.{}.{}", room_id, index)
             }
         }
     }
@@ -2521,10 +2612,11 @@ impl Shared {
                     "Couldn't finish that one ({}). Try again or ping me.",
                     short(&cause, 160)
                 );
+                let notice_room = self.notice_room(room_id, newest.index).await;
                 if let Err(e) = self
                     .nubi
                     .post(
-                        room_id,
+                        &notice_room,
                         Outgoing {
                             text: &apology,
                             ..Default::default()
@@ -3671,6 +3763,82 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn notices_in_thread_keep_a_failure_off_the_top_of_the_room() {
+        let engine = MockEngine::start(MockState::default()).await;
+        let config = AgentConfig {
+            notices_in_thread: true,
+            ..AgentConfig::default()
+        };
+        let (agent, fake) = agent(&engine, config).await;
+        fake.error_runs.store(100, Ordering::SeqCst);
+
+        // A failed turn in a room: the notice goes to the thread on the
+        // message that started it, nothing to the room itself.
+        agent
+            .shared
+            .reply("wa-room", &[trigger_at(4, "wa-0123456789abcdef", "halo")])
+            .await
+            .unwrap();
+        {
+            let st = engine.state();
+            assert_eq!(st.threads_opened, vec![("wa-room".to_string(), 4)]);
+            assert_eq!(st.posts.len(), 1);
+            assert_eq!(st.posts[0].0, "thread.wa-room.4");
+        }
+        assert!(posted_texts(&engine)[0].starts_with("Couldn't finish that one"));
+
+        // The thread's id is the one the engine answers with.
+        engine.state().thread_ids.push("thread.wa-room.5x".into());
+        agent
+            .shared
+            .reply("wa-room", &[trigger_at(5, "wa-0123456789abcdef", "halo?")])
+            .await
+            .unwrap();
+        assert_eq!(engine.state().posts.last().unwrap().0, "thread.wa-room.5x");
+
+        // The thread can't be opened: still no post at the top of the room.
+        engine.state().thread_failures.push(500);
+        agent
+            .shared
+            .reply("wa-room", &[trigger_at(7, "wa-0123456789abcdef", "?")])
+            .await
+            .unwrap();
+        assert!(
+            engine
+                .state()
+                .post_attempts
+                .iter()
+                .all(|(room, _)| room != "wa-room"),
+            "nothing was posted to the top of the room"
+        );
+
+        // A turn in a thread stays in that thread.
+        agent
+            .shared
+            .reply(
+                "thread.wa-room.4",
+                &[trigger_at(2, "staff", "@support-bot ?")],
+            )
+            .await
+            .unwrap();
+        let st = engine.state();
+        // Two opened above (#4 and #5), none here.
+        assert_eq!(st.threads_opened.len(), 2, "no thread on a thread");
+        assert_eq!(st.posts.last().unwrap().0, "thread.wa-room.4");
+    }
+
+    #[tokio::test]
+    async fn without_notices_in_thread_a_failure_goes_to_the_room() {
+        let engine = MockEngine::start(MockState::default()).await;
+        let (agent, fake) = agent(&engine, AgentConfig::default()).await;
+        fake.error_runs.store(100, Ordering::SeqCst);
+        agent.shared.reply("general", &[trigger()]).await.unwrap();
+        let st = engine.state();
+        assert!(st.threads_opened.is_empty());
+        assert_eq!(st.posts[0].0, "general");
+    }
+
+    #[tokio::test]
     async fn a_failed_run_is_retried_then_reported_to_the_room() {
         let engine = MockEngine::start(MockState::default()).await;
         let (agent, fake) = agent(&engine, AgentConfig::default()).await;
@@ -3776,6 +3944,7 @@ mod tests {
             global_index: index,
             sender: sender.into(),
             timestamp_ms: now_ms(),
+            sender_kind: None,
             payload: crate::types::Payload {
                 payload_type: "message".into(),
                 parts: vec![crate::types::Part {
@@ -4020,6 +4189,143 @@ mod tests {
         assert_eq!(fake.runs.load(Ordering::SeqCst), 2);
         let rooms: Vec<String> = engine.state().posts.iter().map(|p| p.0.clone()).collect();
         assert!(rooms.contains(&"general".to_string()) && rooms.contains(&"docs".to_string()));
+    }
+
+    fn sse_external(
+        room: &str,
+        index: u64,
+        sender: &str,
+        kind: Option<&str>,
+        text: &str,
+    ) -> String {
+        let mut entry = serde_json::json!({
+            "global_index": index,
+            "sender": sender,
+            "timestamp_ms": now_ms(),
+            "payload": {"type": "message", "parts": [{"kind": "text", "text": text}]}
+        });
+        if let Some(kind) = kind {
+            entry["sender_kind"] = kind.into();
+            entry["sender_name"] = "Rina".into();
+        }
+        serde_json::json!({"room_id": room, "entry": entry}).to_string()
+    }
+
+    #[tokio::test]
+    async fn ignore_bots_still_answers_an_external_person() {
+        // No agent cards at all: every sender below is unknown to the engine.
+        let engine = MockEngine::start(MockState::default()).await;
+        let config = AgentConfig {
+            ignore_bots: true,
+            ..AgentConfig::default()
+        };
+        let (agent, fake) = agent(&engine, config).await;
+        let shared = &agent.shared;
+        // A `wa-` id without the engine's mark: a bot.
+        shared
+            .ingest(&sse_external(
+                "general",
+                1,
+                "wa-0123456789abcdef",
+                None,
+                "@support-bot halo",
+            ))
+            .await
+            .unwrap();
+        // The mark on an id outside the reserved pattern: a bot.
+        shared
+            .ingest(&sse_external(
+                "general",
+                2,
+                "ghost",
+                Some("external"),
+                "@support-bot halo",
+            ))
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(COALESCE_WINDOW_MS + 300)).await;
+        assert_eq!(fake.runs.load(Ordering::SeqCst), 0);
+        // Both: a customer, answered.
+        shared
+            .ingest(&sse_external(
+                "general",
+                3,
+                "wa-0123456789abcdef",
+                Some("external"),
+                "@support-bot ada stok?",
+            ))
+            .await
+            .unwrap();
+        posts_reach(&engine, 1).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(fake.runs.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn a_burst_inside_the_coalesce_window_is_one_turn() {
+        let engine = MockEngine::start(MockState::default()).await;
+        let config = AgentConfig {
+            coalesce_ms: 1_500,
+            rate_limit_ms: 0,
+            ..AgentConfig::default()
+        };
+        let (agent, fake) = agent(&engine, config).await;
+        let shared = &agent.shared;
+        // Three lines typed a few hundred ms apart: past the default 500 ms
+        // window end to end, inside this one.
+        for (i, text) in [(1, "halo"), (2, "mau tanya"), (3, "serum masih ada?")] {
+            shared
+                .ingest(&sse("general", i, &format!("@support-bot {text}")))
+                .await
+                .unwrap();
+            tokio::time::sleep(Duration::from_millis(300)).await;
+        }
+        posts_reach(&engine, 1).await;
+        tokio::time::sleep(Duration::from_millis(1_800)).await;
+        assert_eq!(
+            fake.runs.load(Ordering::SeqCst),
+            1,
+            "one turn for the burst"
+        );
+        assert_eq!(engine.state().posts.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_customer_typing_past_the_window_still_gets_one_turn() {
+        let engine = MockEngine::start(MockState::default()).await;
+        let config = AgentConfig {
+            coalesce_ms: 600,
+            rate_limit_ms: 0,
+            ..AgentConfig::default()
+        };
+        let (agent, fake) = agent(&engine, config).await;
+        let shared = &agent.shared;
+        // Five lines 400 ms apart: 1.6 s end to end, past a fixed 600 ms
+        // window, but never 600 ms quiet until the last.
+        for i in 1..=5 {
+            shared
+                .ingest(&sse("general", i, &format!("@support-bot line {i}")))
+                .await
+                .unwrap();
+            tokio::time::sleep(Duration::from_millis(400)).await;
+        }
+        assert_eq!(fake.runs.load(Ordering::SeqCst), 0, "still typing");
+        posts_reach(&engine, 1).await;
+        tokio::time::sleep(Duration::from_millis(800)).await;
+        assert_eq!(fake.runs.load(Ordering::SeqCst), 1, "one turn for it all");
+        assert_eq!(engine.state().posts.len(), 1);
+    }
+
+    #[test]
+    fn the_coalesce_window_defaults_clamps_and_survives_garbage() {
+        assert_eq!(coalesce_ms_from(None), COALESCE_WINDOW_MS);
+        assert_eq!(coalesce_ms_from(Some("5000")), 5_000);
+        assert_eq!(coalesce_ms_from(Some(" 0 ")), 0);
+        assert_eq!(coalesce_ms_from(Some("60000")), MAX_COALESCE_MS);
+        assert_eq!(coalesce_ms_from(Some("5s")), COALESCE_WINDOW_MS);
+        assert_eq!(coalesce_ms_from(Some("-1")), COALESCE_WINDOW_MS);
+        assert_eq!(coalesce_ms_from(Some("")), COALESCE_WINDOW_MS);
+        assert_eq!(AgentConfig::default().coalesce_ms, COALESCE_WINDOW_MS);
     }
 
     #[tokio::test]
@@ -5405,6 +5711,7 @@ done
                         global_index: i,
                         sender: "alice".into(),
                         timestamp_ms: now_ms(),
+                        sender_kind: None,
                         payload: crate::types::Payload {
                             payload_type: "message".into(),
                             parts: vec![crate::types::Part {
