@@ -88,6 +88,7 @@ impl Claude {
         } else if let Some(mcp_config) = mcp_config {
             inv.arg("--mcp-config")
                 .arg(mcp_config.to_string_lossy())
+                .arg("--strict-mcp-config")
                 // Headless runs cannot answer a permission prompt, so without
                 // this every nubi tool call is denied unless the agent also
                 // runs with --skip-permissions. The `=` form keeps the
@@ -711,6 +712,30 @@ mod tests {
             mcp_config_arg(&inv),
             Claude::mcp_config_path(&unscoped).to_string_lossy()
         );
+        assert!(inv.args.iter().any(|a| a == "--strict-mcp-config"));
+    }
+
+    #[test]
+    fn strict_mcp_config_present_when_mcp_config_set() {
+        let dir = tempfile::tempdir().unwrap();
+        let settings = test_settings(dir.path().to_path_buf());
+        std::fs::create_dir_all(settings.state_dir()).unwrap();
+        Claude.prepare(&settings, "SYS", None).unwrap();
+
+        let inv = Claude.invocation(&settings, "SYS", "hi", None);
+        assert!(inv.args.iter().any(|a| a == "--mcp-config"));
+        assert!(inv.args.iter().any(|a| a == "--strict-mcp-config"));
+    }
+
+    #[test]
+    fn strict_mcp_config_absent_without_mcp_server() {
+        let dir = tempfile::tempdir().unwrap();
+        let settings = Settings {
+            mcp: None,
+            ..test_settings(dir.path().to_path_buf())
+        };
+        let inv = Claude.invocation(&settings, "SYS", "hi", None);
+        assert!(!inv.args.iter().any(|a| a == "--mcp-config"));
         assert!(!inv.args.iter().any(|a| a == "--strict-mcp-config"));
     }
 }
