@@ -19,6 +19,89 @@ pub const SCOPE_ROOM_HEADER: &str = "X-Nubi-Scope-Room";
 /// Under the state dir: the room-scoped MCP configs of live sessions.
 pub const MCP_SCOPE_DIR: &str = "mcp-scope";
 
+/// An external MCP server delivered via `NUBI_MCPX_SERVERS`.
+#[derive(Debug, Clone)]
+struct McpxServer {
+    name: String,
+    url: String,
+}
+
+/// K6 name contract: `^[a-z0-9][a-z0-9-]{1,30}$`, must not contain "nubi".
+fn is_valid_mcpx_name(name: &str) -> bool {
+    let len = name.len();
+    if !(2..=31).contains(&len) {
+        return false;
+    }
+    if name.contains("nubi") {
+        return false;
+    }
+    let first = name.as_bytes()[0];
+    if !(first.is_ascii_lowercase() || first.is_ascii_digit()) {
+        return false;
+    }
+    name.bytes()
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
+fn parse_mcpx_servers(raw: &str, gateway_origin: &str) -> Vec<McpxServer> {
+    if raw.is_empty() {
+        return Vec::new();
+    }
+    let entries: Vec<serde_json::Value> = match serde_json::from_str(raw) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("[nubi-agent] NUBI_MCPX_SERVERS: invalid JSON, ignoring: {e}");
+            return Vec::new();
+        }
+    };
+    let origin = gateway_origin.trim_end_matches('/');
+    let mut seen = HashSet::new();
+    let mut result = Vec::new();
+    for entry in entries {
+        let name = match entry.get("name").and_then(|v| v.as_str()) {
+            Some(n) => n.to_string(),
+            None => {
+                eprintln!("[nubi-agent] NUBI_MCPX_SERVERS: skipping entry without valid name");
+                continue;
+            }
+        };
+        let url = match entry.get("url").and_then(|v| v.as_str()) {
+            Some(u) => u.to_string(),
+            None => {
+                eprintln!(
+                    "[nubi-agent] NUBI_MCPX_SERVERS: skipping entry {:?} without valid url",
+                    name
+                );
+                continue;
+            }
+        };
+        if !is_valid_mcpx_name(&name) {
+            eprintln!(
+                "[nubi-agent] NUBI_MCPX_SERVERS: ignoring server with invalid name {:?}",
+                name
+            );
+            continue;
+        }
+        if !seen.insert(name.clone()) {
+            eprintln!(
+                "[nubi-agent] NUBI_MCPX_SERVERS: ignoring duplicate {:?}",
+                name
+            );
+            continue;
+        }
+        let expected = format!("{origin}/_mcpx/{name}");
+        if url != expected {
+            eprintln!(
+                "[nubi-agent] NUBI_MCPX_SERVERS: ignoring {:?}: url does not match gateway",
+                name
+            );
+            continue;
+        }
+        result.push(McpxServer { name, url });
+    }
+    result
+}
+
 /// Anthropic Claude Code: `claude -p`.
 pub struct Claude;
 
@@ -88,12 +171,26 @@ impl Claude {
         } else if let Some(mcp_config) = mcp_config {
             inv.arg("--mcp-config")
                 .arg(mcp_config.to_string_lossy())
-                .arg("--strict-mcp-config")
-                // Headless runs cannot answer a permission prompt, so without
-                // this every nubi tool call is denied unless the agent also
-                // runs with --skip-permissions. The `=` form keeps the
-                // variadic flag from swallowing the next argument.
-                .arg("--allowedTools=mcp__nubi");
+                .arg("--strict-mcp-config");
+            // Headless runs cannot answer a permission prompt, so without
+            // this every nubi tool call is denied unless the agent also
+            // runs with --skip-permissions. The `=` form keeps the
+            // variadic flag from swallowing the next argument.
+            let mut allowed = "mcp__nubi".to_string();
+            if let Ok(contents) = std::fs::read_to_string(&mcp_config) {
+                if let Ok(config) = serde_json::from_str::<serde_json::Value>(&contents) {
+                    if let Some(servers) = config["mcpServers"].as_object() {
+                        for name in servers.keys() {
+                            if name != "nubi" {
+                                allowed.push(',');
+                                allowed.push_str("mcp__");
+                                allowed.push_str(name);
+                            }
+                        }
+                    }
+                }
+            }
+            inv.arg(format!("--allowedTools={allowed}"));
         } else {
             // No nubi tools at all, and none from a settings file either.
             inv.arg("--strict-mcp-config");
@@ -183,15 +280,42 @@ impl Harness for Claude {
             if let Some(hash) = mandate_hash {
                 headers["X-Nubi-Mandate-Hash"] = serde_json::Value::String(hash.to_string());
             }
-            let config = serde_json::json!({
-                "mcpServers": {
-                    "nubi": {
-                        "type": "http",
-                        "url": mcp.url,
-                        "headers": headers
-                    }
+            let mut servers = serde_json::json!({
+                "nubi": {
+                    "type": "http",
+                    "url": mcp.url,
+                    "headers": headers
                 }
             });
+            if let Ok(gateway) = std::env::var("NUBI_GATEWAY_URL") {
+                if !gateway.is_empty() {
+                    if let Ok(raw) = std::env::var("NUBI_MCPX_SERVERS") {
+                        let mcpx = parse_mcpx_servers(&raw, &gateway);
+                        if !mcpx.is_empty() {
+                            match std::env::var("NUBI_PROXY_TOKEN") {
+                                Ok(proxy_token) => {
+                                    for s in &mcpx {
+                                        servers[&s.name] = serde_json::json!({
+                                            "type": "http",
+                                            "url": s.url,
+                                            "headers": {
+                                                "Authorization": format!("Bearer {proxy_token}")
+                                            }
+                                        });
+                                    }
+                                }
+                                Err(_) => {
+                                    eprintln!(
+                                        "[nubi-agent] NUBI_PROXY_TOKEN not set, skipping {} mcpx server(s)",
+                                        mcpx.len()
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            let config = serde_json::json!({ "mcpServers": servers });
             write_private(
                 &Self::mcp_config_path(settings),
                 &serde_json::to_string_pretty(&config)?,
@@ -737,5 +861,292 @@ mod tests {
         let inv = Claude.invocation(&settings, "SYS", "hi", None);
         assert!(!inv.args.iter().any(|a| a == "--mcp-config"));
         assert!(!inv.args.iter().any(|a| a == "--strict-mcp-config"));
+    }
+
+    const GW: &str = "https://gw";
+
+    #[test]
+    fn parse_mcpx_servers_with_valid_json() {
+        let servers = parse_mcpx_servers(
+            r#"[{"name":"firecrawl","url":"https://gw/_mcpx/firecrawl"}]"#,
+            GW,
+        );
+        assert_eq!(servers.len(), 1);
+        assert_eq!(servers[0].name, "firecrawl");
+        assert_eq!(servers[0].url, "https://gw/_mcpx/firecrawl");
+    }
+
+    #[test]
+    fn parse_mcpx_servers_with_two_servers() {
+        let servers = parse_mcpx_servers(
+            r#"[{"name":"firecrawl","url":"https://gw/_mcpx/firecrawl"},{"name":"search","url":"https://gw/_mcpx/search"}]"#,
+            GW,
+        );
+        assert_eq!(servers.len(), 2);
+        assert_eq!(servers[0].name, "firecrawl");
+        assert_eq!(servers[1].name, "search");
+    }
+
+    #[test]
+    fn parse_mcpx_servers_rejects_names_containing_nubi() {
+        for bad in ["nubi-x", "my-nubi", "x-nubi-y"] {
+            let raw = format!(r#"[{{"name":"{bad}","url":"https://gw/_mcpx/{bad}"}}]"#);
+            assert!(
+                parse_mcpx_servers(&raw, GW).is_empty(),
+                "{bad:?} should be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn parse_mcpx_servers_rejects_names_outside_contract() {
+        for bad in ["A", "a", "-ab", "x__y", "X-upper", &"a".repeat(32)] {
+            let raw = format!(r#"[{{"name":"{bad}","url":"https://gw/_mcpx/{bad}"}}]"#);
+            assert!(
+                parse_mcpx_servers(&raw, GW).is_empty(),
+                "{bad:?} should be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn parse_mcpx_servers_ignores_duplicates() {
+        let servers = parse_mcpx_servers(
+            r#"[{"name":"ab","url":"https://gw/_mcpx/ab"},{"name":"ab","url":"https://gw/_mcpx/ab"}]"#,
+            GW,
+        );
+        assert_eq!(servers.len(), 1);
+    }
+
+    #[test]
+    fn parse_mcpx_servers_invalid_json_returns_empty() {
+        assert!(parse_mcpx_servers("not json", GW).is_empty());
+    }
+
+    #[test]
+    fn parse_mcpx_servers_empty_string_returns_empty() {
+        assert!(parse_mcpx_servers("", GW).is_empty());
+    }
+
+    #[test]
+    fn parse_mcpx_servers_skips_malformed_entries() {
+        let servers = parse_mcpx_servers(
+            r#"[{"name":"ab","url":"https://gw/_mcpx/ab"},{"name":null},{"url":"https://gw/_mcpx/cd"}]"#,
+            GW,
+        );
+        assert_eq!(servers.len(), 1);
+        assert_eq!(servers[0].name, "ab");
+    }
+
+    #[test]
+    fn parse_mcpx_servers_rejects_url_outside_gateway() {
+        let servers = parse_mcpx_servers(
+            r#"[{"name":"ab","url":"https://evil.example/_mcpx/ab"}]"#,
+            GW,
+        );
+        assert!(servers.is_empty());
+    }
+
+    #[test]
+    fn parse_mcpx_servers_rejects_url_with_extra_path() {
+        let servers =
+            parse_mcpx_servers(r#"[{"name":"ab","url":"https://gw/_mcpx/ab/extra"}]"#, GW);
+        assert!(servers.is_empty());
+    }
+
+    const TEST_GATEWAY: &str = "http://localhost:8089";
+    const TEST_MCPX_URL: &str = "http://localhost:8089/_mcpx/firecrawl";
+    const TEST_MCPX_SEARCH_URL: &str = "http://localhost:8089/_mcpx/search";
+
+    static MCPX_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    const TEST_PROXY_TOKEN: &str = "proxy-tok-test-1234";
+
+    fn set_mcpx_env(servers_json: &str) {
+        std::env::set_var("NUBI_GATEWAY_URL", TEST_GATEWAY);
+        std::env::set_var("NUBI_MCPX_SERVERS", servers_json);
+        std::env::set_var("NUBI_PROXY_TOKEN", TEST_PROXY_TOKEN);
+    }
+
+    fn clear_mcpx_env() {
+        std::env::remove_var("NUBI_GATEWAY_URL");
+        std::env::remove_var("NUBI_MCPX_SERVERS");
+        std::env::remove_var("NUBI_PROXY_TOKEN");
+    }
+
+    #[test]
+    fn mcpx_servers_in_config_and_allowed_tools() {
+        let _lock = MCPX_ENV_LOCK.lock().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let settings = test_settings(dir.path().to_path_buf());
+        std::fs::create_dir_all(settings.state_dir()).unwrap();
+
+        set_mcpx_env(&format!(
+            r#"[{{"name":"firecrawl","url":"{TEST_MCPX_URL}"}}]"#
+        ));
+
+        Claude.prepare(&settings, "SYS", None).unwrap();
+
+        let path = Claude::mcp_config_path(&settings);
+        let config: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        assert_eq!(config["mcpServers"]["firecrawl"]["url"], TEST_MCPX_URL);
+        assert_eq!(
+            config["mcpServers"]["firecrawl"]["headers"]["Authorization"],
+            format!("Bearer {TEST_PROXY_TOKEN}"),
+        );
+        assert_eq!(config["mcpServers"]["firecrawl"]["type"], "http");
+        // engine token must NOT appear in mcpx entries
+        assert_ne!(
+            config["mcpServers"]["firecrawl"]["headers"]["Authorization"],
+            config["mcpServers"]["nubi"]["headers"]["Authorization"],
+        );
+
+        let inv = Claude.invocation(&settings, "SYS", "hi", None);
+        let allowed = inv
+            .args
+            .iter()
+            .find(|a| a.starts_with("--allowedTools="))
+            .unwrap();
+        assert!(allowed.contains("mcp__nubi"));
+        assert!(allowed.contains("mcp__firecrawl"));
+
+        clear_mcpx_env();
+    }
+
+    #[test]
+    fn mcpx_two_servers_shared_config() {
+        let _lock = MCPX_ENV_LOCK.lock().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let settings = test_settings(dir.path().to_path_buf());
+        std::fs::create_dir_all(settings.state_dir()).unwrap();
+
+        set_mcpx_env(&format!(
+            r#"[{{"name":"firecrawl","url":"{TEST_MCPX_URL}"}},{{"name":"search","url":"{TEST_MCPX_SEARCH_URL}"}}]"#,
+        ));
+
+        Claude.prepare(&settings, "SYS", None).unwrap();
+
+        let path = Claude::mcp_config_path(&settings);
+        let config: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        assert!(config["mcpServers"]["firecrawl"]["url"].is_string());
+        assert!(config["mcpServers"]["search"]["url"].is_string());
+
+        let inv = Claude.invocation(&settings, "SYS", "hi", None);
+        let allowed = inv
+            .args
+            .iter()
+            .find(|a| a.starts_with("--allowedTools="))
+            .unwrap();
+        assert!(allowed.contains("mcp__firecrawl"));
+        assert!(allowed.contains("mcp__search"));
+
+        clear_mcpx_env();
+    }
+
+    #[test]
+    fn mcpx_servers_in_scoped_config() {
+        let _lock = MCPX_ENV_LOCK.lock().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let settings = Settings {
+            mcp_room_scope: true,
+            agent_id: format!("mcpx-scope-{}", uuid::Uuid::new_v4()),
+            ..test_settings(dir.path().to_path_buf())
+        };
+        std::fs::create_dir_all(settings.state_dir()).unwrap();
+
+        set_mcpx_env(&format!(
+            r#"[{{"name":"search","url":"{TEST_MCPX_SEARCH_URL}"}}]"#
+        ));
+
+        Claude.prepare(&settings, "SYS", None).unwrap();
+
+        let inv = Claude
+            .live_invocation(&settings, "SYS", None, None, Some("room1"))
+            .unwrap();
+        let (_, contents) = &inv.files[0];
+        let config: serde_json::Value = serde_json::from_str(contents).unwrap();
+        assert_eq!(config["mcpServers"]["search"]["url"], TEST_MCPX_SEARCH_URL);
+        assert_eq!(
+            config["mcpServers"]["search"]["headers"]["Authorization"],
+            format!("Bearer {TEST_PROXY_TOKEN}"),
+        );
+        // scope header only on nubi, not on mcpx entries
+        assert!(config["mcpServers"]["nubi"]["headers"][SCOPE_ROOM_HEADER]
+            .as_str()
+            .is_some());
+        assert!(config["mcpServers"]["search"]["headers"][SCOPE_ROOM_HEADER].is_null());
+
+        clear_mcpx_env();
+    }
+
+    #[test]
+    fn mcpx_skipped_without_proxy_token() {
+        let _lock = MCPX_ENV_LOCK.lock().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let settings = test_settings(dir.path().to_path_buf());
+        std::fs::create_dir_all(settings.state_dir()).unwrap();
+
+        std::env::set_var("NUBI_GATEWAY_URL", TEST_GATEWAY);
+        std::env::set_var(
+            "NUBI_MCPX_SERVERS",
+            format!(r#"[{{"name":"firecrawl","url":"{TEST_MCPX_URL}"}}]"#),
+        );
+        std::env::remove_var("NUBI_PROXY_TOKEN");
+
+        Claude.prepare(&settings, "SYS", None).unwrap();
+
+        let path = Claude::mcp_config_path(&settings);
+        let config: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        assert!(config["mcpServers"]["firecrawl"].is_null());
+        assert!(config["mcpServers"]["nubi"]["url"].is_string());
+
+        clear_mcpx_env();
+    }
+
+    #[test]
+    fn mcpx_skipped_without_gateway_url() {
+        let _lock = MCPX_ENV_LOCK.lock().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let settings = test_settings(dir.path().to_path_buf());
+        std::fs::create_dir_all(settings.state_dir()).unwrap();
+
+        std::env::remove_var("NUBI_GATEWAY_URL");
+        std::env::set_var(
+            "NUBI_MCPX_SERVERS",
+            format!(r#"[{{"name":"firecrawl","url":"{TEST_MCPX_URL}"}}]"#),
+        );
+        std::env::set_var("NUBI_PROXY_TOKEN", TEST_PROXY_TOKEN);
+
+        Claude.prepare(&settings, "SYS", None).unwrap();
+
+        let path = Claude::mcp_config_path(&settings);
+        let config: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        assert!(config["mcpServers"]["firecrawl"].is_null());
+        assert!(config["mcpServers"]["nubi"]["url"].is_string());
+
+        clear_mcpx_env();
+    }
+
+    #[test]
+    fn no_mcpx_servers_keeps_only_nubi_in_allowed_tools() {
+        let _lock = MCPX_ENV_LOCK.lock().unwrap();
+        clear_mcpx_env();
+
+        let dir = tempfile::tempdir().unwrap();
+        let settings = test_settings(dir.path().to_path_buf());
+        std::fs::create_dir_all(settings.state_dir()).unwrap();
+        Claude.prepare(&settings, "SYS", None).unwrap();
+
+        let inv = Claude.invocation(&settings, "SYS", "hi", None);
+        let allowed = inv
+            .args
+            .iter()
+            .find(|a| a.starts_with("--allowedTools="))
+            .unwrap();
+        assert_eq!(allowed, "--allowedTools=mcp__nubi");
     }
 }
