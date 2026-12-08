@@ -23,6 +23,9 @@ pub struct Trigger {
     pub timestamp_ms: u64,
     /// Files the message carries, downloaded where possible.
     pub attachments: Vec<Attachment>,
+    /// The synthetic message of a resume turn after a restart, never one
+    /// from the server.
+    pub resume: bool,
 }
 
 /// A file on a message the agent is answering.
