@@ -1326,6 +1326,15 @@ fn parse_thread_room(room_id: &str) -> Option<(String, u64)> {
 }
 
 /// One line, at most `max` characters.
+/// The one line a room gets when the resume turn failed, from the prefix
+/// that was owed ("(lanjut setelah deploy)").
+fn resume_failed_text(owed: Option<&str>) -> String {
+    let what = owed
+        .map(|p| p.trim_start_matches('(').trim_end_matches(')'))
+        .unwrap_or("lanjut setelah restart");
+    format!("Gagal {}. Mention lagi buat coba ulang.", what)
+}
+
 fn short(text: &str, max: usize) -> String {
     let one_line = text.split_whitespace().collect::<Vec<_>>().join(" ");
     if one_line.chars().count() <= max {
@@ -2834,12 +2843,28 @@ impl Shared {
                 );
                 if resume_only {
                     // Nothing went out, and a prefix left owed would start
-                    // some unrelated reply hours later.
-                    self.resume_prefix.lock().unwrap().remove(room_id);
-                    eprintln!(
-                        "[nubi-agent] Resume turn in {} failed, not reported to the room: {}",
-                        room_id, cause
-                    );
+                    // some unrelated reply hours later. The room was waiting
+                    // on this agent, so say it in one line, at the top level:
+                    // the synthetic trigger is no message to thread on.
+                    let owed = self.resume_prefix.lock().unwrap().remove(room_id);
+                    let text = resume_failed_text(owed.as_deref());
+                    eprintln!("[nubi-agent] Resume turn in {} failed: {}", room_id, cause);
+                    if let Err(e) = self
+                        .nubi
+                        .post(
+                            room_id,
+                            Outgoing {
+                                text: &text,
+                                ..Default::default()
+                            },
+                        )
+                        .await
+                    {
+                        eprintln!(
+                            "[nubi-agent] Could not report the failed resume in {}: {}",
+                            room_id, e
+                        );
+                    }
                 } else if let Err(e) = self
                     .nubi
                     .post(
@@ -6868,7 +6893,10 @@ done
         agent.shared.reply("general", &[trigger()]).await.unwrap();
         assert_eq!(
             posted_texts(&engine),
-            vec!["Refunds take 30 days from purchase."]
+            vec![
+                "Gagal lanjut setelah deploy. Mention lagi buat coba ulang.",
+                "Refunds take 30 days from purchase.",
+            ]
         );
         assert!(engine.state().threads_opened.is_empty(), "no thread on #0");
     }
@@ -6895,14 +6923,33 @@ done
     }
 
     #[tokio::test]
-    async fn a_failed_resume_turn_is_not_reported_to_the_room() {
+    async fn a_failed_resume_turn_says_so_in_one_line() {
         let engine = MockEngine::start(MockState::default()).await;
-        let (agent, fake) = agent(&engine, AgentConfig::default()).await;
+        let config = AgentConfig {
+            notices_in_thread: true,
+            ..AgentConfig::default()
+        };
+        let (agent, fake) = agent(&engine, config).await;
         fake.fail_runs.store(10, Ordering::SeqCst);
         agent.resume(&intent(&["general"]));
         tokio::time::sleep(Duration::from_millis(50)).await;
         turns_done(&agent).await;
         assert!(fake.runs.load(Ordering::SeqCst) >= 1);
-        assert!(engine.state().posts.is_empty());
+        assert_eq!(
+            posted_texts(&engine),
+            vec!["Gagal lanjut setelah deploy. Mention lagi buat coba ulang."]
+        );
+        assert!(
+            engine.state().threads_opened.is_empty(),
+            "top level, no thread"
+        );
+    }
+
+    #[test]
+    fn resume_failed_text_without_a_prefix_says_restart() {
+        assert_eq!(
+            resume_failed_text(None),
+            "Gagal lanjut setelah restart. Mention lagi buat coba ulang."
+        );
     }
 }
