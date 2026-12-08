@@ -69,6 +69,7 @@ async fn main() -> anyhow::Result<()> {
             cc: Vec::new(),
             timestamp_ms: 0,
             attachments: vec![],
+            resume: false,
         }],
         ..Default::default()
     };

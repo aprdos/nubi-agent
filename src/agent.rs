@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::mpsc;
@@ -50,6 +50,141 @@ pub fn coalesce_ms_from(raw: Option<&str>) -> u64 {
             COALESCE_WINDOW_MS
         }
     }
+}
+
+/// The env var a launcher sets when it starts the agent again after cutting
+/// a run short (a deploy, a crash, a settings change): the agent then picks
+/// up where it left off without waiting for a new mention.
+pub const RESUME_ENV: &str = "NUBI_RESUME";
+
+/// How long after the stream opens the resume turns are queued, so the
+/// mentions the launcher replays (`answer_since_ms`) are already pending and
+/// are answered in the same turn.
+const RESUME_DELAY: Duration = Duration::from_secs(3);
+
+/// How long a room's first reply after a restart still carries the prefix
+/// once the room's resume turn has ended: a resume turn that found nothing
+/// to say leaves it for the next reply, but not for one about something
+/// else hours later. It does not run while the resume turn waits or runs,
+/// however long that takes.
+const RESUME_PREFIX_TTL: Duration = Duration::from_secs(10 * 60);
+
+/// The synthetic message a resume turn answers: `system`, so it owes the
+/// room no reply. Index 0 keeps it out of the way of read offsets; it is
+/// told apart from a real message by `Trigger::resume`, not by the index.
+const RESUME_SENDER: &str = "system";
+const RESUME_INDEX: u64 = 0;
+
+/// What `NUBI_RESUME` says: why the run was cut short, when the interrupted
+/// work started, the rooms it was working in, and which resume of the chain
+/// this is.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct ResumeIntent {
+    pub cause: String,
+    pub since_ms: u64,
+    #[serde(default)]
+    pub rooms: Vec<String>,
+    #[serde(default)]
+    pub attempt: u32,
+}
+
+/// The resume intent from `NUBI_RESUME`. Unset means a normal start; a value
+/// that can't be read means a normal start too, with a warning, rather than
+/// refusing to start. Room ids that don't look like one are dropped, and
+/// duplicates kept once.
+pub fn resume_from(raw: Option<&str>) -> Option<ResumeIntent> {
+    let raw = raw?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let mut intent: ResumeIntent = match serde_json::from_str(raw) {
+        Ok(intent) => intent,
+        Err(e) => {
+            eprintln!("[nubi-agent] {RESUME_ENV} is not valid ({e}); starting without resuming");
+            return None;
+        }
+    };
+    intent.cause = intent.cause.trim().to_string();
+    if intent.cause.is_empty() {
+        eprintln!("[nubi-agent] {RESUME_ENV} has no cause; starting without resuming");
+        return None;
+    }
+    let mut rooms: Vec<String> = Vec::new();
+    for room in std::mem::take(&mut intent.rooms) {
+        let room = room.trim().to_string();
+        if !is_room_id(&room) {
+            eprintln!("[nubi-agent] {RESUME_ENV}: ignoring room {room:?}, not a room id");
+        } else if !rooms.contains(&room) {
+            rooms.push(room);
+        }
+    }
+    intent.rooms = rooms;
+    Some(intent)
+}
+
+impl ResumeIntent {
+    /// The cause as the room reads it in the prefix.
+    pub fn label(&self) -> &'static str {
+        match self.cause.as_str() {
+            "settings" => "perubahan setting",
+            "deploy" => "deploy",
+            "crash" => "crash",
+            "oom" => "kehabisan memori",
+            // restart, worker_lost, reclaim, and anything newer
+            _ => "restart",
+        }
+    }
+
+    /// What the first reply in a resumed room starts with (D5).
+    pub fn prefix(&self) -> String {
+        format!("(lanjut setelah {})", self.label())
+    }
+
+    /// The text of the synthetic message the resume turn answers.
+    fn prompt(&self, now_ms: u64) -> String {
+        let prefix = self.prefix();
+        format!(
+            "Not a message from a person: your process was restarted after {label} (cause `{cause}`, \
+             resume {attempt}), and this turn picks up the work it cut short, which started {since}.\n\
+             \n\
+             Before you continue anything, check where things stand: this room's latest messages \
+             and your own last ones (poll back if they are not shown), the Work steps you own, and \
+             for code `git status`, the branch and any PR in the repo you were working in. Do not \
+             redo anything that already took effect: a message sent, a commit pushed, a PR opened, \
+             a step completed. Finish only what was left unfinished.\n\
+             \n\
+             Messages listed as new in this turn are still waiting for your answer: answer them \
+             here. Leave the rest of the room alone; anything else addressed to you gets a turn of \
+             its own.\n\
+             \n\
+             Start the first message you send in this room with \"{prefix}\".\n\
+             \n\
+             If nothing was left unfinished and no message here waits for you, send nothing: no \
+             nubi_send, post set to false and an empty text.",
+            label = self.label(),
+            cause = self.cause,
+            attempt = self.attempt.max(1),
+            since = age(self.since_ms, now_ms),
+        )
+    }
+
+    fn trigger(&self, now_ms: u64) -> Trigger {
+        Trigger {
+            sender: RESUME_SENDER.into(),
+            text: self.prompt(now_ms),
+            index: RESUME_INDEX,
+            mentions: Vec::new(),
+            cc: Vec::new(),
+            timestamp_ms: now_ms,
+            attachments: Vec::new(),
+            resume: true,
+        }
+    }
+}
+
+/// The synthetic message of a resume turn.
+fn is_resume_trigger(t: &Trigger) -> bool {
+    t.resume
 }
 
 /// How often pending read offsets are pushed to the server.
@@ -685,6 +820,17 @@ struct Shared {
     live_sent: Mutex<HashMap<String, Vec<String>>>,
     /// What the agent is doing, as people see it (see [`crate::status`]).
     status: Arc<StatusReporter>,
+    /// Rooms resumed after a restart whose first reply is still to come,
+    /// with the prefix it starts with (`NUBI_RESUME`).
+    /// Per room: the prefix its first reply after a restart owes, and when
+    /// the room's resume turn ended (it lapses [`RESUME_PREFIX_TTL`] after;
+    /// `None` while that turn is still to run or running).
+    resume_prefix: Mutex<HashMap<String, (String, Option<Instant>)>>,
+    /// [`RESUME_PREFIX_TTL`], in ms; tests shorten it.
+    resume_prefix_ttl_ms: AtomicU64,
+    /// Per room: what the restart cut short ("deploy"), until its resume
+    /// turn ends, for the line a failed one posts.
+    resume_label: Mutex<HashMap<String, &'static str>>,
 }
 
 /// The main agent that listens to nubi and responds via a harness CLI
@@ -813,6 +959,9 @@ impl Agent {
             live_rx: Mutex::new(Some(live_rx)),
             live_sent: Mutex::new(HashMap::new()),
             status,
+            resume_prefix: Mutex::new(HashMap::new()),
+            resume_prefix_ttl_ms: AtomicU64::new(RESUME_PREFIX_TTL.as_millis() as u64),
+            resume_label: Mutex::new(HashMap::new()),
         };
         if let Err(e) = shared.apply_mandate() {
             eprintln!("[nubi-agent] Cannot inject skills: {}", e);
@@ -915,6 +1064,12 @@ impl Agent {
         }
     }
 
+    /// Pick up work a restart cut short: one turn in each of the intent's
+    /// rooms. `run` does this on its own from `NUBI_RESUME`.
+    pub fn resume(&self, intent: &ResumeIntent) {
+        self.shared.resume(intent);
+    }
+
     /// Run the agent (blocking)
     pub async fn run(&mut self) -> anyhow::Result<()> {
         // Verify setup
@@ -939,6 +1094,9 @@ impl Agent {
         if self.shared.config.heartbeat_url.is_some() {
             tokio::spawn(Arc::clone(&self.shared).heartbeat());
         }
+        // Armed when the stream first opens, not at start: a slow connect
+        // must not let the resume turn run before the replayed mentions.
+        let mut resume_intent = resume_from(std::env::var(RESUME_ENV).ok().as_deref());
 
         let sse_url = self.shared.nubi.stream_url(&self.shared.config.rooms);
 
@@ -981,6 +1139,9 @@ impl Agent {
                         // up room ingestion. Refreshes serialise on their own lock.
                         let shared = Arc::clone(&self.shared);
                         tokio::spawn(async move { shared.on_mandate_update(&ev.data).await });
+                    }
+                    Ok(eventsource_client::SSE::Connected(_)) => {
+                        self.shared.on_stream_open(&mut resume_intent);
                     }
                     Ok(_) => {}
                     Err(eventsource_client::Error::StreamClosed) => {
@@ -1169,6 +1330,12 @@ fn parse_thread_room(room_id: &str) -> Option<(String, u64)> {
     let rest = room_id.strip_prefix("thread.")?;
     let (parent, index) = rest.rsplit_once('.')?;
     Some((parent.to_string(), index.parse().ok()?))
+}
+
+/// The one line a room gets when its resume turn failed, naming what the
+/// restart cut short ("deploy").
+fn resume_failed_text(label: &str) -> String {
+    format!("Gagal lanjut setelah {label}. Mention lagi buat coba ulang.")
 }
 
 /// One line, at most `max` characters.
@@ -1527,6 +1694,7 @@ impl Shared {
             cc: entry.cc_list(),
             timestamp_ms: entry.timestamp_ms,
             attachments,
+            resume: false,
         };
         if !self.steer(&room_id, &trigger).await {
             self.enqueue(&room_id, trigger);
@@ -2296,13 +2464,102 @@ impl Shared {
         }
     }
 
+    /// Queue a resume turn in each of the intent's rooms, ahead of what is
+    /// already waiting there so it is answered with it, and note the prefix
+    /// each room's first reply starts with.
+    fn resume(self: &Arc<Self>, intent: &ResumeIntent) {
+        self.owe_prefix(intent);
+        self.queue_resume(intent);
+    }
+
+    /// The stream is open: arm the resume, once per process. The prefix is
+    /// owed from now, so a replayed mention answered before the resume turn
+    /// runs still carries it; the turn itself waits for the replay.
+    fn on_stream_open(self: &Arc<Self>, intent: &mut Option<ResumeIntent>) {
+        let Some(intent) = intent.take() else {
+            return;
+        };
+        self.owe_prefix(&intent);
+        let shared = Arc::clone(self);
+        tokio::spawn(async move {
+            tokio::time::sleep(RESUME_DELAY).await;
+            shared.queue_resume(&intent);
+        });
+    }
+
+    /// Note the prefix each of the intent's rooms' first reply starts with.
+    fn owe_prefix(&self, intent: &ResumeIntent) {
+        let mut owed = self.resume_prefix.lock().unwrap();
+        let mut labels = self.resume_label.lock().unwrap();
+        for room in &intent.rooms {
+            owed.insert(room.clone(), (intent.prefix(), None));
+            labels.insert(room.clone(), intent.label());
+        }
+    }
+
+    /// The prefix `room_id` still owes, if it has not lapsed.
+    fn owed_prefix(&self, room_id: &str) -> Option<String> {
+        let ttl = Duration::from_millis(self.resume_prefix_ttl_ms.load(Ordering::Relaxed));
+        let mut owed = self.resume_prefix.lock().unwrap();
+        match owed.get(room_id) {
+            Some((_, Some(ended))) if ended.elapsed() >= ttl => {
+                owed.remove(room_id);
+                None
+            }
+            Some((prefix, _)) => Some(prefix.clone()),
+            None => None,
+        }
+    }
+
+    /// The room's resume turn ended: the prefix it still owes starts to
+    /// lapse from now.
+    fn resume_turn_ended(&self, room_id: &str) {
+        if let Some((_, ended)) = self.resume_prefix.lock().unwrap().get_mut(room_id) {
+            ended.get_or_insert_with(Instant::now);
+        }
+    }
+
+    /// Take the prefix `room_id` owes: its reply carries it, or it is dropped.
+    fn take_prefix(&self, room_id: &str) -> Option<String> {
+        let prefix = self.owed_prefix(room_id);
+        self.resume_prefix.lock().unwrap().remove(room_id);
+        prefix
+    }
+
+    /// Queue the resume turns, ahead of what is waiting in each room.
+    fn queue_resume(self: &Arc<Self>, intent: &ResumeIntent) {
+        if intent.rooms.is_empty() {
+            eprintln!(
+                "[nubi-agent] Resuming after {} with no room to resume in; nothing to do",
+                intent.cause
+            );
+            return;
+        }
+        eprintln!(
+            "[nubi-agent] Resuming after {} (attempt {}) in {}",
+            intent.cause,
+            intent.attempt,
+            intent.rooms.join(", ")
+        );
+        let now = now_ms();
+        for room in &intent.rooms {
+            self.enqueue_at(room, intent.trigger(now), true);
+        }
+    }
+
     fn enqueue(self: &Arc<Self>, room_id: &str, trigger: Trigger) {
+        self.enqueue_at(room_id, trigger, false);
+    }
+
+    /// Queue a message for its room's turn, at the back or the front.
+    fn enqueue_at(self: &Arc<Self>, room_id: &str, trigger: Trigger, front: bool) {
         let mut dispatch = self.dispatch.lock().unwrap();
-        dispatch
-            .pending
-            .entry(room_id.to_string())
-            .or_default()
-            .push(trigger);
+        let pending = dispatch.pending.entry(room_id.to_string()).or_default();
+        if front {
+            pending.insert(0, trigger);
+        } else {
+            pending.push(trigger);
+        }
         dispatch
             .last_queued
             .insert(room_id.to_string(), std::time::Instant::now());
@@ -2430,6 +2687,11 @@ impl Shared {
         let Some(newest) = triggers.last() else {
             return Ok(TurnEnd::Answered);
         };
+        // Only a resume turn: it may end without a word when nothing was
+        // left to do, and a failure gets one line instead of the apology.
+        // A mention handed in meanwhile ends that (see below); if the turn
+        // fails, such a mention is given back and gets a turn of its own.
+        let resume_only = triggers.iter().all(is_resume_trigger);
         let answering = Answering {
             offsets: Arc::clone(&self.offsets),
             room_id: room_id.to_string(),
@@ -2471,7 +2733,13 @@ impl Shared {
         self.prime_buffer(room_id).await;
         let thread = self.thread_anchor(room_id).await;
         let journal = self.journal_tail(room_id);
-        let mut indexes: Vec<u64> = triggers.iter().map(|t| t.index).collect();
+        // The resume trigger is not a room message: excluding its index would
+        // drop the room's real message #0 from the context.
+        let mut indexes: Vec<u64> = triggers
+            .iter()
+            .filter(|t| !t.resume)
+            .map(|t| t.index)
+            .collect();
         // Only a live session takes messages mid-turn; without one, nothing
         // finds the slot to steer into.
         let steering = self.start_steering(room_id, thread.clone());
@@ -2479,6 +2747,9 @@ impl Shared {
         // said nothing) also gets what was handed to the one before, which
         // may never have reached the model.
         let mut all = triggers.to_vec();
+        // The prefix the room owes, read once: the prompt asks for it and
+        // the reply gets it, even if it lapses while the turn runs.
+        let owed_at_start = self.owed_prefix(room_id);
 
         let started = Instant::now();
         let mut session = self.session_for(room_id);
@@ -2520,6 +2791,14 @@ impl Shared {
                 resumed,
             };
             let mut prompt = self.runtime.build_prompt(&turn);
+            if !all.iter().any(is_resume_trigger) {
+                if let Some(prefix) = &owed_at_start {
+                    prompt.push_str(&format!(
+                        "\n\n(You were restarted and have not written in this room since: \
+                         start the first message you send here with \"{prefix}\".)"
+                    ));
+                }
+            }
             if nudged {
                 prompt.push_str(
                     "\n\n[Your previous attempt produced no reply at all. Answer in text, or \
@@ -2555,6 +2834,18 @@ impl Shared {
 
             let last_error = match result {
                 Ok(out) if !out.is_error && !out.is_silent() => break Ok(out),
+                // Silence is fine for a resume turn, unless a mention was
+                // handed to it meanwhile: that one is owed an answer.
+                Ok(out)
+                    if !out.is_error && all.iter().all(is_resume_trigger) && {
+                        let handed = steering.drain();
+                        let quiet = handed.is_empty();
+                        steering.give_back(handed);
+                        quiet
+                    } =>
+                {
+                    break Ok(out)
+                }
                 Ok(out) if !out.is_error && !nudged => {
                     eprintln!("[nubi-agent] No reply from the model, asking once more");
                     nudged = true;
@@ -2617,11 +2908,40 @@ impl Shared {
                     "Couldn't finish that one ({}). Try again or ping me.",
                     short(&cause, 160)
                 );
-                let notice_room = self.notice_room(room_id, newest.index).await;
-                if let Err(e) = self
+                // Resume turn or mixed: a prefix left owed would start some
+                // unrelated reply later.
+                let label = if triggers.iter().any(is_resume_trigger) {
+                    self.resume_prefix.lock().unwrap().remove(room_id);
+                    self.resume_label.lock().unwrap().remove(room_id)
+                } else {
+                    None
+                };
+                if resume_only {
+                    // The room was waiting on this agent, so say it in one
+                    // line, at the top level: the synthetic trigger is no
+                    // message to thread on.
+                    let text = resume_failed_text(label.unwrap_or("restart"));
+                    eprintln!("[nubi-agent] Resume turn in {} failed: {}", room_id, cause);
+                    if let Err(e) = self
+                        .nubi
+                        .post(
+                            room_id,
+                            Outgoing {
+                                text: &text,
+                                ..Default::default()
+                            },
+                        )
+                        .await
+                    {
+                        eprintln!(
+                            "[nubi-agent] Could not report the failed resume in {}: {}",
+                            room_id, e
+                        );
+                    }
+                } else if let Err(e) = self
                     .nubi
                     .post(
-                        &notice_room,
+                        &self.notice_room(room_id, newest.index).await,
                         Outgoing {
                             text: &apology,
                             ..Default::default()
@@ -2667,7 +2987,16 @@ impl Shared {
         };
         // Messages for the family's other rooms, answered in this turn.
         let _others_answered = self.answered_elsewhere(room_id, &others);
-        let last_index = joined.iter().map(|t| t.index).fold(newest.index, u64::max);
+        // A mention handed in meanwhile was answered too: no longer a turn
+        // that may stay silent.
+        let resume_only = resume_only && joined.is_empty();
+        let mut last_index = joined.iter().map(|t| t.index).fold(newest.index, u64::max);
+        if resume_only {
+            // The synthetic message has no place in the room: the session
+            // has seen the room up to what was delivered.
+            let seen = self.offsets.lock().unwrap().seen.get(room_id).copied();
+            last_index = last_index.max(seen.unwrap_or(0));
+        }
 
         // Remember the conversation for the room's next message.
         if let Some(s) = &session {
@@ -2679,12 +3008,41 @@ impl Shared {
             Some(r) => (r.post, r.text, r.mentions, r.cc),
             None => (true, out.text.clone(), Vec::new(), Vec::new()),
         };
-        let text = text.trim().to_string();
+        let mut text = text.trim().to_string();
         let outcome = if !post || text.is_empty() {
             Outcome::Tools
         } else {
             Outcome::Posted
         };
+        // The first reply after a restart says so (D5). A turn that ended
+        // without a word leaves it for the next one.
+        // A reply sent with nubi_send in a live session counts (the prompt
+        // told it to start with the prefix).
+        let wrote = outcome == Outcome::Posted
+            || self
+                .live_sent
+                .lock()
+                .unwrap()
+                .get(room_id)
+                .is_some_and(|sent| sent.iter().any(|r| r == room_id));
+        if triggers.iter().any(is_resume_trigger) {
+            self.resume_label.lock().unwrap().remove(room_id);
+            self.resume_turn_ended(room_id);
+        }
+        if wrote && !(resume_only && out.is_silent()) {
+            let prefix = match &owed_at_start {
+                Some(prefix) => {
+                    self.resume_prefix.lock().unwrap().remove(room_id);
+                    Some(prefix.clone())
+                }
+                None => self.take_prefix(room_id),
+            };
+            if let (Some(prefix), Outcome::Posted) = (prefix, outcome) {
+                if !text.starts_with(&prefix) {
+                    text = format!("{prefix} {text}");
+                }
+            }
+        }
 
         let mut status = "replied".to_string();
         let summary = match outcome {
@@ -3682,6 +4040,7 @@ mod tests {
             cc: Vec::new(),
             timestamp_ms: now_ms(),
             attachments: vec![],
+            resume: false,
         }
     }
 
@@ -6372,5 +6731,564 @@ done
         let ctx = vec![bmsg(2), bmsg(0), bmsg(3)];
         let plan = context_fetch_plan(&ctx, 10);
         assert_eq!(plan, vec![(2, 3), (0, 2)]);
+    }
+
+    // NUBI_RESUME (K7)
+
+    fn intent(rooms: &[&str]) -> ResumeIntent {
+        ResumeIntent {
+            cause: "deploy".into(),
+            since_ms: now_ms() - 120_000,
+            rooms: rooms.iter().map(|r| r.to_string()).collect(),
+            attempt: 1,
+        }
+    }
+
+    /// Wait until no room has a turn queued or running.
+    async fn turns_done(agent: &Agent) {
+        for _ in 0..600 {
+            if agent.shared.dispatch.lock().unwrap().active.is_empty() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("turns still running");
+    }
+
+    #[test]
+    fn resume_env_valid() {
+        let got = resume_from(Some(
+            r#"{"cause":"deploy","since_ms":1796690000000,"rooms":["room-a"],"attempt":1}"#,
+        ))
+        .unwrap();
+        assert_eq!(
+            got,
+            ResumeIntent {
+                cause: "deploy".into(),
+                since_ms: 1_796_690_000_000,
+                rooms: vec!["room-a".into()],
+                attempt: 1,
+            }
+        );
+        assert_eq!(got.prefix(), "(lanjut setelah deploy)");
+    }
+
+    #[test]
+    fn resume_env_missing_or_blank_is_a_normal_start() {
+        assert_eq!(resume_from(None), None);
+        assert_eq!(resume_from(Some("")), None);
+        assert_eq!(resume_from(Some("  \n")), None);
+    }
+
+    #[test]
+    fn resume_env_that_cannot_be_read_is_a_normal_start() {
+        assert_eq!(resume_from(Some("{not json")), None);
+        assert_eq!(
+            resume_from(Some(r#"{"cause":"deploy"}"#)),
+            None,
+            "no since_ms"
+        );
+        assert_eq!(resume_from(Some(r#"{"since_ms":1}"#)), None, "no cause");
+        assert_eq!(resume_from(Some(r#"{"cause":"  ","since_ms":1}"#)), None);
+        // since_ms is a u64, so serde refuses a negative one.
+        assert_eq!(
+            resume_from(Some(r#"{"cause":"deploy","since_ms":-5}"#)),
+            None
+        );
+        assert_eq!(resume_from(Some(r#"["deploy"]"#)), None);
+    }
+
+    #[test]
+    fn resume_env_rooms_empty_multiple_and_bad() {
+        let none = resume_from(Some(r#"{"cause":"crash","since_ms":1,"rooms":[]}"#)).unwrap();
+        assert!(none.rooms.is_empty());
+        assert_eq!(none.attempt, 0);
+        let absent = resume_from(Some(r#"{"cause":"crash","since_ms":1}"#)).unwrap();
+        assert!(absent.rooms.is_empty());
+
+        let many = resume_from(Some(
+            r#"{"cause":"oom","since_ms":1,"rooms":["general","dm.a.b","general","../etc","thread.pr-review.7",""],"attempt":2}"#,
+        ))
+        .unwrap();
+        assert_eq!(many.rooms, vec!["general", "dm.a.b", "thread.pr-review.7"]);
+        assert_eq!(many.attempt, 2);
+    }
+
+    #[test]
+    fn resume_prefix_names_the_cause() {
+        let label = |cause: &str| {
+            ResumeIntent {
+                cause: cause.into(),
+                ..intent(&[])
+            }
+            .prefix()
+        };
+        assert_eq!(label("settings"), "(lanjut setelah perubahan setting)");
+        assert_eq!(label("deploy"), "(lanjut setelah deploy)");
+        assert_eq!(label("crash"), "(lanjut setelah crash)");
+        assert_eq!(label("oom"), "(lanjut setelah kehabisan memori)");
+        for other in ["restart", "worker_lost", "reclaim", "something-new"] {
+            assert_eq!(label(other), "(lanjut setelah restart)");
+        }
+    }
+
+    #[tokio::test]
+    async fn resume_runs_one_turn_in_each_room_and_prefixes_the_reply() {
+        let engine = MockEngine::start(MockState::default()).await;
+        let (agent, fake) = agent(&engine, AgentConfig::default()).await;
+        agent.resume(&intent(&["general", "docs"]));
+        posts_reach(&engine, 2).await;
+        turns_done(&agent).await;
+
+        assert_eq!(fake.runs.load(Ordering::SeqCst), 2);
+        let prompts = fake.prompts.lock().unwrap().clone();
+        for room in ["general", "docs"] {
+            let p = prompts
+                .iter()
+                .find(|p| p.starts_with(&format!("room {room}\n")))
+                .unwrap_or_else(|| panic!("no turn in {room}: {prompts:?}"));
+            assert!(
+                p.contains("new #0 system: Not a message from a person"),
+                "{p}"
+            );
+            assert!(p.contains("restarted after deploy"), "{p}");
+            assert!(p.contains("git status"), "{p}");
+            assert!(p.contains("\"(lanjut setelah deploy)\""), "{p}");
+        }
+        let posts = engine.state().posts.clone();
+        let mut rooms: Vec<&str> = posts.iter().map(|(r, _)| r.as_str()).collect();
+        rooms.sort();
+        assert_eq!(rooms, vec!["docs", "general"]);
+        for text in posted_texts(&engine) {
+            assert_eq!(
+                text,
+                "(lanjut setelah deploy) Refunds take 30 days from purchase."
+            );
+        }
+        // Only the first reply carries it.
+        agent.shared.reply("general", &[trigger()]).await.unwrap();
+        let texts = posted_texts(&engine);
+        assert_eq!(texts.last().unwrap(), "Refunds take 30 days from purchase.");
+    }
+
+    #[tokio::test]
+    async fn resume_with_no_rooms_runs_nothing() {
+        let engine = MockEngine::start(MockState::default()).await;
+        let (agent, fake) = agent(&engine, AgentConfig::default()).await;
+        agent.resume(&intent(&[]));
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        turns_done(&agent).await;
+        assert_eq!(fake.runs.load(Ordering::SeqCst), 0);
+        assert!(engine.state().posts.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_resume_turn_with_nothing_pending_stays_silent() {
+        let engine = MockEngine::start(MockState::default()).await;
+        let (agent, fake) = agent(&engine, AgentConfig::default()).await;
+        fake.silent_runs.store(1, Ordering::SeqCst);
+        agent.resume(&intent(&["general"]));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        turns_done(&agent).await;
+        assert_eq!(fake.runs.load(Ordering::SeqCst), 1, "not nudged");
+        assert!(engine.state().posts.is_empty(), "nothing posted");
+
+        // The prefix waits for the first real reply, and the turn is told.
+        agent.shared.reply("general", &[trigger()]).await.unwrap();
+        let prompts = fake.prompts.lock().unwrap().clone();
+        assert!(prompts[1].contains("You were restarted"), "{}", prompts[1]);
+        assert_eq!(
+            posted_texts(&engine),
+            vec!["(lanjut setelah deploy) Refunds take 30 days from purchase."]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_pending_mention_is_answered_in_the_resume_turn() {
+        let engine = MockEngine::start(MockState::default()).await;
+        let config = AgentConfig {
+            coalesce_ms: 200,
+            ..AgentConfig::default()
+        };
+        let (agent, fake) = agent(&engine, config).await;
+        agent
+            .shared
+            .ingest(&sse("general", 1, "@support-bot fix the build"))
+            .await
+            .unwrap();
+        agent.resume(&intent(&["general"]));
+        posts_reach(&engine, 1).await;
+        turns_done(&agent).await;
+
+        assert_eq!(fake.runs.load(Ordering::SeqCst), 1, "one turn for both");
+        let prompt = fake.prompts.lock().unwrap()[0].clone();
+        let resume = prompt.find("new #0 system:").unwrap();
+        let mention = prompt.find("new #1 ").unwrap();
+        assert!(resume < mention, "{prompt}");
+        assert_eq!(
+            posted_texts(&engine),
+            vec!["(lanjut setelah deploy) Refunds take 30 days from purchase."]
+        );
+        assert_eq!(committable(&agent, "general"), 1);
+    }
+
+    #[test]
+    fn a_real_system_message_at_index_0_is_not_a_resume_trigger() {
+        assert!(!is_resume_trigger(&trigger_at(0, "system", "Step started")));
+    }
+
+    #[tokio::test]
+    async fn a_turn_that_says_nothing_keeps_the_prefix_for_the_next() {
+        let engine = MockEngine::start(MockState::default()).await;
+        let (agent, fake) = agent(&engine, AgentConfig::default()).await;
+        fake.silent_runs.store(1, Ordering::SeqCst);
+        agent.resume(&intent(&["general"]));
+        turns_done(&agent).await;
+
+        // Answered via tools without a word in this room: still owed.
+        *fake.reply.write().unwrap() = Some(StructuredReply {
+            text: String::new(),
+            mentions: vec![],
+            cc: vec![],
+            post: false,
+        });
+        agent.shared.reply("general", &[trigger()]).await.unwrap();
+        assert!(engine.state().posts.is_empty());
+
+        *fake.reply.write().unwrap() = None;
+        agent.shared.reply("general", &[trigger()]).await.unwrap();
+        assert_eq!(
+            posted_texts(&engine),
+            vec!["(lanjut setelah deploy) Refunds take 30 days from purchase."]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_failed_resume_turn_leaves_no_prefix_behind() {
+        let engine = MockEngine::start(MockState::default()).await;
+        let config = AgentConfig {
+            notices_in_thread: true,
+            ..AgentConfig::default()
+        };
+        let (agent, fake) = agent(&engine, config).await;
+        fake.fail_runs.store(10, Ordering::SeqCst);
+        agent.resume(&intent(&["general"]));
+        turns_done(&agent).await;
+        fake.fail_runs.store(0, Ordering::SeqCst);
+
+        agent.shared.reply("general", &[trigger()]).await.unwrap();
+        assert_eq!(
+            posted_texts(&engine),
+            vec![
+                "Gagal lanjut setelah deploy. Mention lagi buat coba ulang.",
+                "Refunds take 30 days from purchase.",
+            ]
+        );
+        assert!(engine.state().threads_opened.is_empty(), "no thread on #0");
+    }
+
+    #[tokio::test]
+    async fn a_mention_answered_before_the_resume_turn_carries_the_prefix() {
+        let engine = MockEngine::start(MockState::default()).await;
+        let (agent, _fake) = agent(&engine, AgentConfig::default()).await;
+        let intent = intent(&["general"]);
+        // Stream open: owed at once; the resume turn comes later.
+        agent.shared.owe_prefix(&intent);
+        agent.shared.reply("general", &[trigger()]).await.unwrap();
+        agent.shared.queue_resume(&intent);
+        turns_done(&agent).await;
+        let texts = posted_texts(&engine);
+        assert_eq!(
+            texts[0],
+            "(lanjut setelah deploy) Refunds take 30 days from purchase."
+        );
+        assert!(
+            texts[1..].iter().all(|t| !t.starts_with("(lanjut")),
+            "{texts:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_failed_resume_turn_says_so_in_one_line() {
+        let engine = MockEngine::start(MockState::default()).await;
+        let config = AgentConfig {
+            notices_in_thread: true,
+            ..AgentConfig::default()
+        };
+        let (agent, fake) = agent(&engine, config).await;
+        fake.fail_runs.store(10, Ordering::SeqCst);
+        agent.resume(&intent(&["general"]));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        turns_done(&agent).await;
+        assert!(fake.runs.load(Ordering::SeqCst) >= 1);
+        assert_eq!(
+            posted_texts(&engine),
+            vec!["Gagal lanjut setelah deploy. Mention lagi buat coba ulang."]
+        );
+        assert!(
+            engine.state().threads_opened.is_empty(),
+            "top level, no thread"
+        );
+    }
+
+    #[test]
+    fn resume_failed_text_names_the_cause() {
+        assert_eq!(
+            resume_failed_text("restart"),
+            "Gagal lanjut setelah restart. Mention lagi buat coba ulang."
+        );
+    }
+
+    fn push_message(agent: &Agent, room: &str, index: u64, sender: &str, text: &str) {
+        agent.shared.buffer.lock().unwrap().push(
+            room,
+            &crate::types::LogEntry {
+                global_index: index,
+                sender: sender.into(),
+                timestamp_ms: now_ms(),
+                sender_kind: None,
+                payload: crate::types::Payload {
+                    payload_type: "message".into(),
+                    parts: vec![crate::types::Part {
+                        kind: "text".into(),
+                        text: Some(text.into()),
+                        file: None,
+                    }],
+                    mentions: None,
+                    metadata: None,
+                },
+            },
+        );
+    }
+
+    #[tokio::test]
+    async fn a_failed_mixed_resume_turn_leaves_no_prefix_behind() {
+        let engine = MockEngine::start(MockState::default()).await;
+        let (agent, fake) = agent(&engine, AgentConfig::default()).await;
+        let intent = intent(&["general"]);
+        agent.shared.owe_prefix(&intent);
+        fake.fail_runs.store(10, Ordering::SeqCst);
+        agent
+            .shared
+            .reply("general", &[intent.trigger(now_ms()), trigger()])
+            .await
+            .unwrap();
+        fake.fail_runs.store(0, Ordering::SeqCst);
+        agent.shared.reply("general", &[trigger()]).await.unwrap();
+        let texts = posted_texts(&engine);
+        assert_eq!(texts.last().unwrap(), "Refunds take 30 days from purchase.");
+    }
+
+    #[tokio::test]
+    async fn two_failed_resume_rooms_each_get_one_line() {
+        let engine = MockEngine::start(MockState::default()).await;
+        let config = AgentConfig {
+            notices_in_thread: true,
+            ..AgentConfig::default()
+        };
+        let (agent, fake) = agent(&engine, config).await;
+        fake.fail_runs.store(100, Ordering::SeqCst);
+        agent.resume(&intent(&["general", "docs"]));
+        for _ in 0..600 {
+            if agent.shared.dispatch.lock().unwrap().active.is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let mut rooms: Vec<String> = engine
+            .state()
+            .posts
+            .iter()
+            .map(|(r, _)| r.clone())
+            .collect();
+        rooms.sort();
+        assert_eq!(rooms, vec!["docs", "general"], "one line each");
+        assert!(posted_texts(&engine)
+            .iter()
+            .all(|t| t == "Gagal lanjut setelah deploy. Mention lagi buat coba ulang."));
+        assert!(engine.state().threads_opened.is_empty());
+        assert!(agent.shared.resume_prefix.lock().unwrap().is_empty());
+        assert!(agent.shared.resume_label.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_failed_resume_after_a_prefixed_reply_names_the_cause() {
+        let engine = MockEngine::start(MockState::default()).await;
+        let (agent, fake) = agent(&engine, AgentConfig::default()).await;
+        let intent = intent(&["general"]);
+        agent.shared.owe_prefix(&intent);
+        agent.shared.reply("general", &[trigger()]).await.unwrap();
+        fake.fail_runs.store(10, Ordering::SeqCst);
+        agent.shared.queue_resume(&intent);
+        turns_done(&agent).await;
+        assert_eq!(
+            posted_texts(&engine),
+            vec![
+                "(lanjut setelah deploy) Refunds take 30 days from purchase.",
+                "Gagal lanjut setelah deploy. Mention lagi buat coba ulang.",
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn the_prefix_lapses_after_a_silent_resume_turn() {
+        let engine = MockEngine::start(MockState::default()).await;
+        let (agent, fake) = agent(&engine, AgentConfig::default()).await;
+        agent
+            .shared
+            .resume_prefix_ttl_ms
+            .store(1, Ordering::Relaxed);
+        fake.silent_runs.store(1, Ordering::SeqCst);
+        agent.resume(&intent(&["general"]));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        turns_done(&agent).await;
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        agent.shared.reply("general", &[trigger()]).await.unwrap();
+        assert!(!fake.prompts.lock().unwrap()[1].contains("You were restarted"));
+        assert_eq!(
+            posted_texts(&engine),
+            vec!["Refunds take 30 days from purchase."]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_prefix_that_lapses_during_the_turn_still_starts_its_reply() {
+        let engine = MockEngine::start(MockState::default()).await;
+        let (agent, fake) = agent(&engine, AgentConfig::default()).await;
+        agent
+            .shared
+            .resume_prefix_ttl_ms
+            .store(200, Ordering::Relaxed);
+        agent.shared.owe_prefix(&intent(&["general"]));
+        agent.shared.resume_turn_ended("general");
+        // Owed when the turn starts, lapsed by the time it ends.
+        fake.run_ms.store(400, Ordering::SeqCst);
+        agent.shared.reply("general", &[trigger()]).await.unwrap();
+        assert!(fake.prompts.lock().unwrap()[0].contains("You were restarted"));
+        assert_eq!(
+            posted_texts(&engine),
+            vec!["(lanjut setelah deploy) Refunds take 30 days from purchase."]
+        );
+        assert!(agent.shared.resume_prefix.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn the_prefix_does_not_lapse_before_the_resume_turn_ends() {
+        // A long resume turn, or one queued behind other work: the TTL is
+        // long gone by the time it posts, and the prefix is still owed.
+        let engine = MockEngine::start(MockState::default()).await;
+        let (agent, fake) = agent(&engine, AgentConfig::default()).await;
+        agent
+            .shared
+            .resume_prefix_ttl_ms
+            .store(1, Ordering::Relaxed);
+        fake.run_ms.store(50, Ordering::SeqCst);
+        let intent = intent(&["general"]);
+        agent.shared.owe_prefix(&intent);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        agent
+            .shared
+            .reply("general", &[intent.trigger(now_ms())])
+            .await
+            .unwrap();
+        assert_eq!(
+            posted_texts(&engine),
+            vec!["(lanjut setelah deploy) Refunds take 30 days from purchase."]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_send_only_to_another_room_leaves_the_prefix_owed() {
+        let engine = MockEngine::start(MockState::default()).await;
+        let (agent, fake) = agent(&engine, AgentConfig::default()).await;
+        let dir = temp_workspace();
+        *fake.live_cmd.write().unwrap() = Some(fake_live_cli(&dir));
+        agent.shared.owe_prefix(&intent(&["github"]));
+        agent
+            .shared
+            .ingest(&sse_from(
+                "github",
+                1,
+                "system",
+                now_ms(),
+                "[GitHub] CI passed @support-bot, post it elsewhere",
+            ))
+            .await
+            .unwrap();
+        wait_until(|| live_inputs(&dir).len() == 1).await;
+        wait_until(|| agent.shared.offsets.lock().unwrap().unanswered.is_empty()).await;
+        wait_until(|| agent.shared.dispatch.lock().unwrap().active.is_empty()).await;
+        // It wrote in pr-review only: github's first reply is still to come.
+        assert_eq!(
+            agent.shared.owed_prefix("github").as_deref(),
+            Some("(lanjut setelah deploy)")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_mention_handed_to_a_silent_resume_turn_gets_an_answer() {
+        let engine = MockEngine::start(MockState::default()).await;
+        let (agent, fake) = agent(&engine, AgentConfig::default()).await;
+        let shared = &agent.shared;
+        // The resume run is under way when a mention is handed to it, and
+        // it ends without a word.
+        fake.block_runs.store(true, Ordering::SeqCst);
+        fake.silent_runs.store(1, Ordering::SeqCst);
+        shared.resume(&intent(&["general"]));
+        wait_until(|| shared.steering.lock().unwrap().contains_key("general")).await;
+        shared
+            .steering
+            .lock()
+            .unwrap()
+            .get_mut("general")
+            .unwrap()
+            .joined
+            .push(trigger_at(2, "aprido", "@support-bot are you back?"));
+        fake.block_runs.store(false, Ordering::SeqCst);
+        turns_done(&agent).await;
+        // Asked once more with the mention, and the answer carries the prefix.
+        assert_eq!(fake.runs.load(Ordering::SeqCst), 2);
+        assert!(
+            fake.prompts.lock().unwrap()[1].contains("are you back?"),
+            "{:?}",
+            fake.prompts.lock().unwrap()
+        );
+        assert_eq!(
+            posted_texts(&engine),
+            vec!["(lanjut setelah deploy) Refunds take 30 days from purchase."]
+        );
+    }
+
+    #[tokio::test]
+    async fn the_stream_opening_arms_the_resume_once() {
+        let engine = MockEngine::start(MockState::default()).await;
+        let (agent, fake) = agent(&engine, AgentConfig::default()).await;
+        let mut pending = Some(intent(&["general"]));
+        agent.shared.on_stream_open(&mut pending);
+        assert!(pending.is_none());
+        // Owed at once, the turn only after the replay window.
+        assert!(agent.shared.owed_prefix("general").is_some());
+        tokio::time::sleep(RESUME_DELAY / 2).await;
+        assert_eq!(fake.runs.load(Ordering::SeqCst), 0);
+        assert!(agent.shared.dispatch.lock().unwrap().active.is_empty());
+        tokio::time::sleep(RESUME_DELAY).await;
+        turns_done(&agent).await;
+        assert_eq!(fake.runs.load(Ordering::SeqCst), 1);
+        // A reconnect arms nothing again.
+        agent.shared.on_stream_open(&mut pending);
+        tokio::time::sleep(RESUME_DELAY + Duration::from_millis(500)).await;
+        turns_done(&agent).await;
+        assert_eq!(fake.runs.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn a_resume_turn_keeps_the_rooms_message_0_in_context() {
+        let engine = MockEngine::start(MockState::default()).await;
+        let (agent, fake) = agent(&engine, AgentConfig::default()).await;
+        push_message(&agent, "general", 0, "alice", "first words");
+        agent.resume(&intent(&["general"]));
+        turns_done(&agent).await;
+        let prompt = fake.prompts.lock().unwrap()[0].clone();
+        assert!(prompt.contains("ctx #0 alice: first words"), "{prompt}");
     }
 }

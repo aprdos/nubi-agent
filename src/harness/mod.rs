@@ -1701,6 +1701,7 @@ mod tests {
             cc: Vec::new(),
             timestamp_ms: now_ms(),
             attachments: vec![],
+            resume: false,
         }
     }
 
