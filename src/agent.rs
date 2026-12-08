@@ -52,6 +52,132 @@ pub fn coalesce_ms_from(raw: Option<&str>) -> u64 {
     }
 }
 
+/// The env var a launcher sets when it starts the agent again after cutting
+/// a run short (a deploy, a crash, a settings change): the agent then picks
+/// up where it left off without waiting for a new mention.
+pub const RESUME_ENV: &str = "NUBI_RESUME";
+
+/// How long after the stream opens the resume turns are queued, so the
+/// mentions the launcher replays (`answer_since_ms`) are already pending and
+/// are answered in the same turn.
+const RESUME_DELAY: Duration = Duration::from_secs(3);
+
+/// The synthetic message a resume turn answers: `system`, so it owes the
+/// room no reply, at an index no real message has.
+const RESUME_SENDER: &str = "system";
+const RESUME_INDEX: u64 = 0;
+
+/// What `NUBI_RESUME` says: why the run was cut short, when the interrupted
+/// work started, the rooms it was working in, and which resume of the chain
+/// this is.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct ResumeIntent {
+    pub cause: String,
+    pub since_ms: u64,
+    #[serde(default)]
+    pub rooms: Vec<String>,
+    #[serde(default)]
+    pub attempt: u32,
+}
+
+/// The resume intent from `NUBI_RESUME`. Unset means a normal start; a value
+/// that can't be read means a normal start too, with a warning, rather than
+/// refusing to start. Room ids that don't look like one are dropped, and
+/// duplicates kept once.
+pub fn resume_from(raw: Option<&str>) -> Option<ResumeIntent> {
+    let raw = raw?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let mut intent: ResumeIntent = match serde_json::from_str(raw) {
+        Ok(intent) => intent,
+        Err(e) => {
+            eprintln!("[nubi-agent] {RESUME_ENV} is not valid ({e}); starting without resuming");
+            return None;
+        }
+    };
+    intent.cause = intent.cause.trim().to_string();
+    if intent.cause.is_empty() {
+        eprintln!("[nubi-agent] {RESUME_ENV} has no cause; starting without resuming");
+        return None;
+    }
+    let mut rooms: Vec<String> = Vec::new();
+    for room in std::mem::take(&mut intent.rooms) {
+        let room = room.trim().to_string();
+        if !is_room_id(&room) {
+            eprintln!("[nubi-agent] {RESUME_ENV}: ignoring room {room:?}, not a room id");
+        } else if !rooms.contains(&room) {
+            rooms.push(room);
+        }
+    }
+    intent.rooms = rooms;
+    Some(intent)
+}
+
+impl ResumeIntent {
+    /// The cause as the room reads it in the prefix.
+    pub fn label(&self) -> &'static str {
+        match self.cause.as_str() {
+            "settings" => "perubahan setting",
+            "deploy" => "deploy",
+            "crash" => "crash",
+            "oom" => "kehabisan memori",
+            // restart, worker_lost, reclaim, and anything newer
+            _ => "restart",
+        }
+    }
+
+    /// What the first reply in a resumed room starts with (D5).
+    pub fn prefix(&self) -> String {
+        format!("(lanjut setelah {})", self.label())
+    }
+
+    /// The text of the synthetic message the resume turn answers.
+    fn prompt(&self, now_ms: u64) -> String {
+        let prefix = self.prefix();
+        format!(
+            "Not a message from a person: your process was restarted after {label} (cause `{cause}`, \
+             resume {attempt}), and this turn picks up the work it cut short, which started {since}.\n\
+             \n\
+             Before you continue anything, check where things stand: this room's latest messages \
+             and your own last ones (poll back if they are not shown), the Work steps you own, and \
+             for code `git status`, the branch and any PR in the repo you were working in. Do not \
+             redo anything that already took effect: a message sent, a commit pushed, a PR opened, \
+             a step completed. Finish only what was left unfinished.\n\
+             \n\
+             Messages listed as new in this turn are still waiting for your answer: answer them \
+             here. Leave the rest of the room alone; anything else addressed to you gets a turn of \
+             its own.\n\
+             \n\
+             Start the first message you send in this room with \"{prefix}\".\n\
+             \n\
+             If nothing was left unfinished and no message here waits for you, send nothing: no \
+             nubi_send, post set to false and an empty text.",
+            label = self.label(),
+            cause = self.cause,
+            attempt = self.attempt.max(1),
+            since = age(self.since_ms, now_ms),
+        )
+    }
+
+    fn trigger(&self, now_ms: u64) -> Trigger {
+        Trigger {
+            sender: RESUME_SENDER.into(),
+            text: self.prompt(now_ms),
+            index: RESUME_INDEX,
+            mentions: Vec::new(),
+            cc: Vec::new(),
+            timestamp_ms: now_ms,
+            attachments: Vec::new(),
+        }
+    }
+}
+
+/// The synthetic message of a resume turn.
+fn is_resume_trigger(t: &Trigger) -> bool {
+    t.sender == RESUME_SENDER && t.index == RESUME_INDEX
+}
+
 /// How often pending read offsets are pushed to the server.
 const OFFSET_FLUSH_SECS: u64 = 2;
 
@@ -685,6 +811,9 @@ struct Shared {
     live_sent: Mutex<HashMap<String, Vec<String>>>,
     /// What the agent is doing, as people see it (see [`crate::status`]).
     status: Arc<StatusReporter>,
+    /// Rooms resumed after a restart whose first reply is still to come,
+    /// with the prefix it starts with (`NUBI_RESUME`).
+    resume_prefix: Mutex<HashMap<String, String>>,
 }
 
 /// The main agent that listens to nubi and responds via a harness CLI
@@ -813,6 +942,7 @@ impl Agent {
             live_rx: Mutex::new(Some(live_rx)),
             live_sent: Mutex::new(HashMap::new()),
             status,
+            resume_prefix: Mutex::new(HashMap::new()),
         };
         if let Err(e) = shared.apply_mandate() {
             eprintln!("[nubi-agent] Cannot inject skills: {}", e);
@@ -915,6 +1045,12 @@ impl Agent {
         }
     }
 
+    /// Pick up work a restart cut short: one turn in each of the intent's
+    /// rooms. `run` does this on its own from `NUBI_RESUME`.
+    pub fn resume(&self, intent: &ResumeIntent) {
+        self.shared.resume(intent);
+    }
+
     /// Run the agent (blocking)
     pub async fn run(&mut self) -> anyhow::Result<()> {
         // Verify setup
@@ -938,6 +1074,13 @@ impl Agent {
         }
         if self.shared.config.heartbeat_url.is_some() {
             tokio::spawn(Arc::clone(&self.shared).heartbeat());
+        }
+        if let Some(intent) = resume_from(std::env::var(RESUME_ENV).ok().as_deref()) {
+            let shared = Arc::clone(&self.shared);
+            tokio::spawn(async move {
+                tokio::time::sleep(RESUME_DELAY).await;
+                shared.resume(&intent);
+            });
         }
 
         let sse_url = self.shared.nubi.stream_url(&self.shared.config.rooms);
@@ -2296,13 +2439,46 @@ impl Shared {
         }
     }
 
+    /// Queue a resume turn in each of the intent's rooms, ahead of what is
+    /// already waiting there so it is answered with it, and note the prefix
+    /// each room's first reply starts with.
+    fn resume(self: &Arc<Self>, intent: &ResumeIntent) {
+        if intent.rooms.is_empty() {
+            eprintln!(
+                "[nubi-agent] Resuming after {} with no room to resume in; nothing to do",
+                intent.cause
+            );
+            return;
+        }
+        eprintln!(
+            "[nubi-agent] Resuming after {} (attempt {}) in {}",
+            intent.cause,
+            intent.attempt,
+            intent.rooms.join(", ")
+        );
+        let now = now_ms();
+        for room in &intent.rooms {
+            self.resume_prefix
+                .lock()
+                .unwrap()
+                .insert(room.clone(), intent.prefix());
+            self.enqueue_at(room, intent.trigger(now), true);
+        }
+    }
+
     fn enqueue(self: &Arc<Self>, room_id: &str, trigger: Trigger) {
+        self.enqueue_at(room_id, trigger, false);
+    }
+
+    /// Queue a message for its room's turn, at the back or the front.
+    fn enqueue_at(self: &Arc<Self>, room_id: &str, trigger: Trigger, front: bool) {
         let mut dispatch = self.dispatch.lock().unwrap();
-        dispatch
-            .pending
-            .entry(room_id.to_string())
-            .or_default()
-            .push(trigger);
+        let pending = dispatch.pending.entry(room_id.to_string()).or_default();
+        if front {
+            pending.insert(0, trigger);
+        } else {
+            pending.push(trigger);
+        }
         dispatch
             .last_queued
             .insert(room_id.to_string(), std::time::Instant::now());
@@ -2430,6 +2606,9 @@ impl Shared {
         let Some(newest) = triggers.last() else {
             return Ok(TurnEnd::Answered);
         };
+        // Only a resume turn: it may end without a word when nothing was
+        // left to do, and owes nobody an apology when it fails.
+        let resume_only = triggers.iter().all(is_resume_trigger);
         let answering = Answering {
             offsets: Arc::clone(&self.offsets),
             room_id: room_id.to_string(),
@@ -2520,6 +2699,14 @@ impl Shared {
                 resumed,
             };
             let mut prompt = self.runtime.build_prompt(&turn);
+            if !all.iter().any(is_resume_trigger) {
+                if let Some(prefix) = self.resume_prefix.lock().unwrap().get(room_id) {
+                    prompt.push_str(&format!(
+                        "\n\n(You were restarted and have not written in this room since: \
+                         start the first message you send here with \"{prefix}\".)"
+                    ));
+                }
+            }
             if nudged {
                 prompt.push_str(
                     "\n\n[Your previous attempt produced no reply at all. Answer in text, or \
@@ -2554,7 +2741,7 @@ impl Shared {
                 .await;
 
             let last_error = match result {
-                Ok(out) if !out.is_error && !out.is_silent() => break Ok(out),
+                Ok(out) if !out.is_error && (!out.is_silent() || resume_only) => break Ok(out),
                 Ok(out) if !out.is_error && !nudged => {
                     eprintln!("[nubi-agent] No reply from the model, asking once more");
                     nudged = true;
@@ -2618,7 +2805,12 @@ impl Shared {
                     short(&cause, 160)
                 );
                 let notice_room = self.notice_room(room_id, newest.index).await;
-                if let Err(e) = self
+                if resume_only {
+                    eprintln!(
+                        "[nubi-agent] Resume turn in {} failed, not reported to the room: {}",
+                        room_id, cause
+                    );
+                } else if let Err(e) = self
                     .nubi
                     .post(
                         &notice_room,
@@ -2667,7 +2859,13 @@ impl Shared {
         };
         // Messages for the family's other rooms, answered in this turn.
         let _others_answered = self.answered_elsewhere(room_id, &others);
-        let last_index = joined.iter().map(|t| t.index).fold(newest.index, u64::max);
+        let mut last_index = joined.iter().map(|t| t.index).fold(newest.index, u64::max);
+        if resume_only {
+            // The synthetic message has no place in the room: the session
+            // has seen the room up to what was delivered.
+            let seen = self.offsets.lock().unwrap().seen.get(room_id).copied();
+            last_index = last_index.max(seen.unwrap_or(0));
+        }
 
         // Remember the conversation for the room's next message.
         if let Some(s) = &session {
@@ -2679,12 +2877,22 @@ impl Shared {
             Some(r) => (r.post, r.text, r.mentions, r.cc),
             None => (true, out.text.clone(), Vec::new(), Vec::new()),
         };
-        let text = text.trim().to_string();
+        let mut text = text.trim().to_string();
         let outcome = if !post || text.is_empty() {
             Outcome::Tools
         } else {
             Outcome::Posted
         };
+        // The first reply after a restart says so (D5). A turn that ended
+        // without a word leaves it for the next one.
+        if !(resume_only && out.is_silent()) {
+            let prefix = self.resume_prefix.lock().unwrap().remove(room_id);
+            if let (Some(prefix), Outcome::Posted) = (prefix, outcome) {
+                if !text.starts_with(&prefix) {
+                    text = format!("{prefix} {text}");
+                }
+            }
+        }
 
         let mut status = "replied".to_string();
         let summary = match outcome {
@@ -6372,5 +6580,215 @@ done
         let ctx = vec![bmsg(2), bmsg(0), bmsg(3)];
         let plan = context_fetch_plan(&ctx, 10);
         assert_eq!(plan, vec![(2, 3), (0, 2)]);
+    }
+
+    // NUBI_RESUME (K7)
+
+    fn intent(rooms: &[&str]) -> ResumeIntent {
+        ResumeIntent {
+            cause: "deploy".into(),
+            since_ms: now_ms() - 120_000,
+            rooms: rooms.iter().map(|r| r.to_string()).collect(),
+            attempt: 1,
+        }
+    }
+
+    /// Wait until no room has a turn queued or running.
+    async fn turns_done(agent: &Agent) {
+        for _ in 0..600 {
+            if agent.shared.dispatch.lock().unwrap().active.is_empty() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("turns still running");
+    }
+
+    #[test]
+    fn resume_env_valid() {
+        let got = resume_from(Some(
+            r#"{"cause":"deploy","since_ms":1796690000000,"rooms":["room-a"],"attempt":1}"#,
+        ))
+        .unwrap();
+        assert_eq!(
+            got,
+            ResumeIntent {
+                cause: "deploy".into(),
+                since_ms: 1_796_690_000_000,
+                rooms: vec!["room-a".into()],
+                attempt: 1,
+            }
+        );
+        assert_eq!(got.prefix(), "(lanjut setelah deploy)");
+    }
+
+    #[test]
+    fn resume_env_missing_or_blank_is_a_normal_start() {
+        assert_eq!(resume_from(None), None);
+        assert_eq!(resume_from(Some("")), None);
+        assert_eq!(resume_from(Some("  \n")), None);
+    }
+
+    #[test]
+    fn resume_env_that_cannot_be_read_is_a_normal_start() {
+        assert_eq!(resume_from(Some("{not json")), None);
+        assert_eq!(
+            resume_from(Some(r#"{"cause":"deploy"}"#)),
+            None,
+            "no since_ms"
+        );
+        assert_eq!(resume_from(Some(r#"{"since_ms":1}"#)), None, "no cause");
+        assert_eq!(resume_from(Some(r#"{"cause":"  ","since_ms":1}"#)), None);
+        assert_eq!(
+            resume_from(Some(r#"{"cause":"deploy","since_ms":-5}"#)),
+            None
+        );
+        assert_eq!(resume_from(Some(r#"["deploy"]"#)), None);
+    }
+
+    #[test]
+    fn resume_env_rooms_empty_multiple_and_bad() {
+        let none = resume_from(Some(r#"{"cause":"crash","since_ms":1,"rooms":[]}"#)).unwrap();
+        assert!(none.rooms.is_empty());
+        assert_eq!(none.attempt, 0);
+        let absent = resume_from(Some(r#"{"cause":"crash","since_ms":1}"#)).unwrap();
+        assert!(absent.rooms.is_empty());
+
+        let many = resume_from(Some(
+            r#"{"cause":"oom","since_ms":1,"rooms":["general","dm.a.b","general","../etc","thread.pr-review.7",""],"attempt":2}"#,
+        ))
+        .unwrap();
+        assert_eq!(many.rooms, vec!["general", "dm.a.b", "thread.pr-review.7"]);
+        assert_eq!(many.attempt, 2);
+    }
+
+    #[test]
+    fn resume_prefix_names_the_cause() {
+        let label = |cause: &str| {
+            ResumeIntent {
+                cause: cause.into(),
+                ..intent(&[])
+            }
+            .prefix()
+        };
+        assert_eq!(label("settings"), "(lanjut setelah perubahan setting)");
+        assert_eq!(label("deploy"), "(lanjut setelah deploy)");
+        assert_eq!(label("crash"), "(lanjut setelah crash)");
+        assert_eq!(label("oom"), "(lanjut setelah kehabisan memori)");
+        for other in ["restart", "worker_lost", "reclaim", "something-new"] {
+            assert_eq!(label(other), "(lanjut setelah restart)");
+        }
+    }
+
+    #[tokio::test]
+    async fn resume_runs_one_turn_in_each_room_and_prefixes_the_reply() {
+        let engine = MockEngine::start(MockState::default()).await;
+        let (agent, fake) = agent(&engine, AgentConfig::default()).await;
+        agent.resume(&intent(&["general", "docs"]));
+        posts_reach(&engine, 2).await;
+        turns_done(&agent).await;
+
+        assert_eq!(fake.runs.load(Ordering::SeqCst), 2);
+        let prompts = fake.prompts.lock().unwrap().clone();
+        for room in ["general", "docs"] {
+            let p = prompts
+                .iter()
+                .find(|p| p.starts_with(&format!("room {room}\n")))
+                .unwrap_or_else(|| panic!("no turn in {room}: {prompts:?}"));
+            assert!(
+                p.contains("new #0 system: Not a message from a person"),
+                "{p}"
+            );
+            assert!(p.contains("restarted after deploy"), "{p}");
+            assert!(p.contains("git status"), "{p}");
+            assert!(p.contains("\"(lanjut setelah deploy)\""), "{p}");
+        }
+        let posts = engine.state().posts.clone();
+        let mut rooms: Vec<&str> = posts.iter().map(|(r, _)| r.as_str()).collect();
+        rooms.sort();
+        assert_eq!(rooms, vec!["docs", "general"]);
+        for text in posted_texts(&engine) {
+            assert_eq!(
+                text,
+                "(lanjut setelah deploy) Refunds take 30 days from purchase."
+            );
+        }
+        // Only the first reply carries it.
+        agent.shared.reply("general", &[trigger()]).await.unwrap();
+        let texts = posted_texts(&engine);
+        assert_eq!(texts.last().unwrap(), "Refunds take 30 days from purchase.");
+    }
+
+    #[tokio::test]
+    async fn resume_with_no_rooms_runs_nothing() {
+        let engine = MockEngine::start(MockState::default()).await;
+        let (agent, fake) = agent(&engine, AgentConfig::default()).await;
+        agent.resume(&intent(&[]));
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        turns_done(&agent).await;
+        assert_eq!(fake.runs.load(Ordering::SeqCst), 0);
+        assert!(engine.state().posts.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_resume_turn_with_nothing_pending_stays_silent() {
+        let engine = MockEngine::start(MockState::default()).await;
+        let (agent, fake) = agent(&engine, AgentConfig::default()).await;
+        fake.silent_runs.store(1, Ordering::SeqCst);
+        agent.resume(&intent(&["general"]));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        turns_done(&agent).await;
+        assert_eq!(fake.runs.load(Ordering::SeqCst), 1, "not nudged");
+        assert!(engine.state().posts.is_empty(), "nothing posted");
+
+        // The prefix waits for the first real reply, and the turn is told.
+        agent.shared.reply("general", &[trigger()]).await.unwrap();
+        let prompts = fake.prompts.lock().unwrap().clone();
+        assert!(prompts[1].contains("You were restarted"), "{}", prompts[1]);
+        assert_eq!(
+            posted_texts(&engine),
+            vec!["(lanjut setelah deploy) Refunds take 30 days from purchase."]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_pending_mention_is_answered_in_the_resume_turn() {
+        let engine = MockEngine::start(MockState::default()).await;
+        let config = AgentConfig {
+            coalesce_ms: 200,
+            ..AgentConfig::default()
+        };
+        let (agent, fake) = agent(&engine, config).await;
+        agent
+            .shared
+            .ingest(&sse("general", 1, "@support-bot fix the build"))
+            .await
+            .unwrap();
+        agent.resume(&intent(&["general"]));
+        posts_reach(&engine, 1).await;
+        turns_done(&agent).await;
+
+        assert_eq!(fake.runs.load(Ordering::SeqCst), 1, "one turn for both");
+        let prompt = fake.prompts.lock().unwrap()[0].clone();
+        let resume = prompt.find("new #0 system:").unwrap();
+        let mention = prompt.find("new #1 ").unwrap();
+        assert!(resume < mention, "{prompt}");
+        assert_eq!(
+            posted_texts(&engine),
+            vec!["(lanjut setelah deploy) Refunds take 30 days from purchase."]
+        );
+        assert_eq!(committable(&agent, "general"), 1);
+    }
+
+    #[tokio::test]
+    async fn a_failed_resume_turn_is_not_reported_to_the_room() {
+        let engine = MockEngine::start(MockState::default()).await;
+        let (agent, fake) = agent(&engine, AgentConfig::default()).await;
+        fake.fail_runs.store(10, Ordering::SeqCst);
+        agent.resume(&intent(&["general"]));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        turns_done(&agent).await;
+        assert!(fake.runs.load(Ordering::SeqCst) >= 1);
+        assert!(engine.state().posts.is_empty());
     }
 }
