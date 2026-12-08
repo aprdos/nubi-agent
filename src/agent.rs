@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::mpsc;
@@ -62,9 +62,11 @@ pub const RESUME_ENV: &str = "NUBI_RESUME";
 /// are answered in the same turn.
 const RESUME_DELAY: Duration = Duration::from_secs(3);
 
-/// How long a room's first reply after a restart still carries the prefix:
-/// a resume turn that found nothing to say leaves it for the next reply,
-/// but not for one about something else hours later.
+/// How long a room's first reply after a restart still carries the prefix
+/// once the room's resume turn has ended: a resume turn that found nothing
+/// to say leaves it for the next reply, but not for one about something
+/// else hours later. It does not run while the resume turn waits or runs,
+/// however long that takes.
 const RESUME_PREFIX_TTL: Duration = Duration::from_secs(10 * 60);
 
 /// The synthetic message a resume turn answers: `system`, so it owes the
@@ -821,8 +823,11 @@ struct Shared {
     /// Rooms resumed after a restart whose first reply is still to come,
     /// with the prefix it starts with (`NUBI_RESUME`).
     /// Per room: the prefix its first reply after a restart owes, and when
-    /// it was owed (it lapses after [`RESUME_PREFIX_TTL`]).
-    resume_prefix: Mutex<HashMap<String, (String, Instant)>>,
+    /// the room's resume turn ended (it lapses [`RESUME_PREFIX_TTL`] after;
+    /// `None` while that turn is still to run or running).
+    resume_prefix: Mutex<HashMap<String, (String, Option<Instant>)>>,
+    /// [`RESUME_PREFIX_TTL`], in ms; tests shorten it.
+    resume_prefix_ttl_ms: AtomicU64,
     /// Per room: what the restart cut short ("deploy"), until its resume
     /// turn ends, for the line a failed one posts.
     resume_label: Mutex<HashMap<String, &'static str>>,
@@ -955,6 +960,7 @@ impl Agent {
             live_sent: Mutex::new(HashMap::new()),
             status,
             resume_prefix: Mutex::new(HashMap::new()),
+            resume_prefix_ttl_ms: AtomicU64::new(RESUME_PREFIX_TTL.as_millis() as u64),
             resume_label: Mutex::new(HashMap::new()),
         };
         if let Err(e) = shared.apply_mandate() {
@@ -2483,25 +2489,33 @@ impl Shared {
 
     /// Note the prefix each of the intent's rooms' first reply starts with.
     fn owe_prefix(&self, intent: &ResumeIntent) {
-        let now = Instant::now();
         let mut owed = self.resume_prefix.lock().unwrap();
         let mut labels = self.resume_label.lock().unwrap();
         for room in &intent.rooms {
-            owed.insert(room.clone(), (intent.prefix(), now));
+            owed.insert(room.clone(), (intent.prefix(), None));
             labels.insert(room.clone(), intent.label());
         }
     }
 
     /// The prefix `room_id` still owes, if it has not lapsed.
     fn owed_prefix(&self, room_id: &str) -> Option<String> {
+        let ttl = Duration::from_millis(self.resume_prefix_ttl_ms.load(Ordering::Relaxed));
         let mut owed = self.resume_prefix.lock().unwrap();
         match owed.get(room_id) {
-            Some((_, since)) if since.elapsed() >= RESUME_PREFIX_TTL => {
+            Some((_, Some(ended))) if ended.elapsed() >= ttl => {
                 owed.remove(room_id);
                 None
             }
             Some((prefix, _)) => Some(prefix.clone()),
             None => None,
+        }
+    }
+
+    /// The room's resume turn ended: the prefix it still owes starts to
+    /// lapse from now.
+    fn resume_turn_ended(&self, room_id: &str) {
+        if let Some((_, ended)) = self.resume_prefix.lock().unwrap().get_mut(room_id) {
+            ended.get_or_insert_with(Instant::now);
         }
     }
 
@@ -3010,6 +3024,7 @@ impl Shared {
                 .is_some_and(|sent| sent.iter().any(|r| r == room_id));
         if triggers.iter().any(is_resume_trigger) {
             self.resume_label.lock().unwrap().remove(room_id);
+            self.resume_turn_ended(room_id);
         }
         if wrote && !(resume_only && out.is_silent()) {
             let prefix = self.take_prefix(room_id);
@@ -7107,21 +7122,110 @@ done
     }
 
     #[tokio::test]
-    async fn an_old_prefix_lapses() {
+    async fn the_prefix_lapses_after_a_silent_resume_turn() {
         let engine = MockEngine::start(MockState::default()).await;
         let (agent, fake) = agent(&engine, AgentConfig::default()).await;
-        let long_ago = Instant::now()
-            .checked_sub(RESUME_PREFIX_TTL + Duration::from_secs(1))
-            .unwrap();
-        agent.shared.resume_prefix.lock().unwrap().insert(
-            "general".into(),
-            ("(lanjut setelah deploy)".into(), long_ago),
-        );
+        agent
+            .shared
+            .resume_prefix_ttl_ms
+            .store(1, Ordering::Relaxed);
+        fake.silent_runs.store(1, Ordering::SeqCst);
+        agent.resume(&intent(&["general"]));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        turns_done(&agent).await;
+        tokio::time::sleep(Duration::from_millis(5)).await;
         agent.shared.reply("general", &[trigger()]).await.unwrap();
-        assert!(!fake.prompts.lock().unwrap()[0].contains("You were restarted"));
+        assert!(!fake.prompts.lock().unwrap()[1].contains("You were restarted"));
         assert_eq!(
             posted_texts(&engine),
             vec!["Refunds take 30 days from purchase."]
+        );
+    }
+
+    #[tokio::test]
+    async fn the_prefix_does_not_lapse_before_the_resume_turn_ends() {
+        // A long resume turn, or one queued behind other work: the TTL is
+        // long gone by the time it posts, and the prefix is still owed.
+        let engine = MockEngine::start(MockState::default()).await;
+        let (agent, fake) = agent(&engine, AgentConfig::default()).await;
+        agent
+            .shared
+            .resume_prefix_ttl_ms
+            .store(1, Ordering::Relaxed);
+        fake.run_ms.store(50, Ordering::SeqCst);
+        let intent = intent(&["general"]);
+        agent.shared.owe_prefix(&intent);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        agent
+            .shared
+            .reply("general", &[intent.trigger(now_ms())])
+            .await
+            .unwrap();
+        assert_eq!(
+            posted_texts(&engine),
+            vec!["(lanjut setelah deploy) Refunds take 30 days from purchase."]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_send_only_to_another_room_leaves_the_prefix_owed() {
+        let engine = MockEngine::start(MockState::default()).await;
+        let (agent, fake) = agent(&engine, AgentConfig::default()).await;
+        let dir = temp_workspace();
+        *fake.live_cmd.write().unwrap() = Some(fake_live_cli(&dir));
+        agent.shared.owe_prefix(&intent(&["github"]));
+        agent
+            .shared
+            .ingest(&sse_from(
+                "github",
+                1,
+                "system",
+                now_ms(),
+                "[GitHub] CI passed @support-bot, post it elsewhere",
+            ))
+            .await
+            .unwrap();
+        wait_until(|| live_inputs(&dir).len() == 1).await;
+        wait_until(|| agent.shared.offsets.lock().unwrap().unanswered.is_empty()).await;
+        wait_until(|| agent.shared.dispatch.lock().unwrap().active.is_empty()).await;
+        // It wrote in pr-review only: github's first reply is still to come.
+        assert_eq!(
+            agent.shared.owed_prefix("github").as_deref(),
+            Some("(lanjut setelah deploy)")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_mention_handed_to_a_silent_resume_turn_gets_an_answer() {
+        let engine = MockEngine::start(MockState::default()).await;
+        let (agent, fake) = agent(&engine, AgentConfig::default()).await;
+        let shared = &agent.shared;
+        // The resume run is under way when a mention is handed to it, and
+        // it ends without a word.
+        fake.block_runs.store(true, Ordering::SeqCst);
+        fake.silent_runs.store(1, Ordering::SeqCst);
+        shared.resume(&intent(&["general"]));
+        wait_until(|| shared.steering.lock().unwrap().contains_key("general")).await;
+        shared
+            .steering
+            .lock()
+            .unwrap()
+            .get_mut("general")
+            .unwrap()
+            .joined
+            .push(trigger_at(2, "aprido", "@support-bot are you back?"));
+        fake.block_runs.store(false, Ordering::SeqCst);
+        turns_done(&agent).await;
+        // Asked once more with the mention, and the answer carries the prefix.
+        assert_eq!(fake.runs.load(Ordering::SeqCst), 2);
+        assert!(
+            fake.prompts.lock().unwrap()[1].contains("are you back?"),
+            "{:?}",
+            fake.prompts.lock().unwrap()
+        );
+        assert_eq!(
+            posted_texts(&engine),
+            vec!["(lanjut setelah deploy) Refunds take 30 days from purchase."]
         );
     }
 
