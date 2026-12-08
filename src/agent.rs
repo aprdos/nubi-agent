@@ -2747,6 +2747,9 @@ impl Shared {
         // said nothing) also gets what was handed to the one before, which
         // may never have reached the model.
         let mut all = triggers.to_vec();
+        // The prefix the room owes, read once: the prompt asks for it and
+        // the reply gets it, even if it lapses while the turn runs.
+        let owed_at_start = self.owed_prefix(room_id);
 
         let started = Instant::now();
         let mut session = self.session_for(room_id);
@@ -2789,7 +2792,7 @@ impl Shared {
             };
             let mut prompt = self.runtime.build_prompt(&turn);
             if !all.iter().any(is_resume_trigger) {
-                if let Some(prefix) = self.owed_prefix(room_id) {
+                if let Some(prefix) = &owed_at_start {
                     prompt.push_str(&format!(
                         "\n\n(You were restarted and have not written in this room since: \
                          start the first message you send here with \"{prefix}\".)"
@@ -3027,7 +3030,13 @@ impl Shared {
             self.resume_turn_ended(room_id);
         }
         if wrote && !(resume_only && out.is_silent()) {
-            let prefix = self.take_prefix(room_id);
+            let prefix = match &owed_at_start {
+                Some(prefix) => {
+                    self.resume_prefix.lock().unwrap().remove(room_id);
+                    Some(prefix.clone())
+                }
+                None => self.take_prefix(room_id),
+            };
             if let (Some(prefix), Outcome::Posted) = (prefix, outcome) {
                 if !text.starts_with(&prefix) {
                     text = format!("{prefix} {text}");
@@ -7140,6 +7149,27 @@ done
             posted_texts(&engine),
             vec!["Refunds take 30 days from purchase."]
         );
+    }
+
+    #[tokio::test]
+    async fn a_prefix_that_lapses_during_the_turn_still_starts_its_reply() {
+        let engine = MockEngine::start(MockState::default()).await;
+        let (agent, fake) = agent(&engine, AgentConfig::default()).await;
+        agent
+            .shared
+            .resume_prefix_ttl_ms
+            .store(200, Ordering::Relaxed);
+        agent.shared.owe_prefix(&intent(&["general"]));
+        agent.shared.resume_turn_ended("general");
+        // Owed when the turn starts, lapsed by the time it ends.
+        fake.run_ms.store(400, Ordering::SeqCst);
+        agent.shared.reply("general", &[trigger()]).await.unwrap();
+        assert!(fake.prompts.lock().unwrap()[0].contains("You were restarted"));
+        assert_eq!(
+            posted_texts(&engine),
+            vec!["(lanjut setelah deploy) Refunds take 30 days from purchase."]
+        );
+        assert!(agent.shared.resume_prefix.lock().unwrap().is_empty());
     }
 
     #[tokio::test]
