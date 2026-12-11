@@ -7,7 +7,33 @@ use crate::runtime::{Session, TokenUsage};
 /// OpenCode: `opencode run`.
 pub struct OpenCode;
 
+/// The provider id for an OpenAI-compatible gateway (nubi-managed's LLM
+/// proxy): `--model nubi/<model>`. OpenCode's catalog does not know it, so
+/// the config defines it whole.
+pub const GATEWAY_PROVIDER: &str = "nubi";
+
+/// Turn off what OpenCode would fetch or install at start behind a gateway
+/// that only lets the LLM through: the models.dev catalog, self-update, LSP
+/// servers and its default plugins.
+const OFFLINE_ENV: [&str; 4] = [
+    "OPENCODE_DISABLE_MODELS_FETCH",
+    "OPENCODE_DISABLE_AUTOUPDATE",
+    "OPENCODE_DISABLE_LSP_DOWNLOAD",
+    "OPENCODE_DISABLE_DEFAULT_PLUGINS",
+];
+
 impl OpenCode {
+    /// The provider and model ids out of `--model provider/model`. Only the
+    /// first slash splits: `nubi/meta-llama/llama-3.3-70b` is the model
+    /// `meta-llama/llama-3.3-70b` of provider `nubi`.
+    fn provider_and_model(settings: &Settings) -> Option<(&str, &str)> {
+        settings.model.as_deref().and_then(|m| m.split_once('/'))
+    }
+
+    fn behind_gateway(settings: &Settings) -> bool {
+        Self::provider_and_model(settings).is_some_and(|(p, _)| p == GATEWAY_PROVIDER)
+    }
+
     fn instructions_path(settings: &Settings) -> PathBuf {
         settings.state_dir().join("opencode-instructions.md")
     }
@@ -17,6 +43,10 @@ impl OpenCode {
         let mut config = serde_json::json!({
             // Added to OpenCode's own system prompt.
             "instructions": [Self::instructions_path(settings).to_string_lossy()],
+            // An agent's sessions are the rooms' business: never published,
+            // and the CLI is updated by whoever installed it.
+            "autoupdate": false,
+            "share": "disabled",
         });
         if let Some(ref mcp) = settings.mcp {
             config["mcp"] = serde_json::json!({
@@ -31,22 +61,29 @@ impl OpenCode {
         }
         // Base URL and key are set per provider, and the provider is the part
         // of the model id before the slash (anthropic/claude-sonnet-4-5).
-        let provider = settings
-            .model
-            .as_deref()
-            .and_then(|m| m.split_once('/'))
-            .map(|(p, _)| p);
-        if let Some(provider) = provider {
-            let mut options = serde_json::Map::new();
-            if let Some(ref url) = settings.llm_base_url {
-                options.insert("baseURL".into(), url.clone().into());
-            }
-            if let Some(ref key) = settings.llm_api_key {
-                options.insert("apiKey".into(), key.clone().into());
-            }
-            if !options.is_empty() {
-                config["provider"] = serde_json::json!({ provider: { "options": options } });
-            }
+        let Some((provider, model)) = Self::provider_and_model(settings) else {
+            return config;
+        };
+        let mut options = serde_json::Map::new();
+        if let Some(ref url) = settings.llm_base_url {
+            options.insert("baseURL".into(), url.clone().into());
+        }
+        if let Some(ref key) = settings.llm_api_key {
+            options.insert("apiKey".into(), key.clone().into());
+        }
+        if provider == GATEWAY_PROVIDER {
+            // Not in OpenCode's catalog: the package that speaks it (bundled
+            // with OpenCode, so nothing is installed) and the one model.
+            config["provider"] = serde_json::json!({
+                provider: {
+                    "npm": "@ai-sdk/openai-compatible",
+                    "name": "nubi",
+                    "options": options,
+                    "models": { model: {} },
+                }
+            });
+        } else if !options.is_empty() {
+            config["provider"] = serde_json::json!({ provider: { "options": options } });
         }
         config
     }
@@ -93,11 +130,21 @@ impl Harness for OpenCode {
         system_prompt: &str,
         _mandate_hash: Option<&str>,
     ) -> anyhow::Result<()> {
-        let has_provider = settings.model.as_deref().is_some_and(|m| m.contains('/'));
+        let has_provider = Self::provider_and_model(settings).is_some();
         if (settings.llm_base_url.is_some() || settings.llm_api_key.is_some()) && !has_provider {
             anyhow::bail!(
                 "opencode sets the LLM base URL and key per provider; pass --model as provider/model"
             );
+        }
+        if Self::behind_gateway(settings) {
+            if settings.llm_base_url.is_none() {
+                anyhow::bail!(
+                    "--model {GATEWAY_PROVIDER}/... needs --llm-base-url (the gateway's OpenAI-compatible root, ending in /v1)"
+                );
+            }
+            if Self::provider_and_model(settings).is_some_and(|(_, m)| m.trim().is_empty()) {
+                anyhow::bail!("--model {GATEWAY_PROVIDER}/ needs a model after the slash");
+            }
         }
         write_private(&Self::instructions_path(settings), system_prompt)
     }
@@ -124,6 +171,11 @@ impl Harness for OpenCode {
             "OPENCODE_CONFIG_CONTENT",
             Self::config(settings).to_string(),
         );
+        if Self::behind_gateway(settings) {
+            for key in OFFLINE_ENV {
+                inv.env(key, "1");
+            }
+        }
         pass_mcp_token(settings, &mut inv);
         // Read from stdin when it is not a terminal.
         inv.stdin = Some(prompt.to_string());
