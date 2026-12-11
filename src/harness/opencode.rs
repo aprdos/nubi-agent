@@ -142,6 +142,15 @@ impl Harness for OpenCode {
                     "--model {GATEWAY_PROVIDER}/... needs --llm-base-url (the gateway's OpenAI-compatible root, ending in /v1)"
                 );
             }
+            if settings
+                .llm_api_key
+                .as_deref()
+                .is_none_or(|k| k.trim().is_empty())
+            {
+                anyhow::bail!(
+                    "--model {GATEWAY_PROVIDER}/... needs --llm-key (the gateway's proxy token)"
+                );
+            }
             if Self::provider_and_model(settings).is_some_and(|(_, m)| m.trim().is_empty()) {
                 anyhow::bail!("--model {GATEWAY_PROVIDER}/ needs a model after the slash");
             }

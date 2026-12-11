@@ -491,7 +491,7 @@ async fn main() -> anyhow::Result<()> {
     let compact_window = resolve_compact_window(&args).await;
     let mcp_url = Some(args.mcp_url.unwrap_or_else(|| default_mcp_url(&args.url)));
 
-    let model = gateway_model(args.harness, args.llm_provider.as_deref(), args.model);
+    let model = gateway_model(args.harness, args.llm_provider.as_deref(), args.model)?;
     let llm_provider = args.llm_provider.clone().unwrap_or_else(|| {
         infer_provider(args.llm_base_url.as_deref(), args.harness, model.as_deref())
     });
@@ -579,17 +579,20 @@ fn gateway_model(
     harness: HarnessKind,
     provider: Option<&str>,
     model: Option<String>,
-) -> Option<String> {
+) -> anyhow::Result<Option<String>> {
     use nubi_agent::harness::OPENCODE_GATEWAY_PROVIDER as GATEWAY;
-    match model {
-        Some(m)
-            if harness == HarnessKind::Opencode
-                && provider == Some(GATEWAY)
-                && !m.starts_with(&format!("{GATEWAY}/")) =>
-        {
-            Some(format!("{GATEWAY}/{m}"))
-        }
-        m => m,
+    if harness != HarnessKind::Opencode || provider != Some(GATEWAY) {
+        return Ok(model);
+    }
+    // Without a model OpenCode would fall back to its own default provider
+    // while usage is still recorded as the gateway's.
+    let Some(m) = model.filter(|m| !m.trim().is_empty()) else {
+        anyhow::bail!("NUBI_LLM_PROVIDER={GATEWAY} needs NUBI_LLM_MODEL (--model)");
+    };
+    if m.starts_with(&format!("{GATEWAY}/")) {
+        Ok(Some(m))
+    } else {
+        Ok(Some(format!("{GATEWAY}/{m}")))
     }
 }
 
@@ -720,7 +723,7 @@ mod tests {
 
     #[test]
     fn gateway_model_gets_the_nubi_prefix_once() {
-        let m = |h, p, m: &str| gateway_model(h, p, Some(m.to_string()));
+        let m = |h, p, m: &str| gateway_model(h, p, Some(m.to_string())).unwrap();
         let oc = HarnessKind::Opencode;
         assert_eq!(
             m(oc, Some("nubi"), "nubi/gpt-5.1").as_deref(),
@@ -744,7 +747,18 @@ mod tests {
             m(HarnessKind::Claude, Some("nubi"), "sonnet").as_deref(),
             Some("sonnet")
         );
-        assert_eq!(gateway_model(oc, Some("nubi"), None), None);
+        assert_eq!(
+            gateway_model(HarnessKind::Claude, Some("nubi"), None).unwrap(),
+            None
+        );
+        assert_eq!(gateway_model(oc, None, None).unwrap(), None);
+    }
+
+    #[test]
+    fn gateway_model_is_required_for_opencode_on_nubi() {
+        let oc = HarnessKind::Opencode;
+        assert!(gateway_model(oc, Some("nubi"), None).is_err());
+        assert!(gateway_model(oc, Some("nubi"), Some(" ".into())).is_err());
     }
 
     #[test]

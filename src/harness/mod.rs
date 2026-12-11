@@ -2698,9 +2698,16 @@ mod tests {
     fn opencode_on_the_gateway_needs_a_base_url_and_a_model() {
         let mut s = settings();
         s.model = Some("nubi/gpt-5.1".into());
+        s.llm_api_key = Some("proxy_tok".into());
         assert!(opencode::OpenCode.prepare(&s, "SYS", None).is_err());
         s.llm_base_url = Some("https://gw.nubi.chat/llm/v1".into());
         assert!(opencode::OpenCode.prepare(&s, "SYS", None).is_ok());
+        // No key, or a blank one: fail at start, not with a 401 mid-run.
+        s.llm_api_key = None;
+        assert!(opencode::OpenCode.prepare(&s, "SYS", None).is_err());
+        s.llm_api_key = Some("  ".into());
+        assert!(opencode::OpenCode.prepare(&s, "SYS", None).is_err());
+        s.llm_api_key = Some("proxy_tok".into());
         s.model = Some("nubi/ ".into());
         assert!(opencode::OpenCode.prepare(&s, "SYS", None).is_err());
     }
@@ -2716,14 +2723,38 @@ mod tests {
         let inv = opencode::OpenCode.invocation(&s, "SYS", "hi", None);
         let config: serde_json::Value =
             serde_json::from_str(env(&inv, "OPENCODE_CONFIG_CONTENT").unwrap()).unwrap();
+        // The whole config, so any change to this path is a choice. The only
+        // additions over the old config are autoupdate and share, for every run.
+        let instructions = s.state_dir().join("opencode-instructions.md");
         assert_eq!(
-            config["provider"],
-            serde_json::json!({ "anthropic": { "options": {
-                "baseURL": "https://gw.nubi.chat/llm",
-                "apiKey": "proxy_tok"
-            } } })
+            config,
+            serde_json::json!({
+                "instructions": [instructions.to_string_lossy()],
+                "autoupdate": false,
+                "share": "disabled",
+                "mcp": {
+                    "nubi": {
+                        "type": "remote",
+                        "url": "https://mcp.nubi.chat/mcp",
+                        "enabled": true,
+                        "oauth": false,
+                        "headers": { "Authorization": format!("Bearer {{env:{MCP_TOKEN_ENV}}}") }
+                    }
+                },
+                "provider": { "anthropic": { "options": {
+                    "baseURL": "https://gw.nubi.chat/llm",
+                    "apiKey": "proxy_tok"
+                } } }
+            })
         );
-        assert_eq!(env(&inv, "OPENCODE_DISABLE_MODELS_FETCH"), None);
+        for key in [
+            "OPENCODE_DISABLE_MODELS_FETCH",
+            "OPENCODE_DISABLE_AUTOUPDATE",
+            "OPENCODE_DISABLE_LSP_DOWNLOAD",
+            "OPENCODE_DISABLE_DEFAULT_PLUGINS",
+        ] {
+            assert_eq!(env(&inv, key), None, "{key}");
+        }
     }
 
     #[test]
