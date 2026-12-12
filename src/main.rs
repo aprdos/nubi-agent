@@ -491,10 +491,10 @@ async fn main() -> anyhow::Result<()> {
     let compact_window = resolve_compact_window(&args).await;
     let mcp_url = Some(args.mcp_url.unwrap_or_else(|| default_mcp_url(&args.url)));
 
-    let llm_provider = args
-        .llm_provider
-        .clone()
-        .unwrap_or_else(|| infer_provider(args.llm_base_url.as_deref(), args.harness));
+    let model = gateway_model(args.harness, args.llm_provider.as_deref(), args.model)?;
+    let llm_provider = args.llm_provider.clone().unwrap_or_else(|| {
+        infer_provider(args.llm_base_url.as_deref(), args.harness, model.as_deref())
+    });
     // Claude Code gets an effort level by default; everything else about the
     // model is the CLI's own unless set, so a logged-in CLI just works.
     let effort = match args.harness {
@@ -528,7 +528,7 @@ async fn main() -> anyhow::Result<()> {
         llm_base_url: args.llm_base_url,
         llm_provider,
         llm_api_key: args.llm_key,
-        llm_model: args.model,
+        llm_model: model,
         llm_fallback_model: args.fallback_model,
         llm_effort: effort,
         compact_at_pct: (args.compact_at_pct > 0).then_some(args.compact_at_pct.min(100)),
@@ -571,12 +571,46 @@ async fn shutdown_signal() {
     }
 }
 
-/// The provider behind an LLM base URL. Without one, the harness's own
+/// OpenCode behind nubi's OpenAI-compatible gateway (`NUBI_LLM_PROVIDER=nubi`)
+/// takes its model as `nubi/<model>`, the provider OpenCode is configured
+/// with; a bare `<model>` gets the prefix. Any other harness or provider
+/// keeps the model as given.
+fn gateway_model(
+    harness: HarnessKind,
+    provider: Option<&str>,
+    model: Option<String>,
+) -> anyhow::Result<Option<String>> {
+    use nubi_agent::harness::OPENCODE_GATEWAY_PROVIDER as GATEWAY;
+    if harness != HarnessKind::Opencode || provider != Some(GATEWAY) {
+        return Ok(model);
+    }
+    // Without a model OpenCode would fall back to its own default provider
+    // while usage is still recorded as the gateway's.
+    let Some(m) = model.filter(|m| !m.trim().is_empty()) else {
+        anyhow::bail!("NUBI_LLM_PROVIDER={GATEWAY} needs NUBI_LLM_MODEL (--model)");
+    };
+    if m.starts_with(&format!("{GATEWAY}/")) {
+        Ok(Some(m))
+    } else {
+        Ok(Some(format!("{GATEWAY}/{m}")))
+    }
+}
+
+/// The provider behind an LLM base URL. OpenCode on a `nubi/<model>` is
+/// behind nubi's gateway (`nubi`). Without a base URL, the harness's own
 /// vendor (`anthropic` for Claude Code, `openai` for Codex, `google` for
 /// Gemini, else the CLI's name); `bedrock`/`vertex` when Claude Code is told
 /// to use them (only Claude Code reads those); `anthropic` for Anthropic's
 /// API, else `custom:<host>`.
-fn infer_provider(base_url: Option<&str>, harness: HarnessKind) -> String {
+fn infer_provider(base_url: Option<&str>, harness: HarnessKind, model: Option<&str>) -> String {
+    use nubi_agent::harness::OPENCODE_GATEWAY_PROVIDER as GATEWAY;
+    if harness == HarnessKind::Opencode
+        && model
+            .and_then(|m| m.split_once('/'))
+            .is_some_and(|(p, _)| p == GATEWAY)
+    {
+        return GATEWAY.to_string();
+    }
     if harness == HarnessKind::Claude {
         if std::env::var_os("CLAUDE_CODE_USE_BEDROCK").is_some() {
             return "bedrock".to_string();
@@ -616,30 +650,115 @@ fn infer_provider(base_url: Option<&str>, harness: HarnessKind) -> String {
 mod tests {
     use super::HarnessKind;
     use super::{check_mcp_room_scope, Args, COMPACT_WINDOW_FALLBACK, HOSTED_ENGINE};
-    use super::{default_mcp_url, infer_provider, lookup_model_window, resolve_compact_window};
+    use super::{default_mcp_url, gateway_model, infer_provider};
+    use super::{lookup_model_window, resolve_compact_window};
     use clap::{CommandFactory, Parser};
 
     #[test]
     fn provider_is_read_off_the_base_url() {
-        assert_eq!(infer_provider(None, HarnessKind::Claude), "anthropic");
-        assert_eq!(infer_provider(None, HarnessKind::Codex), "openai");
-        assert_eq!(infer_provider(None, HarnessKind::Gemini), "google");
+        assert_eq!(infer_provider(None, HarnessKind::Claude, None), "anthropic");
+        assert_eq!(infer_provider(None, HarnessKind::Codex, None), "openai");
+        assert_eq!(infer_provider(None, HarnessKind::Gemini, None), "google");
         assert_eq!(
-            infer_provider(Some("https://api.anthropic.com"), HarnessKind::Codex),
+            infer_provider(Some("https://api.anthropic.com"), HarnessKind::Codex, None),
             "anthropic"
         );
         assert_eq!(
-            infer_provider(Some("https://API.anthropic.com/v1"), HarnessKind::Codex),
+            infer_provider(
+                Some("https://API.anthropic.com/v1"),
+                HarnessKind::Codex,
+                None
+            ),
             "anthropic"
         );
         assert_eq!(
-            infer_provider(Some("http://localhost:5000"), HarnessKind::Codex),
+            infer_provider(Some("http://localhost:5000"), HarnessKind::Codex, None),
             "custom:localhost:5000"
         );
         assert_eq!(
-            infer_provider(Some("https://openrouter.ai/api?x=1"), HarnessKind::Codex),
+            infer_provider(
+                Some("https://openrouter.ai/api?x=1"),
+                HarnessKind::Codex,
+                None
+            ),
             "custom:openrouter.ai"
         );
+    }
+
+    /// C3: managed runs OpenCode on an OpenAI-compatible key with
+    /// `NUBI_LLM_PROVIDER=nubi` and `NUBI_LLM_MODEL=nubi/<model>`.
+    #[test]
+    fn opencode_on_the_gateway_is_provider_nubi() {
+        let gw = Some("https://gw.nubi.chat/llm/v1");
+        assert_eq!(
+            infer_provider(gw, HarnessKind::Opencode, Some("nubi/gpt-5.1")),
+            "nubi"
+        );
+        assert_eq!(
+            infer_provider(
+                gw,
+                HarnessKind::Opencode,
+                Some("nubi/meta-llama/llama-3.3-70b")
+            ),
+            "nubi"
+        );
+        // Another provider, or another harness, still reads the base URL.
+        assert_eq!(
+            infer_provider(
+                gw,
+                HarnessKind::Opencode,
+                Some("anthropic/claude-sonnet-4-5")
+            ),
+            "custom:gw.nubi.chat"
+        );
+        assert_eq!(
+            infer_provider(gw, HarnessKind::Claude, Some("nubi/gpt-5.1")),
+            "custom:gw.nubi.chat"
+        );
+        assert_eq!(
+            infer_provider(None, HarnessKind::Opencode, Some("nubi")),
+            "opencode"
+        );
+    }
+
+    #[test]
+    fn gateway_model_gets_the_nubi_prefix_once() {
+        let m = |h, p, m: &str| gateway_model(h, p, Some(m.to_string())).unwrap();
+        let oc = HarnessKind::Opencode;
+        assert_eq!(
+            m(oc, Some("nubi"), "nubi/gpt-5.1").as_deref(),
+            Some("nubi/gpt-5.1")
+        );
+        assert_eq!(
+            m(oc, Some("nubi"), "gpt-5.1").as_deref(),
+            Some("nubi/gpt-5.1")
+        );
+        assert_eq!(
+            m(oc, Some("nubi"), "openai/gpt-oss-120b").as_deref(),
+            Some("nubi/openai/gpt-oss-120b")
+        );
+        // Only OpenCode on provider nubi; everything else is left alone.
+        assert_eq!(m(oc, None, "gpt-5.1").as_deref(), Some("gpt-5.1"));
+        assert_eq!(
+            m(oc, Some("anthropic"), "anthropic/x").as_deref(),
+            Some("anthropic/x")
+        );
+        assert_eq!(
+            m(HarnessKind::Claude, Some("nubi"), "sonnet").as_deref(),
+            Some("sonnet")
+        );
+        assert_eq!(
+            gateway_model(HarnessKind::Claude, Some("nubi"), None).unwrap(),
+            None
+        );
+        assert_eq!(gateway_model(oc, None, None).unwrap(), None);
+    }
+
+    #[test]
+    fn gateway_model_is_required_for_opencode_on_nubi() {
+        let oc = HarnessKind::Opencode;
+        assert!(gateway_model(oc, Some("nubi"), None).is_err());
+        assert!(gateway_model(oc, Some("nubi"), Some(" ".into())).is_err());
     }
 
     #[test]
