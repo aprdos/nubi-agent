@@ -69,8 +69,6 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const CONNECT_BACKOFF_START: Duration = Duration::from_secs(1);
 const CONNECT_BACKOFF_MAX: Duration = Duration::from_secs(60);
 
-/// The start of an error body, for a message: the engine's own error JSON is
-/// short, and anything longer is not worth echoing into a log.
 /// A display name fit for the identity line, which sits above the mandate:
 /// control characters and line breaks become spaces and runs of whitespace
 /// collapse, so a name cannot add headings or paragraphs to the prompt.
@@ -83,6 +81,8 @@ fn one_line_name(name: &str) -> String {
         .join(" ")
 }
 
+/// The start of an error body, for a message: the engine's own error JSON is
+/// short, and anything longer is not worth echoing into a log.
 fn short(body: &str) -> String {
     const MAX: usize = 300;
     let mut chars = body.chars();
