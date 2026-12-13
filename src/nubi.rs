@@ -71,6 +71,18 @@ const CONNECT_BACKOFF_MAX: Duration = Duration::from_secs(60);
 
 /// The start of an error body, for a message: the engine's own error JSON is
 /// short, and anything longer is not worth echoing into a log.
+/// A display name fit for the identity line, which sits above the mandate:
+/// control characters and line breaks become spaces and runs of whitespace
+/// collapse, so a name cannot add headings or paragraphs to the prompt.
+fn one_line_name(name: &str) -> String {
+    name.chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 fn short(body: &str) -> String {
     const MAX: usize = 300;
     let mut chars = body.chars();
@@ -505,7 +517,7 @@ impl NubiClient {
             anyhow::bail!("Malformed assistant_of user {:?}", short(&user));
         }
         let name = match card(user.clone()).await {
-            Ok(c) => c.name.filter(|n| !n.trim().is_empty()),
+            Ok(c) => c.name.map(|n| one_line_name(&n)).filter(|n| !n.is_empty()),
             Err(e) => {
                 eprintln!("[nubi-agent] Cannot read principal {}'s card: {}", user, e);
                 None
