@@ -17,7 +17,7 @@ use tokio::process::Command;
 
 use crate::mandate::{build_mandate_section, on_demand_skills, Mandate, OnDemand};
 use crate::runtime::{
-    AgentRuntime, Attachment, RunOutput, Session, StructuredReply, TokenUsage, TurnInput,
+    AgentRuntime, Attachment, Principal, RunOutput, Session, StructuredReply, TokenUsage, TurnInput,
 };
 use crate::skills::Skill;
 use crate::types::{file_kind_word, FileRef};
@@ -519,6 +519,9 @@ struct InjectedSkills {
     /// The ad-hoc skills section: a one-line index when the skills live as
     /// files in the workspace, the full text otherwise.
     adhoc_section: String,
+    /// The person this agent is the personal assistant of, if anyone. Kept
+    /// here so it swaps under the same lock as the rest of the prompt.
+    principal: Option<Principal>,
 }
 
 /// Prefix of the skill directories nubi-agent writes into the workspace, so
@@ -544,8 +547,21 @@ impl CliRuntime {
     }
 
     /// Who the agent is. The mandate goes straight after this, ahead of every
-    /// other instruction.
-    fn identity(&self) -> String {
+    /// other instruction. A personal assistant is told whose, in place of the
+    /// "not an assistant" line.
+    fn identity(&self, principal: Option<&Principal>) -> String {
+        if let Some(p) = principal {
+            return format!(
+                "You are '{id}', the personal assistant of {name} ('{user}') in this nubi \
+                 space. Their requests come first. Act on their behalf only within what they \
+                 asked; for anything outside it, ask them. Keep what they tell you in DMs \
+                 private unless they say otherwise. You still work alongside the rest of the \
+                 team as a colleague.",
+                id = self.settings.agent_id,
+                name = p.name,
+                user = p.id,
+            );
+        }
         format!(
             "You are '{}', a member of this team in a nubi chat room. You work alongside \
              the other people here as a peer, an employee, or a manager when you are \
@@ -865,7 +881,7 @@ impl CliRuntime {
     /// The mandate sits above the custom `--system-prompt` so personality text
     /// cannot override it, and ad-hoc skills come last.
     fn render_system_prompt(&self, skills: &InjectedSkills) -> String {
-        let mut system_prompt = self.identity();
+        let mut system_prompt = self.identity(skills.principal.as_ref());
 
         if !skills.mandate_section.is_empty() {
             system_prompt.push_str("\n\n");
@@ -1625,12 +1641,15 @@ impl AgentRuntime for CliRuntime {
                 .unwrap_or_default(),
             mandate: mandate.cloned(),
             adhoc_section,
+            principal: None,
         };
         // Rewrite any on-disk prompt first and commit only if that worked:
         // otherwise the hash check would pass against memory while the CLI
         // reads the old file. The write lock is held across the rewrite so a
         // run cannot pick up the new prompt before it is on disk.
         let mut skills = self.skills.write().unwrap();
+        let mut next = next;
+        next.principal = skills.principal.clone();
         if self.prepared.load(Ordering::SeqCst) {
             let hash = next.mandate.as_ref().map(Mandate::computed_hash);
             self.harness.prepare(
@@ -1641,6 +1660,35 @@ impl AgentRuntime for CliRuntime {
         }
         *skills = next;
         Ok(())
+    }
+
+    fn inject_principal(&self, principal: Option<&Principal>) -> anyhow::Result<()> {
+        // Same discipline as inject_mandate: rewrite any on-disk prompt under
+        // the write lock, and commit only once that worked.
+        let mut skills = self.skills.write().unwrap();
+        if skills.principal.as_ref() == principal {
+            return Ok(());
+        }
+        let next = InjectedSkills {
+            mandate: skills.mandate.clone(),
+            mandate_section: skills.mandate_section.clone(),
+            adhoc_section: skills.adhoc_section.clone(),
+            principal: principal.cloned(),
+        };
+        if self.prepared.load(Ordering::SeqCst) {
+            let hash = next.mandate.as_ref().map(Mandate::computed_hash);
+            self.harness.prepare(
+                &self.settings,
+                &self.render_system_prompt(&next),
+                hash.as_deref(),
+            )?;
+        }
+        *skills = next;
+        Ok(())
+    }
+
+    fn principal(&self) -> Option<Principal> {
+        self.skills.read().unwrap().principal.clone()
     }
 
     fn mandate_hash(&self) -> Option<String> {
@@ -3271,6 +3319,65 @@ mod tests {
             .with_mcp(mcp())
             .with_live(true);
         assert!(rt.live_command(None, None, None).is_none());
+    }
+
+    fn alice() -> Principal {
+        Principal {
+            id: "alice".into(),
+            name: "Alice Tan".into(),
+        }
+    }
+
+    #[test]
+    fn a_principal_swaps_the_identity_line_only() {
+        let rt = CliRuntime::new(HarnessKind::Claude, "pa1");
+        let plain = rt.build_system_prompt();
+        assert!(plain.contains("You are a colleague, not an assistant."));
+        assert!(!plain.contains("personal assistant"));
+
+        rt.inject_principal(Some(&alice())).unwrap();
+        let pa = rt.build_system_prompt();
+        assert!(pa.starts_with(
+            "You are 'pa1', the personal assistant of Alice Tan ('alice') in this nubi space."
+        ));
+        assert!(!pa.contains("not an assistant"));
+        // Everything after the identity line is unchanged
+        let rest = |p: &str| p.split_once("\n\n").unwrap().1.to_string();
+        assert_eq!(rest(&pa), rest(&plain));
+
+        rt.inject_principal(None).unwrap();
+        assert_eq!(rt.build_system_prompt(), plain);
+    }
+
+    #[test]
+    fn a_principal_change_reruns_prepare_and_survives_a_mandate_change() {
+        let calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let rt = CliRuntime::with_harness(Box::new(Recording::new(calls.clone())), "pa1");
+        rt.prepare_harness().unwrap();
+
+        rt.inject_principal(Some(&alice())).unwrap();
+        // The same principal again: nothing to rewrite
+        rt.inject_principal(Some(&alice())).unwrap();
+        rt.inject_mandate(Some(&mandate()), &[]).unwrap();
+        let calls = calls.lock().unwrap();
+        assert_eq!(calls.len(), 3);
+        assert!(calls[1].contains("personal assistant of Alice Tan"));
+        assert!(calls[2].contains("personal assistant of Alice Tan"));
+        assert!(calls[2].contains(crate::mandate::MANDATE_HEADING));
+        assert_eq!(rt.principal(), Some(alice()));
+    }
+
+    #[test]
+    fn a_failed_prepare_keeps_the_previous_principal() {
+        let calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recording = Recording::new(calls.clone());
+        let fail = recording.fail.clone();
+        let rt = CliRuntime::with_harness(Box::new(recording), "pa1");
+        rt.prepare_harness().unwrap();
+        fail.store(true, Ordering::SeqCst);
+        assert!(rt.inject_principal(Some(&alice())).is_err());
+        assert_eq!(rt.principal(), None);
+        assert!(!rt.build_system_prompt().contains("personal assistant"));
     }
 
     #[test]

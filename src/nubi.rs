@@ -5,7 +5,7 @@ use serde::Deserialize;
 use std::time::Duration;
 use uuid::Uuid;
 
-use crate::runtime::TokenUsage;
+use crate::runtime::{Principal, TokenUsage};
 use crate::types::{LogEntry, SendMessage, SendPart};
 
 #[derive(Deserialize)]
@@ -68,6 +68,18 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
 const CONNECT_BACKOFF_START: Duration = Duration::from_secs(1);
 const CONNECT_BACKOFF_MAX: Duration = Duration::from_secs(60);
+
+/// A display name fit for the identity line, which sits above the mandate:
+/// control characters and line breaks become spaces and runs of whitespace
+/// collapse, so a name cannot add headings or paragraphs to the prompt.
+fn one_line_name(name: &str) -> String {
+    name.chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
 
 /// The start of an error body, for a message: the engine's own error JSON is
 /// short, and anything longer is not worth echoing into a log.
@@ -462,6 +474,59 @@ impl NubiClient {
         }
         let card: Card = resp.json().await?;
         Ok(card.agent_type.as_deref() != Some("user"))
+    }
+
+    /// Who this agent is the personal assistant of, from its own card's
+    /// `assistant_of`, with the person's display name (their id when their
+    /// card cannot be read). Ok(None) when it assists nobody.
+    pub async fn own_principal(&self) -> anyhow::Result<Option<Principal>> {
+        #[derive(Deserialize)]
+        struct AssistantOf {
+            user: String,
+        }
+        #[derive(Deserialize)]
+        struct Card {
+            #[serde(default)]
+            name: Option<String>,
+            #[serde(default)]
+            assistant_of: Option<AssistantOf>,
+        }
+        let card = |id: String| {
+            let url = format!("{}/v1/spaces/{}/agents/{}", self.base_url, self.space, id);
+            async move {
+                let resp = self
+                    .client
+                    .get(url)
+                    .header("Authorization", format!("Bearer {}", self.token))
+                    .send()
+                    .await?;
+                if !resp.status().is_success() {
+                    anyhow::bail!("Failed to read agent {}: {}", id, resp.status());
+                }
+                Ok::<Card, anyhow::Error>(resp.json().await?)
+            }
+        };
+        let Some(user) = card(self.agent_id.clone())
+            .await?
+            .assistant_of
+            .map(|a| a.user)
+        else {
+            return Ok(None);
+        };
+        if !crate::agent::is_room_id(&user) {
+            anyhow::bail!("Malformed assistant_of user {:?}", short(&user));
+        }
+        let name = match card(user.clone()).await {
+            Ok(c) => c.name.map(|n| one_line_name(&n)).filter(|n| !n.is_empty()),
+            Err(e) => {
+                eprintln!("[nubi-agent] Cannot read principal {}'s card: {}", user, e);
+                None
+            }
+        };
+        Ok(Some(Principal {
+            name: name.unwrap_or_else(|| user.clone()),
+            id: user,
+        }))
     }
 
     /// Commit a read offset for this room and return the server's resulting value.

@@ -57,6 +57,12 @@ pub struct MockState {
     pub offsets: HashMap<String, u64>,
     /// `agent_type` per agent id for `GET /agents/{agent}`; unknown ids 404.
     pub agent_types: HashMap<String, String>,
+    /// Whole cards for `GET /agents/{agent}`, served ahead of `agent_types`.
+    pub cards: HashMap<String, Value>,
+    /// Ids of every card request, in order.
+    pub card_requests: Vec<String>,
+    /// Answer every card request with this status instead (e.g. 500).
+    pub card_fail: Option<u16>,
     /// Attachment bytes by upload id. `/content` redirects to a storage
     /// route on a different host name, as the engine redirects to S3.
     pub uploads: HashMap<String, Vec<u8>>,
@@ -280,7 +286,15 @@ async fn agent_card(
     State(s): Shared,
     Path((_space, agent)): Path<(String, String)>,
 ) -> axum::response::Response {
-    match s.lock().unwrap().agent_types.get(&agent) {
+    let mut s = s.lock().unwrap();
+    s.card_requests.push(agent.clone());
+    if let Some(code) = s.card_fail {
+        return StatusCode::from_u16(code).unwrap().into_response();
+    }
+    if let Some(card) = s.cards.get(&agent) {
+        return Json(card.clone()).into_response();
+    }
+    match s.agent_types.get(&agent) {
         Some(t) => Json(json!({"agent_id": agent, "agent_type": t})).into_response(),
         None => StatusCode::NOT_FOUND.into_response(),
     }

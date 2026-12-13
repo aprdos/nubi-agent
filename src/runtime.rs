@@ -220,4 +220,27 @@ pub trait AgentRuntime: Send + Sync {
     /// skills the prompt section was rendered from (see
     /// [`crate::mandate::mandate_hash`]). None when no mandate is injected.
     fn mandate_hash(&self) -> Option<String>;
+
+    /// Set the person this agent is the personal assistant of (None: nobody),
+    /// as the engine's card says. Like [`Self::inject_mandate`], a runtime
+    /// that writes its prompt to disk rewrites it here and keeps the previous
+    /// value on an error. Runtimes without a prompt ignore it.
+    fn inject_principal(&self, _principal: Option<&Principal>) -> anyhow::Result<()> {
+        Ok(())
+    }
+
+    /// The principal as currently injected.
+    fn principal(&self) -> Option<Principal> {
+        None
+    }
+}
+
+/// The person a bot is the personal assistant of (`assistant_of` on its
+/// engine card).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Principal {
+    /// Their agent id, for mentions.
+    pub id: String,
+    /// Their display name, the id when it could not be read.
+    pub name: String,
 }
