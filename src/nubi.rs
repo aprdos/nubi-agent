@@ -480,9 +480,20 @@ impl NubiClient {
     /// `assistant_of`, with the person's display name (their id when their
     /// card cannot be read). Ok(None) when it assists nobody.
     pub async fn own_principal(&self) -> anyhow::Result<Option<Principal>> {
+        Ok(self.own_assistant_of().await?.map(|(p, _)| p))
+    }
+
+    /// [`Self::own_principal`] with the pair's settings: whether it may
+    /// nudge (`assistant_of.nudge`, on when absent) and the person's time
+    /// zone (their card's `timezone`), for [`crate::pa`].
+    pub async fn own_assistant_of(
+        &self,
+    ) -> anyhow::Result<Option<(Principal, crate::pa::PaSettings)>> {
         #[derive(Deserialize)]
         struct AssistantOf {
             user: String,
+            #[serde(default)]
+            nudge: Option<bool>,
         }
         #[derive(Deserialize)]
         struct Card {
@@ -490,6 +501,8 @@ impl NubiClient {
             name: Option<String>,
             #[serde(default)]
             assistant_of: Option<AssistantOf>,
+            #[serde(default)]
+            timezone: Option<String>,
         }
         let card = |id: String| {
             let url = format!("{}/v1/spaces/{}/agents/{}", self.base_url, self.space, id);
@@ -506,27 +519,46 @@ impl NubiClient {
                 Ok::<Card, anyhow::Error>(resp.json().await?)
             }
         };
-        let Some(user) = card(self.agent_id.clone())
-            .await?
-            .assistant_of
-            .map(|a| a.user)
-        else {
+        let Some(assistant_of) = card(self.agent_id.clone()).await?.assistant_of else {
             return Ok(None);
         };
+        let user = assistant_of.user;
         if !crate::agent::is_room_id(&user) {
             anyhow::bail!("Malformed assistant_of user {:?}", short(&user));
         }
-        let name = match card(user.clone()).await {
-            Ok(c) => c.name.map(|n| one_line_name(&n)).filter(|n| !n.is_empty()),
+        let (name, timezone) = match card(user.clone()).await {
+            Ok(c) => (
+                c.name.map(|n| one_line_name(&n)).filter(|n| !n.is_empty()),
+                c.timezone.filter(|t| !t.is_empty() && t.len() <= 64),
+            ),
             Err(e) => {
                 eprintln!("[nubi-agent] Cannot read principal {}'s card: {}", user, e);
-                None
+                (None, None)
             }
         };
-        Ok(Some(Principal {
-            name: name.unwrap_or_else(|| user.clone()),
-            id: user,
-        }))
+        let settings = crate::pa::PaSettings {
+            nudge: assistant_of.nudge.unwrap_or(true),
+            timezone,
+        };
+        Ok(Some((
+            Principal {
+                name: name.unwrap_or_else(|| user.clone()),
+                id: user,
+            },
+            settings,
+        )))
+    }
+
+    /// The newest `limit` entries of a room since `since_ms`, oldest first.
+    pub async fn history_since(
+        &self,
+        room_id: &str,
+        limit: usize,
+        since_ms: u64,
+    ) -> anyhow::Result<Vec<LogEntry>> {
+        let mut entries = self.history(room_id, limit).await?;
+        entries.retain(|e| e.timestamp_ms >= since_ms);
+        Ok(entries)
     }
 
     /// Commit a read offset for this room and return the server's resulting value.
