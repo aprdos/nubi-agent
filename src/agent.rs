@@ -802,13 +802,18 @@ struct Shared {
     /// Serialises mandate refreshes so concurrent turns don't interleave.
     mandate_refresh: tokio::sync::Mutex<()>,
     /// When the card's `assistant_of` was last read, and the
-    /// [`Self::principal_gen`] it was read at. Held only by turns (it
-    /// serialises the reads), never by the SSE loop.
+    /// [`Self::principal_gen`] it was read at. Held by turns (it
+    /// serialises the reads); the SSE loop waits on it only before the
+    /// first read ([`Self::principal_read`]).
     principal_checked: tokio::sync::Mutex<Option<(Instant, u64)>>,
     /// Bumped to make the next turn read the card again (stream reconnect,
     /// an `agent_update` for this agent). Atomic, so the SSE loop never waits
     /// on a card read in flight.
     principal_gen: AtomicU64,
+    /// Whether this process has read the card at least once. Until then the
+    /// SSE loop waits for the read in a DM (a fresh process must know its
+    /// person before their first message); after it, never.
+    principal_read: AtomicBool,
     /// The pair's nudge settings, read with the principal (K-PA §7.6a).
     /// Kept apart from it: a change here never re-prepares the harness.
     pa_settings: Mutex<Option<crate::pa::PaSettings>>,
@@ -965,6 +970,7 @@ impl Agent {
             mandate_refresh: tokio::sync::Mutex::new(()),
             principal_checked: tokio::sync::Mutex::new(None),
             principal_gen: AtomicU64::new(0),
+            principal_read: AtomicBool::new(false),
             pa_settings: Mutex::new(None),
             pa_ledger: tokio::sync::Mutex::new(None),
             families: Mutex::new(HashMap::new()),
@@ -1940,7 +1946,9 @@ impl Shared {
         if checked.is_some_and(|(at, g)| g == gen && at.elapsed() < PRINCIPAL_TTL) {
             return;
         }
-        match self.nubi.own_assistant_of().await {
+        let read = self.nubi.own_assistant_of().await;
+        self.principal_read.store(true, Ordering::SeqCst);
+        match read {
             Ok(pair) => {
                 let (principal, settings) = match pair {
                     Some((p, s)) => (Some(p), Some(s)),
@@ -2164,10 +2172,17 @@ impl Shared {
             return Ok(());
         }
 
-        // In a DM the card is read first (cached for a TTL), so a fresh
-        // process knows its person before their first message.
+        // A fresh process reads the card before its first DM message, so it
+        // knows its person. After that the SSE loop never waits on a card
+        // read (a slow engine would stop ingestion for every room): the
+        // cached principal is used and the refresh runs in the background.
         if self.is_dm_with_me(&room_id) {
-            self.refresh_principal().await;
+            if self.principal_read.load(Ordering::SeqCst) {
+                let shared = Arc::clone(self);
+                tokio::spawn(async move { shared.refresh_principal().await });
+            } else {
+                self.refresh_principal().await;
+            }
         }
         // The person's own DM with their PA: a control reply (`done 3`) is
         // handled by code and never reaches the model; anything else may be
@@ -6952,6 +6967,68 @@ done
                 .map(|i| i.status),
             Some(crate::pa::ledger::Status::Done)
         );
+    }
+
+    #[tokio::test]
+    async fn after_the_first_read_a_slow_card_never_holds_up_the_stream() {
+        let engine = MockEngine::start(MockState::default()).await;
+        pa_pair(&engine, None);
+        let (agent, _fake) = agent(&engine, AgentConfig::default()).await;
+        pa_seed_ledger(&agent, false);
+        agent
+            .shared
+            .ingest(&sse("dm.aprido.support-bot", 7, "done 3"))
+            .await
+            .unwrap();
+        posts_reach(&engine, 1).await;
+
+        // The cache is stale and the engine is slow: ingestion goes on with
+        // the principal it has, and the read happens off the loop
+        engine.state().card_delay_ms = 5_000;
+        agent.shared.forget_principal();
+        let reads = engine.state().card_requests.len();
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            agent
+                .shared
+                .ingest(&sse("dm.aprido.support-bot", 8, "snooze 3 2d")),
+        )
+        .await
+        .expect("the SSE loop never waits on a card read")
+        .unwrap();
+        posts_reach(&engine, 2).await;
+        assert!(posted_texts(&engine)[1].starts_with("#3"));
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while engine.state().card_requests.len() == reads {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the card is read again in the background");
+    }
+
+    #[tokio::test]
+    async fn a_rebuild_past_the_page_cap_keeps_the_newest_pages() {
+        let now = now_ms();
+        let entries: Vec<serde_json::Value> = (1..=60u64)
+            .map(|i| {
+                json!({"global_index": i, "sender": "aprido", "timestamp_ms": now - 1_000 + i,
+                       "payload": {"type": "message", "parts": [{"kind": "text", "text": format!("m{i}")}]}})
+            })
+            .collect();
+        let engine = MockEngine::start(MockState {
+            history: [("dm.aprido.support-bot".to_string(), entries)].into(),
+            history_page: 1,
+            ..Default::default()
+        })
+        .await;
+        let nubi = NubiClient::new(&engine.url, "tok", "s1", ME);
+        let got = nubi
+            .history_since("dm.aprido.support-bot", now - 86_400_000)
+            .await
+            .unwrap();
+        let indexes: Vec<u64> = got.iter().map(|e| e.global_index).collect();
+        assert_eq!(indexes, (11..=60).collect::<Vec<_>>());
     }
 
     #[tokio::test]

@@ -563,6 +563,7 @@ impl NubiClient {
     /// from the newest (`before_index=first_index`) until a page reaches
     /// past `since_ms` or the room has no more. Any failed page fails the
     /// whole read, so a caller never takes part of the room for all of it.
+    /// Past [`HISTORY_MAX_PAGES`] only the newest pages are returned.
     pub async fn history_since(
         &self,
         room_id: &str,
@@ -587,7 +588,12 @@ impl NubiClient {
                 }
             }
         }
-        anyhow::bail!("{room_id} has more than {HISTORY_MAX_PAGES} pages since {since_ms}")
+        // The window holds more than we read: the newest pages are what a
+        // rebuild needs most, so they are used rather than nothing.
+        eprintln!(
+            "[nubi-agent] {room_id}: more than {HISTORY_MAX_PAGES} pages since {since_ms}; using the newest"
+        );
+        Ok(pages.into_iter().rev().flatten().collect())
     }
 
     /// One page of history before `before` (u64::MAX: the newest).
