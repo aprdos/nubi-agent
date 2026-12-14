@@ -1860,6 +1860,11 @@ mod tests {
                 mime_type: "application/pdf".into(),
                 path: Some("/ws/a/up_2.pdf".into()),
             },
+            Attachment {
+                name: "logo.svg".into(),
+                mime_type: "image/svg+xml".into(),
+                path: Some("/ws/a/up_3.svg".into()),
+            },
         ];
         let mut earlier = msg(5, "bob", "here are the numbers");
         earlier.files = vec![
@@ -1871,6 +1876,12 @@ mod tests {
         assert!(
             prompt
                 .contains("(attached file crash.log: saved at /ws/a/up_1.log, open it to read it)"),
+            "{prompt}"
+        );
+        // SVG is markup: read as a text file, never shown as an image
+        assert!(
+            prompt
+                .contains("(attached file logo.svg: saved at /ws/a/up_3.svg, open it to read it)"),
             "{prompt}"
         );
         assert!(

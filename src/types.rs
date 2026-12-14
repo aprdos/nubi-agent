@@ -55,8 +55,12 @@ pub struct Part {
 }
 
 /// How a prompt names a file of this type: "image", "PDF" or "file".
+/// SVG is markup, not pixels: it is a "file" the model reads as text, so it
+/// never reaches the model as an image.
 pub fn file_kind_word(mime_type: &str) -> &'static str {
-    if mime_type.starts_with("image/") {
+    if mime_type == "image/svg+xml" {
+        "file"
+    } else if mime_type.starts_with("image/") {
         "image"
     } else if mime_type == "application/pdf" {
         "PDF"
@@ -226,6 +230,13 @@ mod tests {
         assert_eq!(files[0].name, "cat.png");
         assert_eq!(files[1].upload_id, "up_2");
         assert_eq!(files[1].mime_type, "");
+    }
+
+    #[test]
+    fn svg_is_a_file_read_as_text_not_an_image() {
+        assert_eq!(file_kind_word("image/png"), "image");
+        assert_eq!(file_kind_word("image/svg+xml"), "file");
+        assert_eq!(file_kind_word("application/pdf"), "PDF");
     }
 
     #[test]

@@ -1292,6 +1292,7 @@ fn attachment_path(dir: &Path, file: &FileRef) -> PathBuf {
         "image/jpeg" => "jpg".to_string(),
         "image/gif" => "gif".to_string(),
         "image/webp" => "webp".to_string(),
+        "image/svg+xml" => "svg".to_string(),
         "application/pdf" => "pdf".to_string(),
         "text/markdown" => "md".to_string(),
         "text/csv" => "csv".to_string(),
@@ -6863,6 +6864,10 @@ done
         assert_eq!(
             attachment_path(dir, &file("../../etc/hosts", "image/webp")),
             dir.join("etchosts.webp")
+        );
+        assert_eq!(
+            attachment_path(dir, &file("up_2", "image/svg+xml")),
+            dir.join("up_2.svg")
         );
         assert_eq!(
             attachment_path(dir, &file("/..", "text/html")),
