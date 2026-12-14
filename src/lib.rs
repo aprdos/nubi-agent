@@ -7,6 +7,7 @@ pub mod mandate;
 #[cfg(test)]
 mod mock_engine;
 pub mod nubi;
+pub mod pa;
 pub mod runtime;
 pub mod send_guard;
 pub mod skills;

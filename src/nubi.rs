@@ -16,7 +16,17 @@ struct CommitResp {
 #[derive(Deserialize)]
 struct PollResp {
     entries: Vec<LogEntry>,
+    /// Lowest index in the page, for the next page back.
+    #[serde(default)]
+    first_index: Option<u64>,
+    #[serde(default)]
+    has_more: bool,
 }
+
+/// Token budget per page when reading history back (the engine's most).
+const HISTORY_PAGE_TOKENS: u32 = 32_000;
+/// Pages [`NubiClient::history_since`] reads at most.
+const HISTORY_MAX_PAGES: usize = 50;
 
 #[derive(Deserialize)]
 struct Me {
@@ -480,9 +490,20 @@ impl NubiClient {
     /// `assistant_of`, with the person's display name (their id when their
     /// card cannot be read). Ok(None) when it assists nobody.
     pub async fn own_principal(&self) -> anyhow::Result<Option<Principal>> {
+        Ok(self.own_assistant_of().await?.map(|(p, _)| p))
+    }
+
+    /// [`Self::own_principal`] with the pair's settings: whether it may
+    /// nudge (`assistant_of.nudge`, on when absent) and the person's time
+    /// zone (their card's `timezone`), for [`crate::pa`].
+    pub async fn own_assistant_of(
+        &self,
+    ) -> anyhow::Result<Option<(Principal, crate::pa::PaSettings)>> {
         #[derive(Deserialize)]
         struct AssistantOf {
             user: String,
+            #[serde(default)]
+            nudge: Option<bool>,
         }
         #[derive(Deserialize)]
         struct Card {
@@ -490,6 +511,8 @@ impl NubiClient {
             name: Option<String>,
             #[serde(default)]
             assistant_of: Option<AssistantOf>,
+            #[serde(default)]
+            timezone: Option<String>,
         }
         let card = |id: String| {
             let url = format!("{}/v1/spaces/{}/agents/{}", self.base_url, self.space, id);
@@ -506,27 +529,100 @@ impl NubiClient {
                 Ok::<Card, anyhow::Error>(resp.json().await?)
             }
         };
-        let Some(user) = card(self.agent_id.clone())
-            .await?
-            .assistant_of
-            .map(|a| a.user)
-        else {
+        let Some(assistant_of) = card(self.agent_id.clone()).await?.assistant_of else {
             return Ok(None);
         };
+        let user = assistant_of.user;
         if !crate::agent::is_room_id(&user) {
             anyhow::bail!("Malformed assistant_of user {:?}", short(&user));
         }
-        let name = match card(user.clone()).await {
-            Ok(c) => c.name.map(|n| one_line_name(&n)).filter(|n| !n.is_empty()),
+        let (name, timezone) = match card(user.clone()).await {
+            Ok(c) => (
+                c.name.map(|n| one_line_name(&n)).filter(|n| !n.is_empty()),
+                c.timezone.filter(|t| !t.is_empty() && t.len() <= 64),
+            ),
             Err(e) => {
                 eprintln!("[nubi-agent] Cannot read principal {}'s card: {}", user, e);
-                None
+                (None, None)
             }
         };
-        Ok(Some(Principal {
-            name: name.unwrap_or_else(|| user.clone()),
-            id: user,
-        }))
+        let settings = crate::pa::PaSettings {
+            nudge: assistant_of.nudge.unwrap_or(true),
+            timezone,
+        };
+        Ok(Some((
+            Principal {
+                name: name.unwrap_or_else(|| user.clone()),
+                id: user,
+            },
+            settings,
+        )))
+    }
+
+    /// Every entry of a room since `since_ms`, oldest first: pages back
+    /// from the newest (`before_index=first_index`) until a page reaches
+    /// past `since_ms` or the room has no more. Any failed page fails the
+    /// whole read, so a caller never takes part of the room for all of it.
+    /// Past [`HISTORY_MAX_PAGES`] only the newest pages are returned.
+    pub async fn history_since(
+        &self,
+        room_id: &str,
+        since_ms: u64,
+    ) -> anyhow::Result<Vec<LogEntry>> {
+        let mut pages: Vec<Vec<LogEntry>> = Vec::new();
+        let mut before = u64::MAX;
+        for _ in 0..HISTORY_MAX_PAGES {
+            let page = self.history_page(room_id, before).await?;
+            let reached = page
+                .entries
+                .first()
+                .is_none_or(|e| e.timestamp_ms < since_ms);
+            let next = page.first_index.filter(|&i| i < before);
+            pages.push(page.entries);
+            match next {
+                Some(i) if page.has_more && !reached && i > 1 => before = i,
+                _ => {
+                    let mut entries: Vec<LogEntry> = pages.into_iter().rev().flatten().collect();
+                    entries.retain(|e| e.timestamp_ms >= since_ms);
+                    return Ok(entries);
+                }
+            }
+        }
+        // The window holds more than we read: the newest pages are what a
+        // rebuild needs most, so they are used rather than nothing.
+        eprintln!(
+            "[nubi-agent] {room_id}: more than {HISTORY_MAX_PAGES} pages since {since_ms}; using the newest"
+        );
+        Ok(pages.into_iter().rev().flatten().collect())
+    }
+
+    /// One page of history before `before` (u64::MAX: the newest).
+    async fn history_page(&self, room_id: &str, before: u64) -> anyhow::Result<PollResp> {
+        let resp = self
+            .client
+            .get(format!(
+                "{}/v1/spaces/{}/rooms/{}/messages",
+                self.base_url, self.space, room_id
+            ))
+            .header("Authorization", format!("Bearer {}", self.token))
+            .query(&[
+                ("before_index", before.to_string()),
+                ("limit", "1000".into()),
+                ("max_tokens", HISTORY_PAGE_TOKENS.to_string()),
+            ])
+            .send()
+            .await?;
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let body = resp.text().await.unwrap_or_default();
+            anyhow::bail!(
+                "Failed to fetch history for {}: {} - {}",
+                room_id,
+                status,
+                body
+            );
+        }
+        Ok(resp.json::<PollResp>().await?)
     }
 
     /// Commit a read offset for this room and return the server's resulting value.

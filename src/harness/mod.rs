@@ -77,6 +77,11 @@ pub struct McpServer {
 /// How long one run may take before it is killed.
 pub const DEFAULT_TURN_TIMEOUT: Duration = Duration::from_secs(900);
 
+/// How long a one-shot run (a PA tick) may take: well under the 300 s
+/// nubi-managed gives a tick run, so the nudge is sent and the ledger saved
+/// before the run is stopped.
+pub const ONESHOT_TIMEOUT: Duration = Duration::from_secs(180);
+
 /// Roughly how much room history goes into a prompt, in characters (about
 /// four per token). The newest messages win.
 pub const DEFAULT_CONTEXT_CHARS: usize = 16_000;
@@ -298,6 +303,20 @@ pub trait Harness: Send + Sync {
         prompt: &str,
         session: Option<&Session>,
     ) -> Invocation;
+
+    /// Arguments, env and stdin for a one-shot run with no nubi tools (no
+    /// MCP server) and no session, answering in `schema` shape when the CLI
+    /// can be held to one. None when this CLI cannot be run without the
+    /// tools [`Self::prepare`] gave it. `settings` already has no MCP.
+    fn oneshot_invocation(
+        &self,
+        _settings: &Settings,
+        _system_prompt: &str,
+        _prompt: &str,
+        _schema: &serde_json::Value,
+    ) -> Option<Invocation> {
+        None
+    }
 
     /// Whether its final answer comes back in [`REPLY_SCHEMA`] shape, so the
     /// reply carries its own mentions and cc. Otherwise it is
@@ -1175,6 +1194,189 @@ fn structured_reply(value: &serde_json::Value) -> Option<StructuredReply> {
     })
 }
 
+impl CliRuntime {
+    /// Spawn one CLI run and read what it answered, killing it after
+    /// `timeout`.
+    async fn execute(
+        &self,
+        inv: Invocation,
+        mandate_hash: Option<String>,
+        timeout: Duration,
+    ) -> anyhow::Result<RunOutput> {
+        let bin = self.harness.binary();
+        let mut cmd = Command::new(bin);
+        cmd.args(&inv.args)
+            .env_clear()
+            .envs(inherited_env(
+                std::env::vars_os(),
+                self.harness.as_ref(),
+                &self.settings.pass_env,
+            ))
+            .envs(inv.env.iter().map(|(k, v)| (k, v)))
+            .kill_on_drop(true);
+        #[cfg(unix)]
+        cmd.process_group(0);
+        if let Some(ref dir) = self.settings.workspace {
+            cmd.current_dir(dir);
+        }
+        cmd.stdin(if inv.stdin.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+        let mut child = cmd.spawn()?;
+        let group = ProcessGroup(child.id());
+
+        // Feed stdin and drain both output pipes together: a CLI that prints
+        // before it has read all its input, or is chatty on stderr, would
+        // otherwise block on a full pipe while we wait on the other one.
+        // When the watch stops the run, the other pipes stop waiting too: a
+        // process the CLI spawned can hold them open after it is killed.
+        let mut watch = self.harness.watch();
+        let mut stopped: Option<String> = None;
+        let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+        let until_stopped = |mut rx: tokio::sync::watch::Receiver<bool>| async move {
+            // Without a stop the signal never comes and the pipe's own read
+            // finishes the select; a dropped sender means the same.
+            if rx.wait_for(|s| *s).await.is_err() {
+                std::future::pending::<()>().await;
+            }
+        };
+        let in_pipe = child.stdin.take();
+        let write_in = async {
+            if let (Some(input), Some(mut p)) = (inv.stdin.as_ref(), in_pipe) {
+                tokio::select! {
+                    r = p.write_all(input.as_bytes()) => r?,
+                    _ = until_stopped(stop_rx.clone()) => {}
+                }
+            }
+            Ok::<_, std::io::Error>(())
+        };
+        let mut out_pipe = child.stdout.take();
+        let mut err_pipe = child.stderr.take();
+        let (mut stdout, mut stderr) = (String::new(), String::new());
+        let read_out = async {
+            match (out_pipe.take(), watch.as_mut()) {
+                (Some(p), Some(w)) => {
+                    let mut lines = BufReader::new(p).lines();
+                    while let Some(line) = lines.next_line().await? {
+                        stdout.push_str(&line);
+                        stdout.push('\n');
+                        if let Some(reason) = w.line(&line) {
+                            stopped = Some(reason);
+                            let _ = stop_tx.send(true);
+                            break;
+                        }
+                    }
+                }
+                (Some(mut p), None) => {
+                    p.read_to_string(&mut stdout).await?;
+                }
+                (None, _) => {}
+            }
+            Ok::<_, std::io::Error>(())
+        };
+        let read_err = async {
+            if let Some(ref mut p) = err_pipe {
+                tokio::select! {
+                    r = p.read_to_string(&mut stderr) => { r?; }
+                    _ = until_stopped(stop_rx.clone()) => {}
+                }
+            }
+            Ok::<_, std::io::Error>(())
+        };
+        // Once the CLI exits, or the watch stops it, end everything it
+        // started: a background process that inherited stdout would
+        // otherwise keep the reads waiting until the turn times out.
+        let exited = async {
+            tokio::select! {
+                r = child.wait() => { r?; }
+                _ = until_stopped(stop_rx.clone()) => {}
+            }
+            group.kill();
+            let _ = child.start_kill();
+            child.wait().await
+        };
+        let io = async {
+            let (_, _, _, status) = tokio::try_join!(write_in, read_out, read_err, exited)?;
+            Ok::<_, std::io::Error>(status)
+        };
+        let status = match tokio::time::timeout(timeout, io).await {
+            Ok(status) => status?,
+            Err(_) => {
+                group.kill();
+                let _ = child.start_kill();
+                let _ = child.wait().await;
+                anyhow::bail!(
+                    "{} timed out after {}s and was killed",
+                    bin,
+                    timeout.as_secs()
+                );
+            }
+        };
+
+        let file_output = inv.output_file.as_ref().map(|path| {
+            let text = std::fs::read_to_string(path);
+            let _ = std::fs::remove_file(path);
+            text
+        });
+
+        let parsed = match (stopped, watch) {
+            // Killed on purpose, so the exit status says nothing.
+            (Some(reason), Some(w)) => {
+                eprintln!("[nubi-agent] Stopped {bin}: {reason}");
+                w.parsed()
+            }
+            _ => {
+                let raw = match file_output {
+                    Some(Ok(text)) => text,
+                    // A CLI that failed may never write its reply file; its
+                    // exit status and stderr say why, the missing file does not.
+                    Some(Err(_)) if !status.success() => stdout,
+                    Some(Err(e)) => anyhow::bail!("{bin} exited cleanly but wrote no reply: {e}"),
+                    None => stdout,
+                };
+                // Parse before judging the exit code: a CLI that fails cleanly
+                // still says why in its output, which beats a bare status.
+                let parsed = self.harness.parse_output(&raw);
+
+                if !status.success() {
+                    let detail = match &parsed {
+                        Ok(p) if p.error.is_some() => p.error.clone().unwrap_or_default(),
+                        _ if !stderr.trim().is_empty() => stderr.trim().to_string(),
+                        _ => raw.trim().to_string(),
+                    };
+                    anyhow::bail!("{} failed ({}): {}", bin, status, detail);
+                }
+                parsed?
+            }
+        };
+
+        let reply = parsed.structured.as_ref().and_then(structured_reply);
+        let text = match &reply {
+            Some(r) => strip_thinking_tags(r.text.trim()),
+            None => strip_thinking_tags(parsed.text.trim()),
+        };
+        Ok(RunOutput {
+            text,
+            reply,
+            structured: parsed.structured,
+            mandate_hash,
+            is_error: parsed.is_error,
+            error: parsed.error,
+            num_turns: parsed.num_turns,
+            session_id: parsed.session_id,
+            cost_usd: parsed.cost_usd,
+            duration_ms: parsed.duration_ms,
+            usage: parsed.usage,
+            model_usage: parsed.model_usage,
+        })
+    }
+}
+
 #[async_trait]
 impl AgentRuntime for CliRuntime {
     async fn check_available(&self) -> anyhow::Result<()> {
@@ -1336,7 +1538,6 @@ impl AgentRuntime for CliRuntime {
     }
 
     async fn run(&self, prompt: &str, session: Option<&Session>) -> anyhow::Result<RunOutput> {
-        let bin = self.harness.binary();
         let (system_prompt, mandate_hash) = self.system_prompt_and_hash();
         let session = if self.harness.supports_sessions() {
             session
@@ -1346,176 +1547,27 @@ impl AgentRuntime for CliRuntime {
         let inv = self
             .harness
             .invocation(&self.settings, &system_prompt, prompt, session);
+        self.execute(inv, mandate_hash, self.settings.turn_timeout)
+            .await
+    }
 
-        let mut cmd = Command::new(bin);
-        cmd.args(&inv.args)
-            .env_clear()
-            .envs(inherited_env(
-                std::env::vars_os(),
-                self.harness.as_ref(),
-                &self.settings.pass_env,
-            ))
-            .envs(inv.env.iter().map(|(k, v)| (k, v)))
-            .kill_on_drop(true);
-        #[cfg(unix)]
-        cmd.process_group(0);
-        if let Some(ref dir) = self.settings.workspace {
-            cmd.current_dir(dir);
-        }
-        cmd.stdin(if inv.stdin.is_some() {
-            Stdio::piped()
-        } else {
-            Stdio::null()
-        })
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-
-        let mut child = cmd.spawn()?;
-        let group = ProcessGroup(child.id());
-
-        // Feed stdin and drain both output pipes together: a CLI that prints
-        // before it has read all its input, or is chatty on stderr, would
-        // otherwise block on a full pipe while we wait on the other one.
-        // When the watch stops the run, the other pipes stop waiting too: a
-        // process the CLI spawned can hold them open after it is killed.
-        let mut watch = self.harness.watch();
-        let mut stopped: Option<String> = None;
-        let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
-        let until_stopped = |mut rx: tokio::sync::watch::Receiver<bool>| async move {
-            // Without a stop the signal never comes and the pipe's own read
-            // finishes the select; a dropped sender means the same.
-            if rx.wait_for(|s| *s).await.is_err() {
-                std::future::pending::<()>().await;
-            }
+    async fn run_oneshot(
+        &self,
+        prompt: &str,
+        schema: &serde_json::Value,
+    ) -> anyhow::Result<Option<RunOutput>> {
+        let (system_prompt, mandate_hash) = self.system_prompt_and_hash();
+        let mut settings = self.settings.clone();
+        settings.mcp = None;
+        settings.mcp_room_scope = false;
+        let Some(inv) = self
+            .harness
+            .oneshot_invocation(&settings, &system_prompt, prompt, schema)
+        else {
+            return Ok(None);
         };
-        let in_pipe = child.stdin.take();
-        let write_in = async {
-            if let (Some(input), Some(mut p)) = (inv.stdin.as_ref(), in_pipe) {
-                tokio::select! {
-                    r = p.write_all(input.as_bytes()) => r?,
-                    _ = until_stopped(stop_rx.clone()) => {}
-                }
-            }
-            Ok::<_, std::io::Error>(())
-        };
-        let mut out_pipe = child.stdout.take();
-        let mut err_pipe = child.stderr.take();
-        let (mut stdout, mut stderr) = (String::new(), String::new());
-        let read_out = async {
-            match (out_pipe.take(), watch.as_mut()) {
-                (Some(p), Some(w)) => {
-                    let mut lines = BufReader::new(p).lines();
-                    while let Some(line) = lines.next_line().await? {
-                        stdout.push_str(&line);
-                        stdout.push('\n');
-                        if let Some(reason) = w.line(&line) {
-                            stopped = Some(reason);
-                            let _ = stop_tx.send(true);
-                            break;
-                        }
-                    }
-                }
-                (Some(mut p), None) => {
-                    p.read_to_string(&mut stdout).await?;
-                }
-                (None, _) => {}
-            }
-            Ok::<_, std::io::Error>(())
-        };
-        let read_err = async {
-            if let Some(ref mut p) = err_pipe {
-                tokio::select! {
-                    r = p.read_to_string(&mut stderr) => { r?; }
-                    _ = until_stopped(stop_rx.clone()) => {}
-                }
-            }
-            Ok::<_, std::io::Error>(())
-        };
-        // Once the CLI exits, or the watch stops it, end everything it
-        // started: a background process that inherited stdout would
-        // otherwise keep the reads waiting until the turn times out.
-        let exited = async {
-            tokio::select! {
-                r = child.wait() => { r?; }
-                _ = until_stopped(stop_rx.clone()) => {}
-            }
-            group.kill();
-            let _ = child.start_kill();
-            child.wait().await
-        };
-        let io = async {
-            let (_, _, _, status) = tokio::try_join!(write_in, read_out, read_err, exited)?;
-            Ok::<_, std::io::Error>(status)
-        };
-        let status = match tokio::time::timeout(self.settings.turn_timeout, io).await {
-            Ok(status) => status?,
-            Err(_) => {
-                group.kill();
-                let _ = child.start_kill();
-                let _ = child.wait().await;
-                anyhow::bail!(
-                    "{} timed out after {}s and was killed",
-                    bin,
-                    self.settings.turn_timeout.as_secs()
-                );
-            }
-        };
-
-        let file_output = inv.output_file.as_ref().map(|path| {
-            let text = std::fs::read_to_string(path);
-            let _ = std::fs::remove_file(path);
-            text
-        });
-
-        let parsed = match (stopped, watch) {
-            // Killed on purpose, so the exit status says nothing.
-            (Some(reason), Some(w)) => {
-                eprintln!("[nubi-agent] Stopped {bin}: {reason}");
-                w.parsed()
-            }
-            _ => {
-                let raw = match file_output {
-                    Some(Ok(text)) => text,
-                    // A CLI that failed may never write its reply file; its
-                    // exit status and stderr say why, the missing file does not.
-                    Some(Err(_)) if !status.success() => stdout,
-                    Some(Err(e)) => anyhow::bail!("{bin} exited cleanly but wrote no reply: {e}"),
-                    None => stdout,
-                };
-                // Parse before judging the exit code: a CLI that fails cleanly
-                // still says why in its output, which beats a bare status.
-                let parsed = self.harness.parse_output(&raw);
-
-                if !status.success() {
-                    let detail = match &parsed {
-                        Ok(p) if p.error.is_some() => p.error.clone().unwrap_or_default(),
-                        _ if !stderr.trim().is_empty() => stderr.trim().to_string(),
-                        _ => raw.trim().to_string(),
-                    };
-                    anyhow::bail!("{} failed ({}): {}", bin, status, detail);
-                }
-                parsed?
-            }
-        };
-
-        let reply = parsed.structured.as_ref().and_then(structured_reply);
-        let text = match &reply {
-            Some(r) => strip_thinking_tags(r.text.trim()),
-            None => strip_thinking_tags(parsed.text.trim()),
-        };
-        Ok(RunOutput {
-            text,
-            reply,
-            mandate_hash,
-            is_error: parsed.is_error,
-            error: parsed.error,
-            num_turns: parsed.num_turns,
-            session_id: parsed.session_id,
-            cost_usd: parsed.cost_usd,
-            duration_ms: parsed.duration_ms,
-            usage: parsed.usage,
-            model_usage: parsed.model_usage,
-        })
+        let timeout = self.settings.turn_timeout.min(ONESHOT_TIMEOUT);
+        self.execute(inv, mandate_hash, timeout).await.map(Some)
     }
 
     fn supports_sessions(&self) -> bool {
@@ -1536,6 +1588,7 @@ impl AgentRuntime for CliRuntime {
         RunOutput {
             text: strip_thinking_tags(parsed.text.trim()),
             reply: None,
+            structured: None,
             mandate_hash: None,
             is_error: parsed.is_error,
             error: parsed.error,

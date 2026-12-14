@@ -802,13 +802,23 @@ struct Shared {
     /// Serialises mandate refreshes so concurrent turns don't interleave.
     mandate_refresh: tokio::sync::Mutex<()>,
     /// When the card's `assistant_of` was last read, and the
-    /// [`Self::principal_gen`] it was read at. Held only by turns (it
-    /// serialises the reads), never by the SSE loop.
+    /// [`Self::principal_gen`] it was read at. Held by turns (it
+    /// serialises the reads); the SSE loop waits on it only before the
+    /// first read ([`Self::principal_read`]).
     principal_checked: tokio::sync::Mutex<Option<(Instant, u64)>>,
     /// Bumped to make the next turn read the card again (stream reconnect,
     /// an `agent_update` for this agent). Atomic, so the SSE loop never waits
     /// on a card read in flight.
     principal_gen: AtomicU64,
+    /// Whether this process has read the card at least once. Until then the
+    /// SSE loop waits for the read in a DM (a fresh process must know its
+    /// person before their first message); after it, never.
+    principal_read: AtomicBool,
+    /// The pair's nudge settings, read with the principal (K-PA §7.6a).
+    /// Kept apart from it: a change here never re-prepares the harness.
+    pa_settings: Mutex<Option<crate::pa::PaSettings>>,
+    /// What the PA nudged its person about (K-PA §7.5), loaded on first use.
+    pa_ledger: tokio::sync::Mutex<Option<crate::pa::ledger::Ledger>>,
     /// One turn lock per family (a room and its threads), by the room's id.
     families: Mutex<HashMap<String, Arc<TurnLock<()>>>>,
     /// Turns running right now, by room.
@@ -960,6 +970,9 @@ impl Agent {
             mandate_refresh: tokio::sync::Mutex::new(()),
             principal_checked: tokio::sync::Mutex::new(None),
             principal_gen: AtomicU64::new(0),
+            principal_read: AtomicBool::new(false),
+            pa_settings: Mutex::new(None),
+            pa_ledger: tokio::sync::Mutex::new(None),
             families: Mutex::new(HashMap::new()),
             in_flight: Mutex::new(HashMap::new()),
             live: Mutex::new(HashMap::new()),
@@ -1104,6 +1117,17 @@ impl Agent {
         if self.shared.config.heartbeat_url.is_some() {
             tokio::spawn(Arc::clone(&self.shared).heartbeat());
         }
+        // K-PA §7.1: a managed agent is started for one tick when one is
+        // due, and exits after it; only an agent that runs all day keeps
+        // its own timer.
+        if self.shared.mandate.is_some() && crate::pa::env_flag(crate::pa::TICK_ONCE_ENV) {
+            eprintln!("[nubi-agent] PA tick run: one tick, then exit");
+            self.shared.pa_tick().await;
+            return Ok(());
+        }
+        if self.shared.mandate.is_some() && crate::pa::env_flag(crate::pa::LOCAL_TICK_ENV) {
+            tokio::spawn(Arc::clone(&self.shared).pa_ticks());
+        }
         // Armed when the stream first opens, not at start: a slow connect
         // must not let the resume turn run before the replayed mentions.
         let mut resume_intent = resume_from(std::env::var(RESUME_ENV).ok().as_deref());
@@ -1172,6 +1196,382 @@ impl Agent {
             tokio::time::sleep(SSE_RETRY).await;
         }
     }
+}
+
+/// What a PA tick needs from the agent: the runtime for the one-shot run,
+/// the engine for the DM.
+struct PaIo<'a> {
+    shared: &'a Shared,
+    room: String,
+    /// The mandate hash the last one-shot ran under, or the current one
+    /// after a refresh.
+    hash: Mutex<Option<String>>,
+}
+
+#[async_trait::async_trait]
+impl crate::pa::tick::PaIo for PaIo<'_> {
+    async fn judge(&self, prompt: &str) -> anyhow::Result<Option<RunOutput>> {
+        let out = self
+            .shared
+            .runtime
+            .run_oneshot(prompt, &crate::pa::tick::TICK_SCHEMA)
+            .await?;
+        if let Some(out) = &out {
+            *self.hash.lock().unwrap() = out.mandate_hash.clone();
+        }
+        Ok(out)
+    }
+
+    async fn send(
+        &self,
+        message_id: &str,
+        text: &str,
+        metadata: serde_json::Value,
+    ) -> Result<(), crate::pa::tick::SendError> {
+        let msg = SendMessage {
+            message_id: message_id.to_string(),
+            parts: vec![crate::types::SendPart {
+                kind: "text",
+                text: text.to_string(),
+            }],
+            mentions: Vec::new(),
+            metadata: Some(metadata),
+        };
+        match self.shared.nubi.send(&self.room, &msg).await {
+            Ok(()) => Ok(()),
+            Err(e) if e.to_string().contains("mandate_stale") => {
+                Err(crate::pa::tick::SendError::Stale)
+            }
+            Err(e) => Err(crate::pa::tick::SendError::Other(e)),
+        }
+    }
+
+    async fn refresh_mandate(&self) {
+        if let Err(e) = self.shared.refresh_mandate(false).await {
+            eprintln!("[nubi-agent] PA tick: mandate refresh failed: {e}");
+        }
+        *self.hash.lock().unwrap() = self.shared.runtime.mandate_hash();
+    }
+
+    fn mandate_hash(&self) -> Option<String> {
+        let hash = self.hash.lock().unwrap().clone();
+        hash.or_else(|| self.shared.runtime.mandate_hash())
+    }
+}
+
+impl Shared {
+    /// The person this agent assists, as the prompt has it now. Never reads
+    /// the card: cheap enough for every message on the stream.
+    fn pa_principal(&self) -> Option<crate::runtime::Principal> {
+        self.mandate.as_ref()?;
+        self.runtime.principal()
+    }
+
+    /// Whether `room_id` is a DM between this agent and someone.
+    fn is_dm_with_me(&self, room_id: &str) -> bool {
+        let me = &self.config.agent_id;
+        room_id.strip_prefix("dm.").is_some_and(|rest| {
+            rest.strip_prefix(me.as_str())
+                .is_some_and(|r| r.starts_with('.'))
+                || rest
+                    .strip_suffix(me.as_str())
+                    .is_some_and(|r| r.ends_with('.'))
+        })
+    }
+
+    /// Whether this message is the person writing in their DM with us.
+    fn pa_from_principal(&self, room_id: &str, sender: &str) -> bool {
+        self.pa_principal().is_some_and(|p| {
+            p.id == sender && room_id == crate::pa::dm_room(&self.config.agent_id, &p.id)
+        })
+    }
+
+    fn pa_ledger_path(&self) -> Option<PathBuf> {
+        self.workspace.as_deref().map(crate::pa::ledger_path)
+    }
+
+    /// The ledger for `principal`: the one in memory, else the file, else
+    /// rebuilt from the DM. Another person's ledger is thrown away. None
+    /// when the DM cannot be read: the caller then changes nothing, so a
+    /// half-read DM is never saved as the ledger.
+    async fn pa_ledger_for<'a>(
+        &self,
+        slot: &'a mut Option<crate::pa::ledger::Ledger>,
+        principal: &str,
+    ) -> Option<&'a mut crate::pa::ledger::Ledger> {
+        use crate::pa::ledger::{DmMessage, Ledger};
+        if slot.as_ref().is_some_and(|l| l.principal != principal) {
+            *slot = None;
+        }
+        if slot.is_none() {
+            let path = self.pa_ledger_path();
+            let loaded = path
+                .as_deref()
+                .and_then(Ledger::load)
+                .filter(|l| l.principal == principal);
+            let ledger = match loaded {
+                Some(l) => l,
+                None => {
+                    let room = crate::pa::dm_room(&self.config.agent_id, principal);
+                    let now = now_ms();
+                    let since = now.saturating_sub(crate::pa::ledger::KEEP_MS);
+                    match self.nubi.history_since(&room, since).await {
+                        Ok(entries) => {
+                            let texts: Vec<String> = entries.iter().map(|e| e.text()).collect();
+                            let msgs: Vec<DmMessage<'_>> = entries
+                                .iter()
+                                .zip(&texts)
+                                .map(|(e, text)| DmMessage {
+                                    sender: &e.sender,
+                                    at: e.timestamp_ms,
+                                    text,
+                                    metadata: e.payload.metadata.as_ref(),
+                                })
+                                .collect();
+                            let clock = crate::pa::gate::Clock {
+                                now,
+                                tz: crate::pa::time_zone(self.pa_timezone().as_deref()),
+                            };
+                            let l =
+                                Ledger::rebuild(principal, &self.config.agent_id, &msgs, &clock);
+                            eprintln!(
+                                "[nubi-agent] PA ledger rebuilt from {} DM messages ({} items)",
+                                entries.len(),
+                                l.items.len()
+                            );
+                            l
+                        }
+                        Err(e) => {
+                            eprintln!(
+                                "[nubi-agent] PA ledger rebuild failed ({e}); trying again later"
+                            );
+                            return None;
+                        }
+                    }
+                }
+            };
+            *slot = Some(ledger);
+        }
+        slot.as_mut()
+    }
+
+    /// The person's time zone from their card, as last read.
+    fn pa_timezone(&self) -> Option<String> {
+        self.pa_settings
+            .lock()
+            .unwrap()
+            .as_ref()
+            .and_then(|s| s.timezone.clone())
+    }
+
+    /// Save the ledger, then tell the launcher when the next tick has
+    /// something to do (§7.5a), so a managed agent is woken for it.
+    async fn pa_save(&self, ledger: &crate::pa::ledger::Ledger) {
+        if let Some(path) = self.pa_ledger_path() {
+            if let Err(e) = ledger.save(&path) {
+                eprintln!("[nubi-agent] Cannot save the PA ledger: {e}");
+            }
+        }
+        self.pa_report_due(ledger).await;
+    }
+
+    /// `POST /_run/pa-due` beside the heartbeat: `{ v, principal, due_at,
+    /// stop_all }`. Nothing to do without a launcher (self-hosted); a failure
+    /// is only logged, the launcher keeps the last due time it had.
+    async fn pa_report_due(&self, ledger: &crate::pa::ledger::Ledger) {
+        let Some(url) = self
+            .config
+            .heartbeat_url
+            .as_deref()
+            .and_then(crate::pa::due_url)
+        else {
+            return;
+        };
+        let clock = crate::pa::gate::Clock {
+            now: now_ms(),
+            tz: crate::pa::time_zone(self.pa_timezone().as_deref()),
+        };
+        let body = serde_json::json!({
+            "v": 1,
+            "principal": ledger.principal,
+            "due_at": crate::pa::gate::due_at(ledger, &clock),
+            "stop_all": ledger.stop_all,
+        });
+        let mut req = reqwest::Client::new()
+            .post(&url)
+            .timeout(Duration::from_secs(10))
+            .json(&body);
+        if let Some(t) = &self.config.heartbeat_token {
+            req = req.bearer_auth(t);
+        }
+        if let Err(e) = req.send().await.and_then(|r| r.error_for_status()) {
+            eprintln!("[nubi-agent] Cannot report the PA due time: {e}");
+        }
+    }
+
+    /// No one to assist any more: the old person's ledger goes.
+    async fn pa_forget(&self) {
+        *self.pa_ledger.lock().await = None;
+        if let Some(path) = self.pa_ledger_path() {
+            if path.exists() {
+                let _ = fs::remove_file(&path);
+                eprintln!("[nubi-agent] Not a personal assistant any more; PA ledger removed");
+            }
+        }
+    }
+
+    /// The person answered a nudge (`done 3`, `stop all`, ...): apply it and
+    /// say so in one line, without the model.
+    async fn pa_control(&self, room: &str, control: crate::pa::control::Control) {
+        let Some(principal) = self.pa_principal() else {
+            return;
+        };
+        let mut slot = self.pa_ledger.lock().await;
+        let line = match self.pa_ledger_for(&mut slot, &principal.id).await {
+            Some(ledger) => {
+                let line = ledger.apply(&control, now_ms());
+                self.pa_save(ledger).await;
+                line
+            }
+            None => {
+                "Couldn't read our past nudges just now; please send that again in a few minutes."
+                    .to_string()
+            }
+        };
+        drop(slot);
+        let hash = self.runtime.mandate_hash();
+        let out = Outgoing {
+            text: &line,
+            mandate_hash: hash.as_deref(),
+            ..Default::default()
+        };
+        if let Err(e) = self.nubi.post(room, out).await {
+            eprintln!("[nubi-agent] Cannot answer a PA control reply: {e}");
+        }
+    }
+
+    /// Remember something the person said in the DM, for the next tick to
+    /// judge. Nothing is kept while nudges are off or stopped.
+    async fn pa_note_ask(&self, key: String, text: String, at: u64) {
+        let Some(principal) = self.pa_principal() else {
+            return;
+        };
+        let nudge = self
+            .pa_settings
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_none_or(|s| s.nudge);
+        if !nudge {
+            return;
+        }
+        let mut slot = self.pa_ledger.lock().await;
+        let Some(ledger) = self.pa_ledger_for(&mut slot, &principal.id).await else {
+            return;
+        };
+        if ledger.stop_all {
+            return;
+        }
+        let source = crate::pa::gate::one_line(&text, crate::pa::tick::MAX_SOURCE_CHARS);
+        if ledger.add_pending(key, source, at) {
+            ledger.prune(now_ms());
+            self.pa_save(ledger).await;
+        }
+    }
+
+    /// The local timer for agents that run all day (`NUBI_PA_LOCAL_TICK`,
+    /// K-PA §7.1): a tick every [`crate::pa::tick_every`] plus jitter. Each
+    /// tick costs nothing unless something is due.
+    async fn pa_ticks(self: Arc<Self>) {
+        let every = crate::pa::tick_every();
+        loop {
+            let jitter = rand_below(crate::pa::MAX_JITTER.as_millis() as u64);
+            tokio::time::sleep(every + Duration::from_millis(jitter)).await;
+            self.pa_tick().await;
+        }
+    }
+
+    async fn pa_tick(&self) {
+        // An unassigned agent's ledger is removed by the card read itself,
+        // never on a failed read
+        self.refresh_principal().await;
+        let Some(principal) = self.pa_principal() else {
+            return;
+        };
+        let settings = self.pa_settings.lock().unwrap().clone().unwrap_or_default();
+        if !settings.nudge {
+            return;
+        }
+        let room = crate::pa::dm_room(&self.config.agent_id, &principal.id);
+        // The person is talking to us right now: a nudge can wait an hour.
+        if self.in_flight.lock().unwrap().contains_key(&room) {
+            eprintln!("[nubi-agent] PA tick: a turn in the DM is running; next tick");
+            return;
+        }
+        let clock = crate::pa::gate::Clock {
+            now: now_ms(),
+            tz: crate::pa::time_zone(settings.timezone.as_deref()),
+        };
+        let mut slot = self.pa_ledger.lock().await;
+        let Some(ledger) = self.pa_ledger_for(&mut slot, &principal.id).await else {
+            eprintln!("[nubi-agent] PA tick: the DM cannot be read; next tick");
+            return;
+        };
+        // Fill in what a rebuild could not know: the asks' own words
+        for item in ledger
+            .items
+            .iter_mut()
+            .filter(|i| i.source.is_empty() && !i.status.is_closed())
+        {
+            if let Some(index) = item
+                .key
+                .strip_prefix(&format!("ask:{room}:"))
+                .and_then(|i| i.parse::<u64>().ok())
+            {
+                if let Ok(Some(entry)) = self.nubi.message_at(&room, index).await {
+                    item.source =
+                        crate::pa::gate::one_line(&entry.text(), crate::pa::tick::MAX_SOURCE_CHARS);
+                }
+            }
+        }
+        let io = PaIo {
+            shared: self,
+            room,
+            hash: Mutex::new(None),
+        };
+        let report = crate::pa::tick::run(ledger, &io, &principal.name, &clock).await;
+        ledger.prune(clock.now);
+        self.pa_save(ledger).await;
+        drop(slot);
+        if report.runs > 0 || report.sent {
+            eprintln!(
+                "[nubi-agent] PA tick: {} run(s), sent={}, cost_usd={}, tokens in={} out={} cache_read={} cache_write={}{}",
+                report.runs,
+                report.sent,
+                report
+                    .cost_usd
+                    .map(|c| format!("{c:.4}"))
+                    .unwrap_or_else(|| "?".into()),
+                report.input_tokens,
+                report.output_tokens,
+                report.cache_read_tokens,
+                report.cache_write_tokens,
+                report
+                    .skipped
+                    .map(|s| format!(", skipped: {s}"))
+                    .unwrap_or_default(),
+            );
+            crate::telemetry::record_pa_tick(&report);
+        }
+    }
+}
+
+/// A number in `0..n`, good enough for jitter.
+fn rand_below(n: u64) -> u64 {
+    if n == 0 {
+        return 0;
+    }
+    (uuid::Uuid::new_v4().as_u128() % n as u128) as u64
 }
 
 /// How long the space stream may stay silent before it counts as dead. The
@@ -1533,6 +1933,7 @@ impl Shared {
     /// card is the truth and events only speed it up, so a missed
     /// `agent_update` (room streams never carry it) costs at most one TTL.
     /// Never refuses a turn: on a failed read the last known value stays.
+    /// A read that says it assists nobody removes the PA ledger.
     async fn refresh_principal(&self) {
         if self.mandate.is_none() {
             // Built without engine access (`Agent::new`)
@@ -1545,8 +1946,22 @@ impl Shared {
         if checked.is_some_and(|(at, g)| g == gen && at.elapsed() < PRINCIPAL_TTL) {
             return;
         }
-        match self.nubi.own_principal().await {
-            Ok(principal) => {
+        let read = self.nubi.own_assistant_of().await;
+        self.principal_read.store(true, Ordering::SeqCst);
+        match read {
+            Ok(pair) => {
+                let (principal, settings) = match pair {
+                    Some((p, s)) => (Some(p), Some(s)),
+                    None => (None, None),
+                };
+                *self.pa_settings.lock().unwrap() = settings;
+                let had_ledger = self.runtime.principal().is_some()
+                    || self.pa_ledger_path().is_some_and(|p| p.exists());
+                if principal.is_none() && had_ledger {
+                    // The card says it assists nobody (a failed read never
+                    // gets here): the old person's ledger goes
+                    self.pa_forget().await;
+                }
                 if self.runtime.principal() != principal {
                     match &principal {
                         Some(p) => {
@@ -1755,6 +2170,35 @@ impl Shared {
                 room_id, entry.sender
             );
             return Ok(());
+        }
+
+        // A fresh process reads the card before its first DM message, so it
+        // knows its person. After that the SSE loop never waits on a card
+        // read (a slow engine would stop ingestion for every room): the
+        // cached principal is used and the refresh runs in the background.
+        if self.is_dm_with_me(&room_id) {
+            if self.principal_read.load(Ordering::SeqCst) {
+                let shared = Arc::clone(self);
+                tokio::spawn(async move { shared.refresh_principal().await });
+            } else {
+                self.refresh_principal().await;
+            }
+        }
+        // The person's own DM with their PA: a control reply (`done 3`) is
+        // handled by code and never reaches the model; anything else may be
+        // something to follow up on.
+        if self.pa_from_principal(&room_id, &entry.sender) {
+            let text = entry.text();
+            if let Some(control) = crate::pa::control::parse(&text) {
+                let shared = Arc::clone(self);
+                let room = room_id.clone();
+                tokio::spawn(async move { shared.pa_control(&room, control).await });
+                return Ok(());
+            }
+            let shared = Arc::clone(self);
+            let key = crate::pa::ask_key(&room_id, entry.global_index);
+            let at = entry.timestamp_ms;
+            tokio::spawn(async move { shared.pa_note_ask(key, text, at).await });
         }
 
         // Fetched before the message is queued, so the turn can open them
@@ -6453,6 +6897,257 @@ done
         agent.shared.refresh_principal().await;
         let p = fake.principal.read().unwrap().clone().unwrap();
         assert_eq!((p.id.as_str(), p.name.as_str()), ("ghost", "ghost"));
+    }
+
+    /// This agent assists `aprido` (the sender of [`sse`]), whose card has
+    /// `timezone` when given.
+    fn pa_pair(engine: &MockEngine, timezone: Option<&str>) {
+        let mut st = engine.state();
+        st.cards.insert(
+            ME.into(),
+            json!({"agent_id": ME, "agent_type": "bot", "assistant_of": {"user": "aprido"}}),
+        );
+        let mut card = json!({"agent_id": "aprido", "name": "Aprido", "agent_type": "user"});
+        if let Some(tz) = timezone {
+            card["timezone"] = json!(tz);
+        }
+        st.cards.insert("aprido".into(), card);
+    }
+
+    /// A ledger file for `aprido` with item #3 open.
+    fn pa_seed_ledger(agent: &Agent, in_digest: bool) -> PathBuf {
+        use crate::pa::ledger::{Item, Ledger, Level, Status};
+        let mut ledger = Ledger::new("aprido");
+        let mut item = Item::new(
+            "ask:dm.aprido.support-bot:3".into(),
+            "review #240".into(),
+            now_ms() - 3_600_000,
+        );
+        item.n = Some(3);
+        item.status = Status::Active;
+        item.level = Some(Level::Normal);
+        item.text = "review #240".into();
+        item.in_digest = in_digest;
+        item.next_at = now_ms() + 3_600_000;
+        ledger.items.push(item);
+        ledger.next_n = 4;
+        let path = crate::pa::ledger_path(agent.shared.workspace.as_ref().unwrap());
+        ledger.save(&path).unwrap();
+        path
+    }
+
+    #[tokio::test]
+    async fn a_fresh_process_takes_the_first_dm_message_done_n_as_a_control() {
+        let engine = MockEngine::start(MockState::default()).await;
+        pa_pair(&engine, None);
+        let (agent, fake) = agent(&engine, AgentConfig::default()).await;
+        let path = pa_seed_ledger(&agent, false);
+        // Nothing has read the card yet: the first message is the control
+        assert!(fake.principal.read().unwrap().is_none());
+
+        agent
+            .shared
+            .ingest(&sse("dm.aprido.support-bot", 7, "done 3"))
+            .await
+            .unwrap();
+        posts_reach(&engine, 1).await;
+
+        assert_eq!(posted_texts(&engine), vec!["#3 done.".to_string()]);
+        assert_eq!(
+            fake.runs.load(Ordering::SeqCst),
+            0,
+            "never reaches the model"
+        );
+        let saved = crate::pa::ledger::Ledger::load(&path).unwrap();
+        assert_eq!(
+            saved
+                .items
+                .iter()
+                .find(|i| i.n == Some(3))
+                .map(|i| i.status),
+            Some(crate::pa::ledger::Status::Done)
+        );
+    }
+
+    #[tokio::test]
+    async fn after_the_first_read_a_slow_card_never_holds_up_the_stream() {
+        let engine = MockEngine::start(MockState::default()).await;
+        pa_pair(&engine, None);
+        let (agent, _fake) = agent(&engine, AgentConfig::default()).await;
+        pa_seed_ledger(&agent, false);
+        agent
+            .shared
+            .ingest(&sse("dm.aprido.support-bot", 7, "done 3"))
+            .await
+            .unwrap();
+        posts_reach(&engine, 1).await;
+
+        // The cache is stale and the engine is slow: ingestion goes on with
+        // the principal it has, and the read happens off the loop
+        engine.state().card_delay_ms = 5_000;
+        agent.shared.forget_principal();
+        let reads = engine.state().card_requests.len();
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            agent
+                .shared
+                .ingest(&sse("dm.aprido.support-bot", 8, "snooze 3 2d")),
+        )
+        .await
+        .expect("the SSE loop never waits on a card read")
+        .unwrap();
+        posts_reach(&engine, 2).await;
+        assert!(posted_texts(&engine)[1].starts_with("#3"));
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while engine.state().card_requests.len() == reads {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the card is read again in the background");
+    }
+
+    #[tokio::test]
+    async fn a_rebuild_past_the_page_cap_keeps_the_newest_pages() {
+        let now = now_ms();
+        let entries: Vec<serde_json::Value> = (1..=60u64)
+            .map(|i| {
+                json!({"global_index": i, "sender": "aprido", "timestamp_ms": now - 1_000 + i,
+                       "payload": {"type": "message", "parts": [{"kind": "text", "text": format!("m{i}")}]}})
+            })
+            .collect();
+        let engine = MockEngine::start(MockState {
+            history: [("dm.aprido.support-bot".to_string(), entries)].into(),
+            history_page: 1,
+            ..Default::default()
+        })
+        .await;
+        let nubi = NubiClient::new(&engine.url, "tok", "s1", ME);
+        let got = nubi
+            .history_since("dm.aprido.support-bot", now - 86_400_000)
+            .await
+            .unwrap();
+        let indexes: Vec<u64> = got.iter().map(|e| e.global_index).collect();
+        assert_eq!(indexes, (11..=60).collect::<Vec<_>>());
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_dm_never_becomes_an_empty_ledger() {
+        let engine = MockEngine::start(MockState {
+            history_fail: Some(500),
+            ..Default::default()
+        })
+        .await;
+        pa_pair(&engine, None);
+        let (agent, fake) = agent(&engine, AgentConfig::default()).await;
+        let path = crate::pa::ledger_path(agent.shared.workspace.as_ref().unwrap());
+
+        agent
+            .shared
+            .ingest(&sse("dm.aprido.support-bot", 7, "stop all"))
+            .await
+            .unwrap();
+        posts_reach(&engine, 1).await;
+        assert!(posted_texts(&engine)[0].starts_with("Couldn't read our past nudges"));
+        assert!(!path.exists(), "nothing saved from a failed read");
+        agent.shared.pa_tick().await;
+        assert!(!path.exists());
+        assert_eq!(fake.runs.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn a_rebuild_pages_back_through_the_whole_window() {
+        let now = now_ms();
+        let day = 24 * 3_600_000;
+        let entries: Vec<serde_json::Value> = (1..=25u64)
+            .map(|i| {
+                let ts = if i <= 5 { now - 20 * day } else { now - day + i };
+                json!({"global_index": i, "sender": "aprido", "timestamp_ms": ts,
+                       "payload": {"type": "message", "parts": [{"kind": "text", "text": format!("m{i}")}]}})
+            })
+            .collect();
+        let engine = MockEngine::start(MockState {
+            history: [("dm.aprido.support-bot".to_string(), entries)].into(),
+            history_page: 10,
+            ..Default::default()
+        })
+        .await;
+        let nubi = NubiClient::new(&engine.url, "tok", "s1", ME);
+        let got = nubi
+            .history_since("dm.aprido.support-bot", now - 14 * day)
+            .await
+            .unwrap();
+        let indexes: Vec<u64> = got.iter().map(|e| e.global_index).collect();
+        assert_eq!(indexes, (6..=25).collect::<Vec<_>>());
+        let queries = engine.state().history_queries.clone();
+        assert_eq!(
+            queries.len(),
+            3,
+            "stops once a page reaches past the window"
+        );
+        assert_eq!(queries[1]["before_index"], "16");
+        assert!(queries.iter().all(|q| q.contains_key("max_tokens")));
+    }
+
+    #[tokio::test]
+    async fn a_failed_card_read_keeps_the_ledger_and_unassigning_removes_it() {
+        let engine = MockEngine::start(MockState::default()).await;
+        pa_pair(&engine, None);
+        let (agent, _fake) = agent(&engine, AgentConfig::default()).await;
+        let path = pa_seed_ledger(&agent, false);
+
+        // A fresh tick run whose card read fails: the ledger stays
+        engine.state().card_fail = Some(500);
+        agent.shared.pa_tick().await;
+        assert!(path.exists());
+
+        // The card says it assists nobody: the ledger goes, tick or not
+        engine.state().card_fail = None;
+        pa_cards(&engine, None);
+        agent.shared.forget_principal();
+        agent.shared.refresh_principal().await;
+        assert!(!path.exists());
+    }
+
+    #[tokio::test]
+    async fn a_digest_without_the_model_is_stamped_and_has_a_stable_id() {
+        let body = resolve_body(&fixture());
+        let engine = MockEngine::start(MockState {
+            mandate: Some(body.clone()),
+            ..Default::default()
+        })
+        .await;
+        // A zone where it is about noon now: digest time, not quiet hours
+        let utc_hour = (now_ms() / 3_600_000 % 24) as i64;
+        let offset = 12 - utc_hour;
+        let tz = match offset {
+            0 => "Etc/GMT".to_string(),
+            o if o > 0 => format!("Etc/GMT-{o}"),
+            o => format!("Etc/GMT+{}", -o),
+        };
+        pa_pair(&engine, Some(&tz));
+        let (agent, fake) = agent(&engine, AgentConfig::default()).await;
+        pa_seed_ledger(&agent, true);
+
+        agent.shared.pa_tick().await;
+
+        assert_eq!(fake.runs.load(Ordering::SeqCst), 0, "no model run");
+        let posts = engine.state().posts.clone();
+        assert_eq!(posts.len(), 1);
+        let (room, sent) = &posts[0];
+        assert_eq!(room, "dm.aprido.support-bot");
+        assert!(sent["parts"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("**#3** review #240"));
+        assert_eq!(
+            sent["metadata"]["mandate_hash"].as_str().map(String::from),
+            hash_of(&body)
+        );
+        let id = sent["message_id"].as_str().unwrap();
+        let meta: crate::pa::ledger::NudgeMeta =
+            serde_json::from_value(sent["metadata"]["nudge"].clone()).unwrap();
+        assert_eq!(id, crate::pa::gate::message_id("aprido", &meta));
     }
 
     #[tokio::test]
