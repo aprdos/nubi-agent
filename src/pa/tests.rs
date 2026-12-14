@@ -52,6 +52,8 @@ struct Fake {
     prompts: Mutex<Vec<String>>,
     sends: Mutex<VecDeque<Result<(), SendError>>>,
     sent: Mutex<Vec<(String, serde_json::Value)>>,
+    /// The message_id of every send attempt.
+    ids: Mutex<Vec<String>>,
     refreshes: Mutex<u32>,
     hash: Mutex<String>,
 }
@@ -98,7 +100,13 @@ impl PaIo for Fake {
             .unwrap_or_else(|| Ok(Some(RunOutput::default())))
     }
 
-    async fn send(&self, text: &str, metadata: serde_json::Value) -> Result<(), SendError> {
+    async fn send(
+        &self,
+        message_id: &str,
+        text: &str,
+        metadata: serde_json::Value,
+    ) -> Result<(), SendError> {
+        self.ids.lock().unwrap().push(message_id.into());
         let r = self.sends.lock().unwrap().pop_front().unwrap_or(Ok(()));
         if r.is_ok() {
             self.sent.lock().unwrap().push((text.into(), metadata));
@@ -481,7 +489,7 @@ fn rebuild(msgs: &[(String, u64, String, Option<serde_json::Value>)], now: u64) 
             metadata: meta.as_ref(),
         })
         .collect();
-    Ledger::rebuild(ALICE, ME, &view, now)
+    Ledger::rebuild(ALICE, ME, &view, &clock(now))
 }
 
 #[tokio::test]
@@ -678,14 +686,23 @@ fn due_at_is_the_earliest_thing_a_tick_would_do() {
     }
     assert_eq!(gate::due_at(&ledger, &c), Some(at(2026, 12, 16, 8, 0)));
 
-    // In the digest: today's 09:00 has passed, so tomorrow's
+    // In the digest: today's 09:00 has passed and today's digest has not
+    // gone out, so now
     ledger.by_key_mut(&k).unwrap().in_digest = true;
+    assert_eq!(gate::due_at(&ledger, &c), Some(now));
+    // Once today's went out: tomorrow's
+    ledger.last_digest_on = c.today();
     assert_eq!(gate::due_at(&ledger, &c), Some(at(2026, 12, 16, 9, 0)));
+    ledger.last_digest_on.clear();
     // Before 09:00 it is today's, unless today's digest went out already
     let early = clock(at(2026, 12, 15, 7, 30));
     assert_eq!(gate::due_at(&ledger, &early), Some(at(2026, 12, 15, 9, 0)));
     ledger.last_digest_on = early.today();
     assert_eq!(gate::due_at(&ledger, &early), Some(at(2026, 12, 16, 9, 0)));
+    // In quiet hours (22:00) the unsent digest waits for tomorrow's
+    ledger.last_digest_on.clear();
+    let late = clock(at(2026, 12, 15, 22, 0));
+    assert_eq!(gate::due_at(&ledger, &late), Some(at(2026, 12, 16, 9, 0)));
 
     // Snoozed: due when the snooze ends
     {
@@ -719,6 +736,13 @@ fn due_at_brings_parked_items_to_the_next_monday_digest() {
     // On Monday 21 Dec at 07:00: that morning
     let mon7 = clock(at(2026, 12, 21, 7, 0));
     assert_eq!(gate::due_at(&ledger, &mon7), Some(at(2026, 12, 21, 9, 0)));
+    // At 10:00 with Monday's digest not sent yet: now
+    let mon10 = clock(at(2026, 12, 21, 10, 0));
+    assert_eq!(gate::due_at(&ledger, &mon10), Some(mon10.now));
+    // Sent already: the Monday after
+    ledger.last_digest_on = mon10.today();
+    assert_eq!(gate::due_at(&ledger, &mon10), Some(at(2026, 12, 28, 9, 0)));
+    ledger.last_digest_on.clear();
     // Said once already: never again
     ledger.by_key_mut(&k).unwrap().parked_said = true;
     assert_eq!(gate::due_at(&ledger, &mon7), None);
@@ -741,4 +765,101 @@ fn the_due_time_goes_beside_the_heartbeat() {
     for off in [None, Some(""), Some("0"), Some("no"), Some("on2")] {
         assert!(!flag(off), "{off:?}");
     }
+}
+
+#[test]
+fn unjudged_asks_age_out_and_closed_items_are_evicted_first() {
+    let now = tue10();
+    let mut ledger = Ledger::new(ALICE);
+    let old = ask(&mut ledger, 1, "old ask", now - 15 * 24 * HOUR);
+    let fresh = ask(&mut ledger, 2, "fresh ask", now - HOUR);
+    ledger.prune(now);
+    assert!(ledger.by_key(&old).is_none());
+    assert!(ledger.by_key(&fresh).is_some());
+
+    // Past the cap: closed items go before older pending ones
+    let mut ledger = Ledger::new(ALICE);
+    let pending = ask(&mut ledger, 1, "p", now - 10 * 24 * HOUR);
+    for i in 0..ledger::MAX_ITEMS as u64 {
+        let k = ask(&mut ledger, 100 + i, "z", now - HOUR);
+        ledger
+            .by_key_mut(&k)
+            .unwrap()
+            .close(Status::Done, now - HOUR + i);
+    }
+    ledger.prune(now);
+    assert_eq!(ledger.items.len(), ledger::MAX_ITEMS);
+    assert!(ledger.by_key(&pending).is_some());
+}
+
+#[tokio::test]
+async fn a_rebuild_keeps_the_days_limits_and_parked_mentions() {
+    // One urgent nudge in quiet hours, then an urgent one and a digest
+    let fake = Fake::new();
+    let mut ledger = Ledger::new(ALICE);
+    let night = at(2026, 12, 15, 6, 0);
+    let a = ask(&mut ledger, 1, "a", night);
+    fake.answer(serde_json::json!([verdict(&a, "urgent")]));
+    tick_at(&mut ledger, &fake, night).await;
+    let b = ask(&mut ledger, 2, "b", tue10());
+    let c = ask(&mut ledger, 3, "c", tue10());
+    fake.answer(serde_json::json!([
+        verdict(&b, "urgent"),
+        verdict(&c, "normal")
+    ]));
+    tick_at(&mut ledger, &fake, tue10()).await;
+    assert_eq!(fake.sent().len(), 2);
+    assert_eq!(ledger.urgent_today, 2);
+    let msgs: Vec<_> = fake
+        .sent()
+        .into_iter()
+        .zip([night, tue10()])
+        .map(|((text, meta), t)| (ME.to_string(), t, text, Some(meta)))
+        .collect();
+    let rebuilt = rebuild(&msgs, tue10() + HOUR);
+    assert_eq!(rebuilt.urgent_today, ledger.urgent_today);
+    assert_eq!(rebuilt.urgent_on, ledger.urgent_on);
+    assert_eq!(rebuilt.quiet_used_on, ledger.quiet_used_on);
+    assert!(!rebuilt.quiet_used_on.is_empty());
+    assert_eq!(rebuilt.last_digest_on, ledger.last_digest_on);
+
+    // A parked item said in a Monday digest is not said again
+    let key = "ask:dm.alice.pa1:9";
+    let meta = serde_json::json!({"nudge": {"v": 1,
+        "items": [{"n": 4, "key": key, "level": "normal", "count": 2}]}});
+    let monday = at(2026, 12, 21, 9, 30);
+    let said = serde_json::json!({"nudge": {"v": 1, "items": [], "parked": [key]}});
+    let msgs = vec![
+        (ME.to_string(), tue10(), "x".to_string(), Some(meta)),
+        (ME.to_string(), monday, "y".to_string(), Some(said)),
+    ];
+    let rebuilt = rebuild(&msgs, monday + HOUR);
+    let item = rebuilt.by_key(key).unwrap();
+    assert_eq!(item.status, Status::Parked);
+    assert!(item.parked_said);
+    assert_eq!(rebuilt.last_digest_on, clock(monday).today());
+}
+
+#[tokio::test]
+async fn a_nudge_sent_again_after_a_lost_save_has_the_same_id() {
+    let fake = Fake::new();
+    let mut ledger = Ledger::new(ALICE);
+    let key = ask(&mut ledger, 1, "x", tue10());
+    let before = ledger.clone();
+    fake.answer(serde_json::json!([verdict(&key, "urgent")]));
+    tick_at(&mut ledger, &fake, tue10()).await;
+    // The save was lost: the next tick starts from the old ledger
+    let mut lost = before;
+    fake.answer(serde_json::json!([verdict(&key, "urgent")]));
+    tick_at(&mut lost, &fake, tue10() + HOUR).await;
+    let ids = fake.ids.lock().unwrap().clone();
+    assert_eq!(ids.len(), 2);
+    assert_eq!(ids[0], ids[1], "the engine drops the second as a duplicate");
+    assert!(ids[0].starts_with("pa-") && ids[0].len() <= 128);
+    // The next real nudge about it (count 2) is a new message
+    fake.answer(serde_json::json!([verdict(&key, "urgent")]));
+    tick_at(&mut ledger, &fake, tue10() + 5 * HOUR).await;
+    let ids = fake.ids.lock().unwrap().clone();
+    assert_eq!(ids.len(), 3);
+    assert_ne!(ids[2], ids[0]);
 }

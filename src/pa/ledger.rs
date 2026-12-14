@@ -13,7 +13,8 @@ use serde::{Deserialize, Serialize};
 use super::control::Control;
 
 /// Items closed (done, stopped, parked) longer ago than this are dropped,
-/// and a rebuild reads this far back.
+/// as are asks still waiting to be judged after this long, and a rebuild
+/// reads this far back.
 pub const KEEP_MS: u64 = 14 * 24 * 3600 * 1000;
 /// At most this many items; the oldest closed ones go first.
 pub const MAX_ITEMS: usize = 500;
@@ -159,6 +160,9 @@ fn one() -> u64 {
 pub struct NudgeMeta {
     pub v: u32,
     pub items: Vec<NudgeMetaItem>,
+    /// Keys of parked items said in this (Monday) digest.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub parked: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -274,33 +278,52 @@ impl Ledger {
         }
     }
 
-    /// Drop what is not worth keeping: closed items older than
-    /// [`KEEP_MS`], then the oldest non-active ones past [`MAX_ITEMS`].
+    /// Drop what is not worth keeping: closed items and unjudged asks older
+    /// than [`KEEP_MS`], then past [`MAX_ITEMS`] the oldest closed ones,
+    /// then the oldest other non-active ones.
     pub fn prune(&mut self, now: u64) {
         self.items.retain(|i| {
-            !(i.status.is_closed() && i.closed_at.is_some_and(|t| now.saturating_sub(t) > KEEP_MS))
+            let old = |t: u64| now.saturating_sub(t) > KEEP_MS;
+            !(i.status.is_closed() && i.closed_at.is_some_and(old)
+                || i.status == Status::Pending && old(i.first_at))
         });
         if self.items.len() <= MAX_ITEMS {
             return;
         }
-        let mut idle: Vec<(u64, String)> = self
+        let mut idle: Vec<(bool, u64, String)> = self
             .items
             .iter()
             .filter(|i| i.status != Status::Active)
-            .map(|i| (i.closed_at.unwrap_or(i.first_at), i.key.clone()))
+            .map(|i| {
+                (
+                    !i.status.is_closed(),
+                    i.closed_at.unwrap_or(i.first_at),
+                    i.key.clone(),
+                )
+            })
             .collect();
         idle.sort();
         let excess = self.items.len() - MAX_ITEMS;
         let drop: std::collections::HashSet<String> =
-            idle.into_iter().take(excess).map(|(_, k)| k).collect();
+            idle.into_iter().take(excess).map(|(_, _, k)| k).collect();
         self.items.retain(|i| !drop.contains(&i.key));
     }
 
     /// Build the ledger again from the DM, oldest message first (§7.5
     /// [F1]): the nudges' `metadata.nudge` give the items, numbers and
     /// counts; the person's control replies after them set their status, so
-    /// an item stopped before the file was lost stays stopped.
-    pub fn rebuild(principal: &str, me: &str, messages: &[DmMessage<'_>], now: u64) -> Self {
+    /// an item stopped before the file was lost stays stopped. The day's
+    /// limits (urgent nudges, the quiet-hours nudge, the digest, parked
+    /// mentions) come back from when the nudges went out, in `clock`'s
+    /// time zone.
+    pub fn rebuild(
+        principal: &str,
+        me: &str,
+        messages: &[DmMessage<'_>],
+        clock: &super::gate::Clock,
+    ) -> Self {
+        let now = clock.now;
+        let today = clock.today();
         let mut ledger = Ledger::new(principal);
         for m in messages {
             if now.saturating_sub(m.at) > KEEP_MS {
@@ -314,7 +337,7 @@ impl Ledger {
                 else {
                     continue;
                 };
-                for it in meta.items {
+                for it in &meta.items {
                     ledger.next_n = ledger.next_n.max(it.n + 1);
                     let item = match ledger.by_key_mut(&it.key) {
                         Some(item) => item,
@@ -333,6 +356,33 @@ impl Ledger {
                         item.status = Status::Active;
                     }
                     item.next_at = m.at + super::gate::gap_ms(it.level);
+                }
+                for key in &meta.parked {
+                    if let Some(item) = ledger.by_key_mut(key) {
+                        item.close(Status::Parked, m.at);
+                        item.parked_said = true;
+                    }
+                }
+                let then = super::gate::Clock {
+                    now: m.at,
+                    tz: clock.tz,
+                };
+                let urgent = meta
+                    .items
+                    .iter()
+                    .filter(|i| i.level == Level::Urgent)
+                    .count() as u32;
+                if urgent > 0 {
+                    if then.today() == today {
+                        ledger.urgent_on = today.clone();
+                        ledger.urgent_today += urgent;
+                    }
+                    if then.is_quiet() {
+                        ledger.quiet_used_on = then.night();
+                    }
+                }
+                if meta.items.iter().any(|i| i.level == Level::Normal) || !meta.parked.is_empty() {
+                    ledger.last_digest_on = then.today();
                 }
             } else if m.sender == principal {
                 if let Some(c) = super::control::parse(m.text) {

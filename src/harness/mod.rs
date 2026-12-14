@@ -77,6 +77,11 @@ pub struct McpServer {
 /// How long one run may take before it is killed.
 pub const DEFAULT_TURN_TIMEOUT: Duration = Duration::from_secs(900);
 
+/// How long a one-shot run (a PA tick) may take: well under the 300 s
+/// nubi-managed gives a tick run, so the nudge is sent and the ledger saved
+/// before the run is stopped.
+pub const ONESHOT_TIMEOUT: Duration = Duration::from_secs(180);
+
 /// Roughly how much room history goes into a prompt, in characters (about
 /// four per token). The newest messages win.
 pub const DEFAULT_CONTEXT_CHARS: usize = 16_000;
@@ -1190,11 +1195,13 @@ fn structured_reply(value: &serde_json::Value) -> Option<StructuredReply> {
 }
 
 impl CliRuntime {
-    /// Spawn one CLI run and read what it answered.
+    /// Spawn one CLI run and read what it answered, killing it after
+    /// `timeout`.
     async fn execute(
         &self,
         inv: Invocation,
         mandate_hash: Option<String>,
+        timeout: Duration,
     ) -> anyhow::Result<RunOutput> {
         let bin = self.harness.binary();
         let mut cmd = Command::new(bin);
@@ -1297,7 +1304,7 @@ impl CliRuntime {
             let (_, _, _, status) = tokio::try_join!(write_in, read_out, read_err, exited)?;
             Ok::<_, std::io::Error>(status)
         };
-        let status = match tokio::time::timeout(self.settings.turn_timeout, io).await {
+        let status = match tokio::time::timeout(timeout, io).await {
             Ok(status) => status?,
             Err(_) => {
                 group.kill();
@@ -1306,7 +1313,7 @@ impl CliRuntime {
                 anyhow::bail!(
                     "{} timed out after {}s and was killed",
                     bin,
-                    self.settings.turn_timeout.as_secs()
+                    timeout.as_secs()
                 );
             }
         };
@@ -1540,7 +1547,8 @@ impl AgentRuntime for CliRuntime {
         let inv = self
             .harness
             .invocation(&self.settings, &system_prompt, prompt, session);
-        self.execute(inv, mandate_hash).await
+        self.execute(inv, mandate_hash, self.settings.turn_timeout)
+            .await
     }
 
     async fn run_oneshot(
@@ -1558,7 +1566,8 @@ impl AgentRuntime for CliRuntime {
         else {
             return Ok(None);
         };
-        self.execute(inv, mandate_hash).await.map(Some)
+        let timeout = self.settings.turn_timeout.min(ONESHOT_TIMEOUT);
+        self.execute(inv, mandate_hash, timeout).await.map(Some)
     }
 
     fn supports_sessions(&self) -> bool {

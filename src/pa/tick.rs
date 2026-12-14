@@ -46,12 +46,20 @@ pub trait PaIo: Send + Sync {
     /// answer in [`TICK_SCHEMA`] shape. None when this harness cannot run
     /// one without tools.
     async fn judge(&self, prompt: &str) -> anyhow::Result<Option<RunOutput>>;
-    /// Send to the person's DM. `Err(Stale)` when the engine refused the
-    /// mandate hash (409 `mandate_stale`).
-    async fn send(&self, text: &str, metadata: serde_json::Value) -> Result<(), SendError>;
-    /// Make the next [`Self::judge`] run under the current mandate.
+    /// Send to the person's DM as `message_id` ([`gate::message_id`]).
+    /// `Err(Stale)` when the engine refused the mandate hash (409
+    /// `mandate_stale`).
+    async fn send(
+        &self,
+        message_id: &str,
+        text: &str,
+        metadata: serde_json::Value,
+    ) -> Result<(), SendError>;
+    /// Make the next [`Self::judge`] run, and the next send, use the
+    /// current mandate.
     async fn refresh_mandate(&self);
-    /// The mandate hash the last [`Self::judge`] ran under.
+    /// The mandate hash the last [`Self::judge`] ran under, else the
+    /// current one (a send that skipped the model).
     fn mandate_hash(&self) -> Option<String>;
 }
 
@@ -285,7 +293,8 @@ pub async fn run(
         if let Some(hash) = io.mandate_hash() {
             metadata["mandate_hash"] = hash.into();
         }
-        match io.send(&text, metadata).await {
+        let id = gate::message_id(&ledger.principal, &meta);
+        match io.send(&id, &text, metadata).await {
             Ok(()) => {
                 let turns = (ledger.turns_on.clone(), ledger.turns_today);
                 *ledger = sent;

@@ -54,7 +54,7 @@ impl Clock {
     }
 
     /// The night now falls in, named by its evening's date.
-    fn night(&self) -> String {
+    pub fn night(&self) -> String {
         let local = self.local();
         let date = if local.hour() < QUIET_UNTIL {
             local.date_naive() - ChronoDuration::days(1)
@@ -99,7 +99,7 @@ impl Clock {
             .unwrap_or(self.now + 24 * HOUR_MS)
     }
 
-    fn digest_time(&self) -> bool {
+    pub fn digest_time(&self) -> bool {
         !self.is_quiet() && self.local().hour() >= DIGEST_HOUR
     }
 
@@ -130,18 +130,29 @@ pub fn due_at(ledger: &Ledger, clock: &Clock) -> Option<u64> {
     }
     let today = clock.today();
     let digest_done_today = ledger.last_digest_on == today;
+    let digest_due_now = !digest_done_today && clock.digest_time();
     let mut due: Option<u64> = None;
     let mut at = |t: u64| due = Some(due.map_or(t, |d| d.min(t)));
     for item in &ledger.items {
         let when = match item.status {
             Status::Pending => Some(clock.now),
+            // Today's digest not sent yet and its hour has come: now
+            Status::Active if item.in_digest && digest_due_now => Some(clock.now),
             Status::Active if item.in_digest => {
                 Some(clock.next_at_hour(DIGEST_HOUR, false, digest_done_today))
             }
             Status::Active => Some(item.next_at),
             Status::Snoozed => Some(item.until.unwrap_or(clock.now)),
             Status::Parked if !item.parked_said && item.n.is_some() => {
-                Some(clock.next_at_hour(DIGEST_HOUR, true, digest_done_today && clock.is_monday()))
+                if digest_due_now && clock.is_monday() {
+                    Some(clock.now)
+                } else {
+                    Some(clock.next_at_hour(
+                        DIGEST_HOUR,
+                        true,
+                        digest_done_today && clock.is_monday(),
+                    ))
+                }
             }
             _ => None,
         };
@@ -325,6 +336,7 @@ pub fn record_sent(ledger: &mut Ledger, plan: &Plan, clock: &Clock) -> NudgeMeta
     let mut meta = NudgeMeta {
         v: 1,
         items: Vec::new(),
+        parked: Vec::new(),
     };
     for key in plan.urgent.iter().chain(&plan.digest) {
         let n = ledger.number(key);
@@ -348,6 +360,7 @@ pub fn record_sent(ledger: &mut Ledger, plan: &Plan, clock: &Clock) -> NudgeMeta
     for key in &plan.parked {
         if let Some(item) = ledger.by_key_mut(key) {
             item.parked_said = true;
+            meta.parked.push(key.clone());
         }
     }
     if !plan.urgent.is_empty() {
@@ -416,4 +429,20 @@ pub fn one_line(s: &str, max: usize) -> String {
         cut.push('…');
         cut
     }
+}
+
+/// The `message_id` of a nudge: the same for the same items at the same
+/// counts, so a nudge sent again after its save was lost (or the run was
+/// killed before it) is dropped by the engine as a duplicate.
+pub fn message_id(principal: &str, meta: &NudgeMeta) -> String {
+    use sha2::{Digest, Sha256};
+    let mut parts: Vec<String> = meta
+        .items
+        .iter()
+        .map(|i| format!("{}@{}", i.key, i.count))
+        .chain(meta.parked.iter().map(|k| format!("{k}@parked")))
+        .collect();
+    parts.sort();
+    let digest = Sha256::digest(format!("{principal}\n{}", parts.join("\n")));
+    format!("pa-{}", &hex::encode(digest)[..32])
 }

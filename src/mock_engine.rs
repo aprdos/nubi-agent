@@ -70,6 +70,15 @@ pub struct MockState {
     pub storage_auth: Vec<Option<String>>,
     /// Where `/content` redirects to; set by `start`.
     pub storage_base: String,
+    /// Entries per room for `GET /messages`, oldest first.
+    pub history: HashMap<String, Vec<Value>>,
+    /// Entries per `before_index` page, as a token budget would cut them
+    /// (0: all of them).
+    pub history_page: usize,
+    /// Answer every history read with this status instead (e.g. 500).
+    pub history_fail: Option<u16>,
+    /// Query strings of every history read, in order.
+    pub history_queries: Vec<HashMap<String, String>>,
 }
 
 pub struct MockEngine {
@@ -300,8 +309,39 @@ async fn agent_card(
     }
 }
 
-async fn history() -> Json<Value> {
-    Json(json!({"entries": []}))
+async fn history(
+    State(s): Shared,
+    Path((_space, room)): Path<(String, String)>,
+    Query(q): Query<HashMap<String, String>>,
+) -> Response {
+    let mut s = s.lock().unwrap();
+    s.history_queries.push(q.clone());
+    if let Some(code) = s.history_fail {
+        return StatusCode::from_u16(code).unwrap().into_response();
+    }
+    let all = s.history.get(&room).cloned().unwrap_or_default();
+    let index = |e: &Value| e["global_index"].as_u64().unwrap_or(0);
+    let num = |k: &str| q.get(k).and_then(|v| v.parse::<u64>().ok());
+    if let Some(from) = num("from_index") {
+        let limit = num("limit").unwrap_or(1000) as usize;
+        let entries: Vec<Value> = all
+            .into_iter()
+            .filter(|e| index(e) >= from)
+            .take(limit)
+            .collect();
+        return Json(json!({"entries": entries})).into_response();
+    }
+    let before = num("before_index").unwrap_or(u64::MAX);
+    let older: Vec<Value> = all.into_iter().filter(|e| index(e) < before).collect();
+    let page = if s.history_page == 0 {
+        older.len()
+    } else {
+        s.history_page
+    };
+    let split = older.len().saturating_sub(page);
+    let entries = older[split..].to_vec();
+    let first = entries.first().map(index);
+    Json(json!({"entries": entries, "first_index": first, "has_more": split > 0})).into_response()
 }
 
 async fn offset(
