@@ -2172,7 +2172,7 @@ impl Shared {
     /// Left on at the end: the turn that follows keeps it up and clears it.
     async fn typing_while<T>(&self, room_id: &str, fut: impl std::future::Future<Output = T>) -> T {
         if let Err(e) = self.nubi.set_typing(room_id, true).await {
-            eprintln!("[nubi-agent] Failed to set typing: {}", e);
+            tracing::warn!(room = %room_id, error = %e, "set typing failed");
         }
         let refresh_secs = self.config.heartbeat_interval_secs;
         if refresh_secs == 0 {
@@ -2186,7 +2186,7 @@ impl Shared {
                 out = &mut fut => return out,
                 _ = ticker.tick() => {
                     if let Err(e) = self.nubi.set_typing(room_id, true).await {
-                        eprintln!("[nubi-agent] Failed to refresh typing: {}", e);
+                        tracing::warn!(room = %room_id, error = %e, "typing refresh failed");
                     }
                 }
             }
@@ -3682,7 +3682,7 @@ impl Shared {
 
         // Start typing indicator
         if let Err(e) = self.nubi.set_typing(room_id, true).await {
-            eprintln!("[nubi-agent] Failed to set typing: {}", e);
+            tracing::warn!(room = %room_id, error = %e, "set typing failed");
         }
 
         // Refresh it while the run lasts, if asked to.
@@ -3700,7 +3700,7 @@ impl Shared {
                     }
 
                     if let Err(e) = nubi.set_typing(&room_id_owned, true).await {
-                        eprintln!("[nubi-agent] Failed to refresh typing: {}", e);
+                        tracing::warn!(room = %room_id_owned, error = %e, "typing refresh failed");
                     }
                 }
             })
@@ -3724,7 +3724,7 @@ impl Shared {
 
         // Clear typing indicator
         if let Err(e) = self.nubi.set_typing(room_id, false).await {
-            eprintln!("[nubi-agent] Failed to clear typing: {}", e);
+            tracing::warn!(room = %room_id, error = %e, "clear typing failed");
         }
 
         result
