@@ -1,7 +1,10 @@
 use std::path::PathBuf;
 
 use super::claude::add_usage;
-use super::{pass_mcp_token, write_private, Harness, Invocation, Parsed, Settings, MCP_TOKEN_ENV};
+use super::{
+    pass_mcp_token, write_private, Harness, Invocation, Parsed, Settings, MCP_TOKEN_ENV,
+    MCP_TYPING_HEADER,
+};
 use crate::runtime::{Session, TokenUsage};
 
 /// OpenCode: `opencode run`.
@@ -55,7 +58,7 @@ impl OpenCode {
                     "url": mcp.url,
                     "enabled": true,
                     "oauth": false,
-                    "headers": { "Authorization": format!("Bearer {{env:{MCP_TOKEN_ENV}}}") }
+                    "headers": { "Authorization": format!("Bearer {{env:{MCP_TOKEN_ENV}}}"), MCP_TYPING_HEADER.0: MCP_TYPING_HEADER.1 }
                 }
             });
         }

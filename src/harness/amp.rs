@@ -1,6 +1,6 @@
 use super::{
     pass_mcp_token, warn_unsupported, with_instructions, Harness, Invocation, Parsed, Settings,
-    MCP_TOKEN_ENV,
+    MCP_TOKEN_ENV, MCP_TYPING_HEADER,
 };
 use crate::runtime::Session;
 
@@ -48,7 +48,7 @@ impl Harness for Amp {
             let config = serde_json::json!({
                 "nubi": {
                     "url": mcp.url,
-                    "headers": { "Authorization": format!("Bearer ${{{MCP_TOKEN_ENV}}}") }
+                    "headers": { "Authorization": format!("Bearer ${{{MCP_TOKEN_ENV}}}"), MCP_TYPING_HEADER.0: MCP_TYPING_HEADER.1 }
                 }
             });
             inv.arg("--mcp-config").arg(config.to_string());

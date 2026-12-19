@@ -445,6 +445,10 @@ impl Drop for ProcessGroup {
 /// Env var the child reads the nubi bearer token from, so harnesses that can
 /// interpolate it never need the token written into a file or argv.
 const MCP_TOKEN_ENV: &str = "NUBI_MCP_TOKEN";
+/// Sent to nubi-mcp with every harness: the agent shows typing for the whole
+/// run itself (`run_with_typing`), so nubi-mcp must not set it too, or it
+/// would keep re-setting typing after the answer is posted.
+const MCP_TYPING_HEADER: (&str, &str) = ("X-Nubi-Typing", "off");
 
 /// Hand the token to the child through [`MCP_TOKEN_ENV`].
 fn pass_mcp_token(settings: &Settings, inv: &mut Invocation) {
@@ -2616,6 +2620,10 @@ mod tests {
             "mcp_servers.nubi.bearer_token_env_var=\"NUBI_MCP_TOKEN\""
         ));
         assert!(has(&inv, "mcp_servers.nubi.required=true"));
+        assert!(has(
+            &inv,
+            "mcp_servers.nubi.http_headers={\"X-Nubi-Typing\"=\"off\"}"
+        ));
         assert!(has(&inv, "--dangerously-bypass-approvals-and-sandbox"));
         token_only_in_env(&inv);
     }
@@ -2628,6 +2636,11 @@ mod tests {
         let written = std::fs::read_to_string(s.state_dir().join("gemini-settings.json")).unwrap();
         assert!(written.contains("${NUBI_MCP_TOKEN}"));
         assert!(!written.contains("nubi_secret"));
+        let config: serde_json::Value = serde_json::from_str(&written).unwrap();
+        assert_eq!(
+            config["mcpServers"]["nubi"]["headers"]["X-Nubi-Typing"], "off",
+            "the run owns typing"
+        );
         let inv = gemini::Gemini.invocation(&s, "SYS", "hi", None);
         assert!(env(&inv, "GEMINI_SYSTEM_MD").is_some());
         token_only_in_env(&inv);
@@ -2653,6 +2666,11 @@ mod tests {
         cursor::Cursor.prepare(&s, "SYS", None).unwrap();
         let written = std::fs::read_to_string(ws.join(".cursor/mcp.json")).unwrap();
         assert!(written.contains("${env:NUBI_MCP_TOKEN}"));
+        let config: serde_json::Value = serde_json::from_str(&written).unwrap();
+        assert_eq!(
+            config["mcpServers"]["nubi"]["headers"]["X-Nubi-Typing"], "off",
+            "the run owns typing"
+        );
         let inv = cursor::Cursor.invocation(&s, "SYS", "hi", None);
         assert!(inv.args.last().unwrap().starts_with("<instructions>\nSYS"));
         token_only_in_env(&inv);
@@ -2723,7 +2741,7 @@ mod tests {
                         "url": "https://mcp.nubi.chat/mcp",
                         "enabled": true,
                         "oauth": false,
-                        "headers": { "Authorization": format!("Bearer {{env:{MCP_TOKEN_ENV}}}") }
+                        "headers": { "Authorization": format!("Bearer {{env:{MCP_TOKEN_ENV}}}"), "X-Nubi-Typing": "off" }
                     }
                 },
                 "provider": {
@@ -2797,7 +2815,7 @@ mod tests {
                         "url": "https://mcp.nubi.chat/mcp",
                         "enabled": true,
                         "oauth": false,
-                        "headers": { "Authorization": format!("Bearer {{env:{MCP_TOKEN_ENV}}}") }
+                        "headers": { "Authorization": format!("Bearer {{env:{MCP_TOKEN_ENV}}}"), "X-Nubi-Typing": "off" }
                     }
                 },
                 "provider": { "anthropic": { "options": {
@@ -2881,10 +2899,17 @@ mod tests {
         let s = settings();
         let inv = copilot::Copilot.invocation(&s, "SYS", "hi", None);
         assert!(has(&inv, "-s"));
-        assert!(inv
-            .args
-            .iter()
-            .any(|a| a.starts_with("--additional-mcp-config=")));
+        let config: serde_json::Value = serde_json::from_str(
+            inv.args
+                .iter()
+                .find_map(|a| a.strip_prefix("--additional-mcp-config="))
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            config["mcpServers"]["nubi"]["headers"]["X-Nubi-Typing"], "off",
+            "the run owns typing"
+        );
         assert!(has(&inv, "--allow-tool=nubi"));
         assert!(!has(&inv, "--allow-all-tools"));
         token_only_in_env(&inv);
@@ -2920,6 +2945,12 @@ mod tests {
             .args
             .iter()
             .any(|a| a.contains("Bearer ${NUBI_MCP_TOKEN}")));
+        let at = inv.args.iter().position(|a| a == "--mcp-config").unwrap();
+        let config: serde_json::Value = serde_json::from_str(&inv.args[at + 1]).unwrap();
+        assert_eq!(
+            config["nubi"]["headers"]["X-Nubi-Typing"], "off",
+            "the run owns typing"
+        );
         token_only_in_env(&inv);
     }
 

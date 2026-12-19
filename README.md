@@ -157,7 +157,7 @@ nubi-agent --url http://localhost:9099 --token nubi_xxx \
 | `--llm-provider` | `NUBI_LLM_PROVIDER` | read off the base URL | Who serves the model, recorded with each reply's token usage |
 | `--context-size` | — | `30` | Most recent messages as context (the newest also win a ~16k character budget) |
 | `--rate-limit-ms` | — | `5000` | Cooldown per room |
-| `--heartbeat-secs` | — | `5` | Typing-indicator refresh interval while a turn runs (0 = set once) |
+| `--heartbeat-secs` | — | `3` | Typing-indicator refresh interval while a turn runs (0 = set once) |
 | `--compact-at-pct` | `NUBI_COMPACT_AT_PCT` | `50` | Compact the CLI's conversation at this share of the context window (Claude Code; 0 = CLI default) |
 | `--compact-window` | `NUBI_COMPACT_WINDOW` | unset (auto) | Context window, in tokens; unset = Models API lookup (fallback 200k), explicit N = used as-is, 0 = compaction off (Claude Code) |
 | `--tool-search` | `NUBI_TOOL_SEARCH` | off | Keep Claude Code's tool search on behind `--llm-base-url`, so tool definitions are not sent with every model call. Only for a gateway that passes `tool_reference` blocks through (the Anthropic API does, a Kiro gateway does not) |
@@ -262,7 +262,7 @@ sequenceDiagram
     A->>C: start the room's session once:<br/>claude -p --input-format stream-json --mcp-config ...
     A->>C: stdin: the message, as a user event
 
-    loop Every 5s while the turn runs
+    loop Every 3s while the turn runs
         A-->>N: Refresh typing indicator
     end
 

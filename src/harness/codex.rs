@@ -1,4 +1,6 @@
-use super::{pass_mcp_token, toml_string, Harness, Invocation, Settings, MCP_TOKEN_ENV};
+use super::{
+    pass_mcp_token, toml_string, Harness, Invocation, Settings, MCP_TOKEN_ENV, MCP_TYPING_HEADER,
+};
 use crate::runtime::Session;
 
 /// OpenAI Codex CLI: `codex exec`.
@@ -65,7 +67,13 @@ impl Harness for Codex {
                 // Otherwise the first turn can start before the server's tools
                 // are listed, and the model never sees them.
                 .arg("-c")
-                .arg("mcp_servers.nubi.required=true");
+                .arg("mcp_servers.nubi.required=true")
+                .arg("-c")
+                .arg(format!(
+                    "mcp_servers.nubi.http_headers={{{}={}}}",
+                    toml_string(MCP_TYPING_HEADER.0),
+                    toml_string(MCP_TYPING_HEADER.1)
+                ));
             pass_mcp_token(settings, &mut inv);
         }
 

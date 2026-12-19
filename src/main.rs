@@ -236,8 +236,9 @@ struct Args {
     rate_limit_ms: u64,
 
     /// How often the typing indicator is refreshed while a turn runs, in
-    /// seconds (0 sets it once and leaves it)
-    #[arg(long, default_value = "5", help_heading = "Tuning")]
+    /// seconds (0 sets it once and leaves it). The engine expires typing
+    /// after 10s, so 3 survives two failed refreshes in a row.
+    #[arg(long, default_value = "3", help_heading = "Tuning")]
     heartbeat_secs: u64,
 
     /// Compact the CLI's conversation once it fills this percentage of the
@@ -983,6 +984,15 @@ mod tests {
         ])
         .unwrap();
         assert_eq!(resolve_compact_window(&args).await, Some(180_000));
+    }
+
+    /// The engine expires typing after 10s: the default refresh must leave
+    /// room for two failed refreshes in a row (K-RTAUDIT K).
+    #[test]
+    fn typing_refreshes_every_three_seconds_by_default() {
+        let args = Args::try_parse_from(["nubi-agent", "--token", "nubi_x"]).unwrap();
+        assert_eq!(args.heartbeat_secs, 3);
+        assert_eq!(super::AgentConfig::default().heartbeat_interval_secs, 3);
     }
 
     #[tokio::test]
