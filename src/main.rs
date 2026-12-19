@@ -992,7 +992,7 @@ mod tests {
     fn typing_refreshes_every_three_seconds_by_default() {
         let args = Args::try_parse_from(["nubi-agent", "--token", "nubi_x"]).unwrap();
         assert_eq!(args.heartbeat_secs, 3);
-        assert!(args.heartbeat_secs * 3 <= 10);
+        assert_eq!(super::AgentConfig::default().heartbeat_interval_secs, 3);
     }
 
     #[tokio::test]
