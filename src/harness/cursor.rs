@@ -1,6 +1,6 @@
 use super::{
     pass_mcp_token, warn_unsupported, with_instructions, write_private, Harness, Invocation,
-    Settings, MCP_TOKEN_ENV,
+    Settings, MCP_TOKEN_ENV, MCP_TYPING_HEADER,
 };
 use crate::runtime::Session;
 
@@ -46,7 +46,7 @@ impl Harness for Cursor {
             "mcpServers": {
                 "nubi": {
                     "url": mcp.url,
-                    "headers": { "Authorization": format!("Bearer ${{env:{MCP_TOKEN_ENV}}}") }
+                    "headers": { "Authorization": format!("Bearer ${{env:{MCP_TOKEN_ENV}}}"), MCP_TYPING_HEADER.0: MCP_TYPING_HEADER.1 }
                 }
             }
         });

@@ -277,6 +277,7 @@ impl Harness for Claude {
         if let Some(ref mcp) = settings.mcp {
             let mut headers =
                 serde_json::json!({ "Authorization": format!("Bearer {}", mcp.token) });
+            headers[super::MCP_TYPING_HEADER.0] = super::MCP_TYPING_HEADER.1.into();
             if let Some(hash) = mandate_hash {
                 headers["X-Nubi-Mandate-Hash"] = serde_json::Value::String(hash.to_string());
             }
@@ -676,6 +677,7 @@ mod tests {
             serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
         let headers = &config["mcpServers"]["nubi"]["headers"];
         assert_eq!(headers["X-Nubi-Mandate-Hash"].as_str(), Some("sha256:abc"),);
+        assert_eq!(headers["X-Nubi-Typing"], "off", "the run owns typing");
         assert!(headers["Authorization"]
             .as_str()
             .unwrap()

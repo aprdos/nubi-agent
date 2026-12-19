@@ -262,7 +262,7 @@ sequenceDiagram
     A->>C: start the room's session once:<br/>claude -p --input-format stream-json --mcp-config ...
     A->>C: stdin: the message, as a user event
 
-    loop Every 5s while the turn runs
+    loop Every 3s while the turn runs
         A-->>N: Refresh typing indicator
     end
 

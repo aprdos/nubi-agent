@@ -1,4 +1,7 @@
-use super::{pass_mcp_token, with_instructions, Harness, Invocation, Settings, MCP_TOKEN_ENV};
+use super::{
+    pass_mcp_token, with_instructions, Harness, Invocation, Settings, MCP_TOKEN_ENV,
+    MCP_TYPING_HEADER,
+};
 use crate::runtime::Session;
 
 /// GitHub Copilot CLI: `copilot -p`.
@@ -42,7 +45,7 @@ impl Harness for Copilot {
                     "nubi": {
                         "type": "http",
                         "url": mcp.url,
-                        "headers": { "Authorization": format!("Bearer ${{{MCP_TOKEN_ENV}}}") },
+                        "headers": { "Authorization": format!("Bearer ${{{MCP_TOKEN_ENV}}}"), MCP_TYPING_HEADER.0: MCP_TYPING_HEADER.1 },
                         "tools": ["*"]
                     }
                 }

@@ -349,7 +349,7 @@ impl Default for AgentConfig {
             notices_in_thread: false,
             mcp_room_scope: false,
             mcp_url: None,
-            heartbeat_interval_secs: 5,
+            heartbeat_interval_secs: 3,
             llm_base_url: None,
             llm_provider: "anthropic".to_string(),
             llm_api_key: None,

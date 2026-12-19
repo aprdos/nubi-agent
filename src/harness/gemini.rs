@@ -1,6 +1,9 @@
 use std::path::PathBuf;
 
-use super::{pass_mcp_token, write_private, Harness, Invocation, Parsed, Settings, MCP_TOKEN_ENV};
+use super::{
+    pass_mcp_token, write_private, Harness, Invocation, Parsed, Settings, MCP_TOKEN_ENV,
+    MCP_TYPING_HEADER,
+};
 use crate::runtime::Session;
 
 /// Google Gemini CLI: `gemini -p`.
@@ -49,7 +52,7 @@ impl Harness for Gemini {
             config["mcpServers"] = serde_json::json!({
                 "nubi": {
                     "httpUrl": mcp.url,
-                    "headers": { "Authorization": format!("Bearer ${{{MCP_TOKEN_ENV}}}") },
+                    "headers": { "Authorization": format!("Bearer ${{{MCP_TOKEN_ENV}}}"), MCP_TYPING_HEADER.0: MCP_TYPING_HEADER.1 },
                     "trust": true
                 }
             });
