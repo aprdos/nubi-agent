@@ -97,6 +97,9 @@ pub struct RunOutput {
     pub text: String,
     /// The answer in structured form when the harness supports it.
     pub reply: Option<StructuredReply>,
+    /// The structured output as the CLI gave it, whatever its schema: a
+    /// [`AgentRuntime::run_oneshot`] answer is not a reply.
+    pub structured: Option<serde_json::Value>,
     /// Hash of the mandate that was in the system prompt for this run (see
     /// [`AgentRuntime::mandate_hash`]), read together with the prompt so the
     /// two cannot drift apart. None when no mandate was injected.
@@ -159,6 +162,19 @@ pub trait AgentRuntime: Send + Sync {
     /// the response together with the hash of the mandate that was in the
     /// system prompt it used.
     async fn run(&self, prompt: &str, session: Option<&Session>) -> anyhow::Result<RunOutput>;
+
+    /// Run `prompt` once, with the same system prompt (and mandate) as a
+    /// turn but without nubi tools and without a session, asking for an
+    /// answer that fits `schema`. Ok(None) when this runtime cannot run
+    /// without tools: a caller that must not let the model act (a PA tick,
+    /// [`crate::pa`]) then does nothing.
+    async fn run_oneshot(
+        &self,
+        _prompt: &str,
+        _schema: &serde_json::Value,
+    ) -> anyhow::Result<Option<RunOutput>> {
+        Ok(None)
+    }
 
     /// Whether `run` honours [`Session`]s.
     fn supports_sessions(&self) -> bool {

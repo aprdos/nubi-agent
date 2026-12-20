@@ -349,6 +349,28 @@ impl Harness for Claude {
         inv
     }
 
+    /// No tools at all: no MCP server (not even one from a settings file)
+    /// and none of Claude Code's own, so the model can only answer. The
+    /// answer is held to `schema` and ends the run once accepted.
+    fn oneshot_invocation(
+        &self,
+        settings: &Settings,
+        system_prompt: &str,
+        prompt: &str,
+        schema: &serde_json::Value,
+    ) -> Option<Invocation> {
+        let mut inv = Invocation::default();
+        inv.arg("-p").arg(prompt);
+        inv.arg("--output-format").arg("stream-json");
+        inv.arg("--verbose");
+        inv.arg("--json-schema").arg(schema.to_string());
+        inv.arg("--no-session-persistence");
+        Self::common(&mut inv, settings, system_prompt, None, None);
+        inv.arg("--strict-mcp-config");
+        inv.arg("--tools=");
+        Some(inv)
+    }
+
     /// A session that stays up: messages arrive on stdin as stream-json, one
     /// `result` event ends each turn, and a background command finishing
     /// starts a turn of its own. No reply schema (Claude Code holds it to the

@@ -194,6 +194,33 @@ impl Harness for OpenCode {
         inv
     }
 
+    /// No MCP server and every tool off, so the model can only answer.
+    /// OpenCode has no output schema: the answer is read as JSON from its
+    /// text. Nothing is auto-approved.
+    fn oneshot_invocation(
+        &self,
+        settings: &Settings,
+        _system_prompt: &str,
+        prompt: &str,
+        _schema: &serde_json::Value,
+    ) -> Option<Invocation> {
+        let mut inv = Invocation::default();
+        inv.arg("run").arg("--format").arg("json");
+        if let Some(ref model) = settings.model {
+            inv.arg("--model").arg(model);
+        }
+        let mut config = Self::config(settings);
+        config["tools"] = serde_json::json!({ "*": false });
+        inv.env("OPENCODE_CONFIG_CONTENT", config.to_string());
+        if Self::behind_gateway(settings) {
+            for key in OFFLINE_ENV {
+                inv.env(key, "1");
+            }
+        }
+        inv.stdin = Some(prompt.to_string());
+        Some(inv)
+    }
+
     /// JSON lines; the answer is the text of the last `text` event. Earlier
     /// ones are what the model said between tool calls. Every event names
     /// the session, and each `step_finish` (one per model call) carries its

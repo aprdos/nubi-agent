@@ -57,6 +57,22 @@ pub fn record_turn(harness: &str, result: &str, duration: Duration) {
     );
 }
 
+/// One PA tick that ran the model or sent a nudge (K-PA §7.7): what it
+/// cost, so the price per PA per day can be read off the logs.
+pub fn record_pa_tick(report: &crate::pa::tick::Report) {
+    tracing::info!(
+        runs = report.runs,
+        sent = report.sent,
+        cost_usd = report.cost_usd.unwrap_or_default(),
+        input_tokens = report.input_tokens,
+        output_tokens = report.output_tokens,
+        cache_read_tokens = report.cache_read_tokens,
+        cache_write_tokens = report.cache_write_tokens,
+        skipped = report.skipped.unwrap_or(""),
+        "pa.tick"
+    );
+}
+
 pub fn record_nubi_request(method: &str, status: &str, endpoint: &str) {
     tracing::info!(method, status, endpoint, "nubi.request");
 }
