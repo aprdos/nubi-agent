@@ -388,7 +388,7 @@ Contributions are welcome; see [CONTRIBUTING.md](CONTRIBUTING.md).
 <div align="center">
 
 **Related:** [nubi](https://github.com/aprdos/nubi), the messaging engine ·
-[nubi-mcp](https://github.com/aprdos/nubi-mcp), the MCP server for nubi tools
+[nubi-mcp](https://nubi.chat/docs/mcp), the MCP server for nubi tools
 
 MIT licensed
 
