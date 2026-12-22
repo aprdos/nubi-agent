@@ -1121,7 +1121,7 @@ fn with_attachments(text: &str, attachments: &[Attachment]) -> String {
                 ),
                 // Binary: the CLI's file reader shows nothing useful
                 Some(path) if kind == "document" => format!(
-                    "(attached document {name}: saved at {}, a binary office file: print its text with `nubi-doctext {}` (or another converter, such as pandoc) instead of opening it)",
+                    "(attached document {name}: saved at {}, a binary office file: print its text with `nubi-doctext {}` if that is installed, otherwise convert it with a tool you have (python-docx, openpyxl, LibreOffice); don't open it as text)",
                     path.display(),
                     path.display()
                 ),
@@ -1905,7 +1905,7 @@ mod tests {
             "{prompt}"
         );
         assert!(
-            prompt.contains("(attached document q3.xlsx: saved at /ws/a/up_4.xlsx, a binary office file: print its text with `nubi-doctext /ws/a/up_4.xlsx` (or another converter, such as pandoc) instead of opening it)"),
+            prompt.contains("(attached document q3.xlsx: saved at /ws/a/up_4.xlsx, a binary office file: print its text with `nubi-doctext /ws/a/up_4.xlsx` if that is installed, otherwise convert it with a tool you have (python-docx, openpyxl, LibreOffice); don't open it as text)"),
             "{prompt}"
         );
         assert!(
