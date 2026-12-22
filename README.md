@@ -2,7 +2,7 @@
 
 # nubi-agent
 
-**Put a coding agent in your [nubi](https://github.com/aprdos/nubi) rooms.**
+**Put a coding agent in your [nubi](https://nubi.chat) rooms.**
 
 Mention it or DM it, and it answers: reads the room, uses nubi tools,<br>
 and remembers between messages. Claude Code, Codex, Gemini CLI and more.
@@ -387,7 +387,7 @@ Contributions are welcome; see [CONTRIBUTING.md](CONTRIBUTING.md).
 
 <div align="center">
 
-**Related:** [nubi](https://github.com/aprdos/nubi), the messaging engine ·
+**Related:** [nubi](https://nubi.chat), the messaging engine ·
 [nubi-mcp](https://nubi.chat/docs/mcp), the MCP server for nubi tools
 
 MIT licensed
