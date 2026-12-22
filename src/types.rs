@@ -64,9 +64,30 @@ pub fn file_kind_word(mime_type: &str) -> &'static str {
         "image"
     } else if mime_type == "application/pdf" {
         "PDF"
+    } else if office_extension(mime_type).is_some() {
+        "document"
     } else {
         "file"
     }
+}
+
+/// The file extension of an office document type (Word, Excel, PowerPoint,
+/// OpenDocument, RTF), or None for any other type. Macro-enabled types are
+/// not uploads the server takes, so they are not here.
+pub fn office_extension(mime_type: &str) -> Option<&'static str> {
+    Some(match mime_type {
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document" => "docx",
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" => "xlsx",
+        "application/vnd.openxmlformats-officedocument.presentationml.presentation" => "pptx",
+        "application/msword" => "doc",
+        "application/vnd.ms-excel" => "xls",
+        "application/vnd.ms-powerpoint" => "ppt",
+        "application/vnd.oasis.opendocument.text" => "odt",
+        "application/vnd.oasis.opendocument.spreadsheet" => "ods",
+        "application/vnd.oasis.opendocument.presentation" => "odp",
+        "application/rtf" => "rtf",
+        _ => return None,
+    })
 }
 
 /// An uploaded attachment a message carries. The server fills name, type
