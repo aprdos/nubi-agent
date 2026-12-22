@@ -1119,6 +1119,12 @@ fn with_attachments(text: &str, attachments: &[Attachment]) -> String {
                     "(attached PDF {name}: saved at {}, open it to read it; if your tools can't read PDFs, extract its text first, for example with pdftotext)",
                     path.display()
                 ),
+                // Binary: the CLI's file reader shows nothing useful
+                Some(path) if kind == "document" => format!(
+                    "(attached document {name}: saved at {}, a binary office file: print its text with `nubi-doctext {}` if that is installed, otherwise convert it with a tool you have (python-docx, openpyxl, LibreOffice); don't open it as text)",
+                    path.display(),
+                    path.display()
+                ),
                 Some(path) => format!(
                     "(attached {kind} {name}: saved at {}, open it to {})",
                     path.display(),
@@ -1869,6 +1875,12 @@ mod tests {
                 mime_type: "image/svg+xml".into(),
                 path: Some("/ws/a/up_3.svg".into()),
             },
+            Attachment {
+                name: "q3.xlsx".into(),
+                mime_type: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+                    .into(),
+                path: Some("/ws/a/up_4.xlsx".into()),
+            },
         ];
         let mut earlier = msg(5, "bob", "here are the numbers");
         earlier.files = vec![
@@ -1890,6 +1902,10 @@ mod tests {
         );
         assert!(
             prompt.contains("(attached PDF spec.pdf: saved at /ws/a/up_2.pdf, open it to read it; if your tools can't read PDFs, extract its text first, for example with pdftotext)"),
+            "{prompt}"
+        );
+        assert!(
+            prompt.contains("(attached document q3.xlsx: saved at /ws/a/up_4.xlsx, a binary office file: print its text with `nubi-doctext /ws/a/up_4.xlsx` if that is installed, otherwise convert it with a tool you have (python-docx, openpyxl, LibreOffice); don't open it as text)"),
             "{prompt}"
         );
         assert!(

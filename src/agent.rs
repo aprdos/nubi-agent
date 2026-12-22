@@ -22,7 +22,9 @@ use crate::runtime::{
 };
 use crate::skills::{CompositeSkillLoader, RoomSkillLoader, Skill, SkillLoader};
 use crate::status::{State as StatusState, Status, StatusReporter};
-use crate::types::{file_kind_word, FileRef, LogEntry, MandateUpdate, SendMessage, SseData};
+use crate::types::{
+    file_kind_word, office_extension, FileRef, LogEntry, MandateUpdate, SendMessage, SseData,
+};
 
 /// How long a room must be quiet before we answer its burst, unless the
 /// launcher says otherwise (`AgentConfig::coalesce_ms`). Each new message
@@ -1298,7 +1300,10 @@ fn attachment_path(dir: &Path, file: &FileRef) -> PathBuf {
         "text/csv" => "csv".to_string(),
         "application/json" => "json".to_string(),
         "text/plain" => named_ext.unwrap_or_else(|| "txt".to_string()),
-        _ => named_ext.unwrap_or_else(|| "bin".to_string()),
+        m => office_extension(m)
+            .map(str::to_string)
+            .or(named_ext)
+            .unwrap_or_else(|| "bin".to_string()),
     };
     dir.join(format!(
         "{}.{}",
@@ -6909,6 +6914,21 @@ done
         assert_eq!(
             attachment_path(dir, &file("d", "text/csv")),
             dir.join("up_1.csv")
+        );
+        // Office documents get theirs from the type, so tools recognise them
+        assert_eq!(
+            attachment_path(
+                dir,
+                &file(
+                    "laporan",
+                    "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+                )
+            ),
+            dir.join("up_1.docx")
+        );
+        assert_eq!(
+            attachment_path(dir, &file("q3.exe", "application/vnd.ms-excel")),
+            dir.join("up_1.xls")
         );
         // Odd extensions fall back
         assert_eq!(
