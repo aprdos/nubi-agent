@@ -187,7 +187,14 @@ impl Claude {
             // runs with --skip-permissions. The `=` form keeps the
             // variadic flag from swallowing the next argument.
             let mut allowed = "mcp__nubi".to_string();
-            if let Ok(contents) = std::fs::read_to_string(&mcp_config) {
+            // A live session's own config is only written when the session
+            // starts: read it from the pending files, else from disk
+            let pending = inv
+                .files
+                .iter()
+                .find(|(path, _)| *path == mcp_config)
+                .map(|(_, contents)| contents.clone());
+            if let Some(contents) = pending.or_else(|| std::fs::read_to_string(&mcp_config).ok()) {
                 if let Ok(config) = serde_json::from_str::<serde_json::Value>(&contents) {
                     if let Some(servers) = config["mcpServers"].as_object() {
                         for name in servers.keys() {
@@ -1075,6 +1082,33 @@ mod tests {
             .unwrap();
         assert!(allowed.contains("mcp__nubi"));
         assert!(allowed.contains("mcp__firecrawl"));
+
+        clear_mcpx_env();
+    }
+
+    #[test]
+    fn a_live_sessions_own_config_keeps_mcpx_in_allowed_tools() {
+        let _lock = MCPX_ENV_LOCK.lock().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let settings = test_settings(dir.path().to_path_buf());
+        std::fs::create_dir_all(settings.state_dir()).unwrap();
+        set_mcpx_env(&format!(
+            r#"[{{"name":"firecrawl","url":"{TEST_MCPX_URL}"}}]"#
+        ));
+        Claude.prepare(&settings, "SYS", None).unwrap();
+
+        // The session config is still pending (written when it starts)
+        let inv = Claude
+            .live_invocation(&settings, "SYS", None, None, Some("g1"))
+            .unwrap();
+        assert!(!inv.files[0].0.exists());
+        let allowed = inv
+            .args
+            .iter()
+            .find(|a| a.starts_with("--allowedTools="))
+            .unwrap();
+        assert!(allowed.contains("mcp__nubi"), "{allowed}");
+        assert!(allowed.contains("mcp__firecrawl"), "{allowed}");
 
         clear_mcpx_env();
     }
