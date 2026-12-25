@@ -16,6 +16,12 @@ const DISALLOWED_TOOLS: &str = "\
 /// [`Settings::mcp_room_scope`]).
 pub const SCOPE_ROOM_HEADER: &str = "X-Nubi-Scope-Room";
 
+/// The header naming the room whose message a live session serves (a
+/// thread itself, not its parent). nubi-mcp reads it only to pick the team
+/// a resource created without `team_id` lands in (K-TEAM §2.5); it grants
+/// nothing. Sent by every live session that knows its room, scoped or not.
+pub const TRIGGER_ROOM_HEADER: &str = "X-Nubi-Trigger-Room";
+
 /// Under the state dir: the room-scoped MCP configs of live sessions.
 pub const MCP_SCOPE_DIR: &str = "mcp-scope";
 
@@ -110,20 +116,24 @@ impl Claude {
         settings.state_dir().join("claude-mcp.json")
     }
 
-    /// With [`Settings::mcp_room_scope`], the MCP config of one live session
-    /// for `room`: the shared one plus an `X-Nubi-Scope-Room` header naming
-    /// the room (a thread's parent, so a session may post in its own
+    /// The MCP config of one live session for `room`: the shared one plus
+    /// an `X-Nubi-Trigger-Room` header naming the room and, with
+    /// [`Settings::mcp_room_scope`], an `X-Nubi-Scope-Room` header naming
+    /// its family (a thread's parent, so a session may post in its own
     /// threads). A path of its own per session, written when the session
     /// starts and removed when it ends (see [`Invocation::files`]), since it
     /// carries the token.
-    fn scoped_mcp_config(settings: &Settings, room: &str) -> anyhow::Result<(PathBuf, String)> {
+    fn session_mcp_config(settings: &Settings, room: &str) -> anyhow::Result<(PathBuf, String)> {
         let scope = crate::agent::family_of(room);
         let shared = std::fs::read_to_string(Self::mcp_config_path(settings))?;
         let mut config: serde_json::Value = serde_json::from_str(&shared)?;
         let headers = config["mcpServers"]["nubi"]["headers"]
             .as_object_mut()
             .ok_or_else(|| anyhow::anyhow!("no nubi MCP server in the shared config"))?;
-        headers.insert(SCOPE_ROOM_HEADER.into(), scope.clone().into());
+        headers.insert(TRIGGER_ROOM_HEADER.into(), room.into());
+        if settings.mcp_room_scope {
+            headers.insert(SCOPE_ROOM_HEADER.into(), scope.clone().into());
+        }
         let room_part = if crate::agent::is_safe_path_segment(&scope) {
             scope.clone()
         } else {
@@ -363,17 +373,23 @@ impl Harness for Claude {
     ) -> Option<Invocation> {
         let mut inv = Invocation::default();
         let mcp_config = match room {
-            Some(room) if settings.mcp_room_scope && settings.mcp.is_some() => {
-                match Self::scoped_mcp_config(settings, room) {
+            Some(room) if settings.mcp.is_some() => {
+                match Self::session_mcp_config(settings, room) {
                     Ok((path, contents)) => {
                         inv.files.push((path.clone(), contents));
                         path
                     }
-                    Err(e) => {
+                    Err(e) if settings.mcp_room_scope => {
                         // Not live, then: the one-shot run gets no nubi
                         // tools (see `invocation`).
                         eprintln!("[nubi-agent] No room-scoped MCP config for {room}: {e}");
                         return None;
+                    }
+                    Err(e) => {
+                        // Unscoped, the shared config still works; only the
+                        // trigger room (a default team for creates) is lost.
+                        eprintln!("[nubi-agent] No session MCP config for {room}: {e}");
+                        Self::mcp_config_path(settings)
                     }
                 }
             }
@@ -746,6 +762,7 @@ mod tests {
         let config = scoped(&room);
         let headers = &config["mcpServers"]["nubi"]["headers"];
         assert_eq!(headers[SCOPE_ROOM_HEADER], "wa1");
+        assert_eq!(headers[TRIGGER_ROOM_HEADER], "wa1");
         // The rest of the shared config stays.
         assert_eq!(headers["X-Nubi-Mandate-Hash"], "sha256:abc");
         assert!(headers["Authorization"]
@@ -762,6 +779,10 @@ mod tests {
             scoped(&thread)["mcpServers"]["nubi"]["headers"][SCOPE_ROOM_HEADER],
             "wa1"
         );
+        assert_eq!(
+            scoped(&thread)["mcpServers"]["nubi"]["headers"][TRIGGER_ROOM_HEADER],
+            "thread.wa1.7"
+        );
         assert_ne!(mcp_config_arg(&thread), mcp_config_arg(&room));
         let other = scoped(&other);
         assert_eq!(
@@ -774,7 +795,50 @@ mod tests {
     }
 
     #[test]
-    fn without_room_scope_live_sessions_share_one_mcp_config() {
+    fn without_room_scope_live_sessions_name_their_trigger_room_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let settings = Settings {
+            agent_id: format!("scope-{}", uuid::Uuid::new_v4()),
+            ..test_settings(dir.path().to_path_buf())
+        };
+        Claude
+            .prepare(&settings, "SYS", Some("sha256:abc"))
+            .unwrap();
+        let config_of = |room: &str| -> (Invocation, serde_json::Value) {
+            let inv = Claude
+                .live_invocation(&settings, "SYS", None, None, Some(room))
+                .unwrap();
+            assert_eq!(inv.files.len(), 1);
+            let (path, contents) = &inv.files[0];
+            assert_eq!(path.to_string_lossy(), mcp_config_arg(&inv));
+            assert!(!path.exists(), "written only when the session starts");
+            let config = serde_json::from_str(contents).unwrap();
+            (inv, config)
+        };
+        let (room_inv, room) = config_of("g1");
+        let headers = &room["mcpServers"]["nubi"]["headers"];
+        assert_eq!(headers[TRIGGER_ROOM_HEADER], "g1");
+        // Unscoped: no room limit, the rest of the shared config stays.
+        assert!(headers[SCOPE_ROOM_HEADER].is_null());
+        assert_eq!(headers["X-Nubi-Mandate-Hash"], "sha256:abc");
+        assert_eq!(headers["X-Nubi-Typing"], "off");
+        // A thread names itself, not its parent: the team follows from it.
+        let (thread_inv, thread) = config_of("thread.g1.7");
+        assert_eq!(
+            thread["mcpServers"]["nubi"]["headers"][TRIGGER_ROOM_HEADER],
+            "thread.g1.7"
+        );
+        assert_ne!(mcp_config_arg(&thread_inv), mcp_config_arg(&room_inv));
+        // The shared config never names a room.
+        let shared: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(Claude::mcp_config_path(&settings)).unwrap(),
+        )
+        .unwrap();
+        assert!(shared["mcpServers"]["nubi"]["headers"][TRIGGER_ROOM_HEADER].is_null());
+    }
+
+    #[test]
+    fn without_room_scope_or_a_room_live_sessions_share_one_mcp_config() {
         let dir = tempfile::tempdir().unwrap();
         let settings = Settings {
             agent_id: format!("scope-{}", uuid::Uuid::new_v4()),
@@ -782,14 +846,13 @@ mod tests {
         };
         Claude.prepare(&settings, "SYS", None).unwrap();
         let inv = Claude
-            .live_invocation(&settings, "SYS", None, None, Some("wa1"))
+            .live_invocation(&settings, "SYS", None, None, None)
             .unwrap();
         assert_eq!(
             mcp_config_arg(&inv),
             Claude::mcp_config_path(&settings).to_string_lossy()
         );
         assert!(inv.files.is_empty());
-        assert!(!settings.state_dir().join(MCP_SCOPE_DIR).exists());
     }
 
     #[test]
