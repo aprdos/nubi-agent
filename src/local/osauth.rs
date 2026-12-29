@@ -9,9 +9,6 @@
 
 /// Ask the person at the laptop to confirm `reason` for agent `name`.
 pub fn confirm(name: &str, reason: &str) -> anyhow::Result<()> {
-    if std::env::var_os("NUBI_AGENT_TEST_OSAUTH").is_some_and(|v| v == "deny") {
-        anyhow::bail!("not confirmed");
-    }
     confirm_native(name, reason)
 }
 

@@ -169,6 +169,8 @@ fn in_family(room: &str, trigger: &str) -> bool {
 }
 
 /// Every argument that names a room must be the trigger room's family.
+/// Any key containing "room" counts as one: a false match can only refuse
+/// more, never let another room through.
 fn room_args_in_family(
     args: &serde_json::Map<String, Value>,
     trigger: &str,
@@ -249,7 +251,8 @@ fn check_message(msg: &Value, trigger_room: &str) -> Result<(), String> {
 }
 
 /// The refusal to send back instead of forwarding, if any message in the
-/// body is refused.
+/// body is refused. One refused message refuses the whole batch (every
+/// request in it gets the error): a batch is never partly forwarded.
 fn refusal(body: &[u8], trigger_room: &str) -> Option<Value> {
     let Ok(v) = serde_json::from_slice::<Value>(body) else {
         return Some(rpc_error(&Value::Null, "malformed request"));
@@ -292,6 +295,12 @@ async fn handle(
         Ok(b) => b,
         Err(_) => return StatusCode::PAYLOAD_TOO_LARGE.into_response(),
     };
+    // A held run speaks JSON-RPC over POST (and DELETE to end its MCP
+    // session); the server-to-client GET stream is refused, which the MCP
+    // transport allows (405), so nothing reaches nubi unchecked.
+    if grant.restricted && method == Method::GET {
+        return StatusCode::METHOD_NOT_ALLOWED.into_response();
+    }
     if grant.restricted && method == Method::POST {
         if let Some(err) = refusal(&body, &grant.trigger_room) {
             eprintln!(
@@ -539,6 +548,14 @@ mod tests {
         assert!(seen.lock().unwrap().is_empty());
         let ok = r#"{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"nubi_send","arguments":{"room_id":"grp-shared","text":"hi"}}}"#;
         post(&proxy.url(), &g.nonce, ok).await;
+        assert_eq!(seen.lock().unwrap().len(), 1);
+        let get = reqwest::Client::new()
+            .get(proxy.url())
+            .header("Authorization", format!("Bearer {}", g.nonce))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(get.status().as_u16(), 405);
         assert_eq!(seen.lock().unwrap().len(), 1);
     }
 }

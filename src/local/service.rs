@@ -18,6 +18,7 @@ pub const HOSTED_ENGINE: &str = "https://api.nubi.chat";
 /// A mention older than this is not run after the agent was offline (D7).
 pub const STALE_AFTER_MS: u64 = 3600 * 1000;
 const LOG_MAX_BYTES: u64 = 5 * 1024 * 1024;
+/// Log files kept in all: the live one and four rotated (`.1`..`.4`).
 const LOG_KEEP: usize = 5;
 
 #[derive(Parser)]
@@ -609,8 +610,20 @@ fn plugin_dir(name: &str, agent_id: &str) -> Option<PathBuf> {
 
 async fn run(name: &str) -> anyhow::Result<()> {
     check_name(name)?;
-    log_to_file(name);
     let cfg = ServiceConfig::load(name)?;
+    // launchd and systemd start with almost no PATH (H3). Set first, before
+    // this process starts any thread of its own.
+    let mut path = cfg
+        .harness_path
+        .parent()
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    if !cfg.path_env.is_empty() {
+        path.push(if cfg!(windows) { ';' } else { ':' });
+        path.push_str(&cfg.path_env);
+    }
+    std::env::set_var("PATH", path);
+    log_to_file(name);
     let secret = load_secret(name, cfg.secret_backend).await?;
     let integrity_ok = secret.settings_hash == cfg.security_hash();
     if !integrity_ok {
@@ -624,17 +637,6 @@ async fn run(name: &str) -> anyhow::Result<()> {
             cfg.harness_path.display()
         );
     }
-    // launchd and systemd start with almost no PATH (H3)
-    let mut path = cfg
-        .harness_path
-        .parent()
-        .map(|p| p.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    if !cfg.path_env.is_empty() {
-        path.push(if cfg!(windows) { ';' } else { ':' });
-        path.push_str(&cfg.path_env);
-    }
-    std::env::set_var("PATH", path);
     let _ = std::fs::write(pid_path(name), std::process::id().to_string());
 
     let nubi = crate::nubi::NubiClient::connect(&secret.url, &secret.token).await?;
