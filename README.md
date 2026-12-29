@@ -258,12 +258,13 @@ printf %s "$NUBI_TOKEN" | nubi-agent service install --name laptop --owner <your
 nubi-agent service status --name laptop
 nubi-agent service logs --name laptop
 nubi-agent service set --name laptop --max-tier T1   # asks for Touch ID / your password
+nubi-agent service set --name laptop --t2-run-code "npm test:*"   # lets T2 run code from the folder
 nubi-agent service uninstall --name laptop
 ```
 
 - **Only its owner.** Anyone else who mentions it gets one line saying so; nothing runs.
 - **Token in the OS keychain**, read from stdin at install, never in a file the coding CLI can read: each run reaches nubi through a loopback proxy with a one-run nonce.
-- **Tiers**: Chat (floor), T0 read the work folder (default), T1 edit it, T2 plus allowlisted shell commands, T3 everything. Above Chat only in a room whose members are you and the agent; anywhere else it chats and its nubi tools stay in that room. The laptop's own ceiling (`max_tier`, default T0) wins over what is set in nubi.
+- **Tiers**: Chat (floor), T0 read the work folder (default), T1 edit it, T2 plus read-only git (`git status`, `git diff`, `git log`), T3 everything. Commands that run code from the folder (tests, builds) are only allowed at T2 when you add them on the laptop with `--t2-run-code`. Above Chat only in your DM with the agent; anywhere else it chats and its nubi tools stay in that room. The laptop's own ceiling (`max_tier`, default T0) wins over what is set in nubi, and a `set` applies from the next turn.
 - **Work folders** are an allowlist on the laptop (default `~/nubi-agent/<name>`); nubi only picks one by id.
 - **Starts at login** (launchd on macOS, `systemd --user` on Linux; Windows comes later). After time offline it answers cold rooms from when it went down (at most a day back) and does not run mentions older than an hour.
 
