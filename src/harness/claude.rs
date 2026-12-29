@@ -220,10 +220,21 @@ impl Claude {
             // No nubi tools at all, and none from a settings file either.
             inv.arg("--strict-mcp-config");
         }
-        inv.arg(format!("--disallowedTools={DISALLOWED_TOOLS}"));
+        let mut disallowed = DISALLOWED_TOOLS.to_string();
+        if let Some(ref local) = settings.local_run {
+            // T1/T2 also keep git's own files out of reach (K-LOCALAGENT M2)
+            for d in &local.claude.disallowed {
+                disallowed.push(',');
+                disallowed.push_str(d);
+            }
+        }
+        inv.arg(format!("--disallowedTools={disallowed}"));
         if let Some(ref local) = settings.local_run {
             // The tier (K-LOCALAGENT): --restricted, --tools, dontAsk
             inv.args.extend(local.claude.args.iter().cloned());
+            for (k, v) in &local.claude.env {
+                inv.env(k, v);
+            }
             for dir in &local.add_dirs {
                 inv.arg(format!("--add-dir={}", dir.to_string_lossy()));
             }

@@ -16,7 +16,9 @@ pub enum Tier {
     T0,
     /// And change files in the work folder.
     T1,
-    /// And run the allowlisted shell commands (tests, git).
+    /// And run the allowlisted shell commands: read-only git by default;
+    /// commands that run code from the folder (tests) only when the owner
+    /// opted in on the laptop.
     T2,
     /// Everything the owner's account can do.
     T3,
@@ -58,13 +60,32 @@ impl std::fmt::Display for Tier {
 }
 
 /// The shell commands T2 allows unless the owner changed the list on the
-/// laptop, as Claude Code `Bash(<pattern>)` rules.
+/// laptop: read-only git, as exact Claude Code `Bash(<command>)` rules (no
+/// `:*`), so `git diff --no-index`, `--output=<path>`, `-c ...` and the like
+/// are not allowed (durian M2, palm #76 (a)).
 pub const DEFAULT_T2_ALLOW: &[&str] = &[
-    "git status:*",
-    "git diff:*",
-    "git log:*",
-    "npm test:*",
-    "cargo test:*",
+    "git status",
+    "git status --short",
+    "git diff",
+    "git diff --stat",
+    "git diff --cached",
+    "git log --oneline -20",
+];
+
+/// Files T1/T2 may never change: git's own config and hooks would turn a
+/// read-only `git status` into running code.
+pub const PROTECTED_PATHS: &[&str] = &["Edit(**/.git/**)", "Write(**/.git/**)"];
+
+/// Git settings forced on every T2 run, above any repo config: no
+/// fsmonitor hook, no pager.
+pub const T2_GIT_ENV: &[(&str, &str)] = &[
+    ("GIT_CONFIG_COUNT", "2"),
+    ("GIT_CONFIG_KEY_0", "core.fsmonitor"),
+    ("GIT_CONFIG_VALUE_0", "false"),
+    ("GIT_CONFIG_KEY_1", "core.pager"),
+    ("GIT_CONFIG_VALUE_1", "cat"),
+    ("GIT_PAGER", "cat"),
+    ("PAGER", "cat"),
 ];
 
 /// The tier a turn runs at. Above the floor only in an owner-private room
@@ -77,12 +98,15 @@ pub fn effective(remote: Option<Tier>, max_tier: Tier, owner_private: bool) -> T
     remote.unwrap_or(Tier::T0).min(max_tier)
 }
 
-/// What a tier adds to a Claude Code run: its own flags, and the entries
-/// merged into the `--allowedTools=mcp__nubi,...` list the run already has.
+/// What a tier adds to a Claude Code run: its own flags, the entries
+/// merged into the `--allowedTools=mcp__nubi,...` list the run already has,
+/// those merged into `--disallowedTools`, and environment for the run.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ClaudeTierArgs {
     pub args: Vec<String>,
     pub allowed: Vec<String>,
+    pub disallowed: Vec<String>,
+    pub env: Vec<(String, String)>,
 }
 
 /// Claude Code 2.1.322 flags for `tier`.
@@ -98,7 +122,9 @@ pub struct ClaudeTierArgs {
 ///   `acceptEdits`: headless tests showed it lets `echo x > f` through Bash
 ///   at T2 without the allowlist.
 /// - `auto` (classifier) is never used.
-pub fn claude_args(tier: Tier, t2_allow: &[String]) -> ClaudeTierArgs {
+/// - T2: `t2_allow` are exact commands; `t2_run_code` are the owner's
+///   opt-in patterns that run code from the folder (`npm test:*`).
+pub fn claude_args(tier: Tier, t2_allow: &[String], t2_run_code: &[String]) -> ClaudeTierArgs {
     let strs = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
     let locked = |tools: &str| {
         strs(&[
@@ -114,46 +140,96 @@ pub fn claude_args(tier: Tier, t2_allow: &[String]) -> ClaudeTierArgs {
     match tier {
         Tier::Chat => ClaudeTierArgs {
             args: locked(""),
-            allowed: Vec::new(),
+            ..Default::default()
         },
         Tier::T0 => ClaudeTierArgs {
             args: locked("Read,Grep,Glob"),
-            allowed: Vec::new(),
+            ..Default::default()
         },
         Tier::T1 => ClaudeTierArgs {
             args: locked("Read,Grep,Glob,Edit,Write"),
             allowed: strs(&["Edit", "Write"]),
+            disallowed: strs(PROTECTED_PATHS),
+            env: Vec::new(),
         },
         Tier::T2 => {
             let mut allowed = strs(&["Edit", "Write"]);
             allowed.extend(
                 t2_allow
                     .iter()
-                    .filter(|p| is_safe_bash_pattern(p))
-                    .map(|p| format!("Bash({p})")),
+                    .filter(|p| is_safe_t2_command(p))
+                    .map(|p| format!("Bash({})", p.trim())),
+            );
+            allowed.extend(
+                t2_run_code
+                    .iter()
+                    .filter(|p| is_safe_run_code_pattern(p))
+                    .map(|p| format!("Bash({})", p.trim())),
             );
             ClaudeTierArgs {
                 args: locked("Read,Grep,Glob,Edit,Write,Bash"),
                 allowed,
+                disallowed: strs(PROTECTED_PATHS),
+                env: T2_GIT_ENV
+                    .iter()
+                    .map(|(k, v)| (k.to_string(), v.to_string()))
+                    .collect(),
             }
         }
         Tier::T3 => ClaudeTierArgs {
             args: strs(&["--dangerously-skip-permissions", "--setting-sources", ""]),
-            allowed: Vec::new(),
+            ..Default::default()
         },
     }
 }
 
-/// A T2 pattern goes into one comma-separated flag: a comma or a paren
-/// would split or close the rule, a lone `*` allows every command.
-pub fn is_safe_bash_pattern(p: &str) -> bool {
-    let p = p.trim();
+/// Goes into one comma-separated flag: a comma or a paren would split or
+/// close the rule; control characters never belong.
+fn fits_one_rule(p: &str) -> bool {
     !p.is_empty()
         && p.len() <= 200
-        && !p.contains([',', '(', ')', '\n', '\r', '\0'])
-        && p != "*"
-        && p != ":*"
-        && !p.starts_with('*')
+        && !p.contains([',', '(', ')'])
+        && !p.chars().any(char::is_control)
+}
+
+/// Git options that write files, read outside the folder or load config.
+const UNSAFE_GIT: &[&str] = &[
+    "--output",
+    "--no-index",
+    "--ext-diff",
+    "--textconv",
+    "--git-dir",
+    "--work-tree",
+    "--exec-path",
+    "--config-env",
+    "--upload-pack",
+    "-c",
+    "-C",
+    "-o",
+];
+
+/// An exact T2 command: no wildcard, no shell syntax, no git option that
+/// writes, reads outside the folder or loads config.
+pub fn is_safe_t2_command(p: &str) -> bool {
+    let p = p.trim();
+    fits_one_rule(p)
+        && !p.contains(['*', ':', ';', '&', '|', '>', '<', '$', '`', '\\', '\'', '"'])
+        && !p.split_whitespace().any(|w| {
+            UNSAFE_GIT
+                .iter()
+                .any(|bad| w == *bad || w.starts_with(&format!("{bad}=")))
+        })
+}
+
+/// An opt-in pattern that runs code from the folder, e.g. `npm test:*`:
+/// a command prefix, never a bare wildcard.
+pub fn is_safe_run_code_pattern(p: &str) -> bool {
+    let p = p.trim();
+    let head = p.strip_suffix(":*").unwrap_or(p);
+    fits_one_rule(p)
+        && !head.is_empty()
+        && !head.contains(['*', ':', ';', '&', '|', '>', '<', '$', '`'])
+        && head.split_whitespace().next().is_some()
 }
 
 #[cfg(test)]
@@ -167,7 +243,7 @@ mod tests {
     #[test]
     fn restricted_on_every_tier_but_t3_which_drops_all_settings() {
         for t in [Tier::Chat, Tier::T0, Tier::T1, Tier::T2] {
-            let a = claude_args(t, &allow());
+            let a = claude_args(t, &allow(), &[]);
             assert!(a.args.contains(&"--restricted".into()), "{t}");
             assert!(!a.args.iter().any(|x| x.contains("skip-permissions")));
             assert_eq!(
@@ -178,7 +254,7 @@ mod tests {
                 1
             );
         }
-        let t3 = claude_args(Tier::T3, &allow());
+        let t3 = claude_args(Tier::T3, &allow(), &[]);
         assert_eq!(
             t3.args,
             ["--dangerously-skip-permissions", "--setting-sources", ""]
@@ -188,14 +264,17 @@ mod tests {
     #[test]
     fn auto_mode_is_never_used() {
         for t in [Tier::Chat, Tier::T0, Tier::T1, Tier::T2, Tier::T3] {
-            assert!(!claude_args(t, &allow()).args.iter().any(|a| a == "auto"));
+            assert!(!claude_args(t, &allow(), &[])
+                .args
+                .iter()
+                .any(|a| a == "auto"));
         }
     }
 
     #[test]
     fn tools_per_tier() {
         let tools = |t| {
-            let a = claude_args(t, &allow()).args;
+            let a = claude_args(t, &allow(), &[]).args;
             let i = a.iter().position(|x| x == "--tools").unwrap();
             a[i + 1].clone()
         };
@@ -206,19 +285,54 @@ mod tests {
     }
 
     #[test]
-    fn t2_allowlist_becomes_bash_rules_and_bad_patterns_are_dropped() {
+    fn t2_allowlist_is_exact_read_only_git_and_bad_patterns_are_dropped() {
         let pats = vec![
+            "git status".to_string(),
             "npm test:*".to_string(),
             "*".to_string(),
             "git diff:*),Bash(*".to_string(),
+            "git diff --no-index /dev/null /etc/passwd".to_string(),
+            "git diff --output=/tmp/x".to_string(),
+            "git -c core.pager=sh log".to_string(),
+            "git log; curl x".to_string(),
             "".to_string(),
         ];
-        let a = claude_args(Tier::T2, &pats);
-        assert_eq!(a.allowed, ["Edit", "Write", "Bash(npm test:*)"]);
-        assert!(claude_args(Tier::T1, &pats)
+        let a = claude_args(Tier::T2, &pats, &[]);
+        assert_eq!(a.allowed, ["Edit", "Write", "Bash(git status)"]);
+        assert!(claude_args(Tier::T1, &pats, &[])
             .allowed
             .iter()
             .all(|x| !x.starts_with("Bash")));
+        // Every default is exact, read-only git.
+        for p in DEFAULT_T2_ALLOW {
+            assert!(is_safe_t2_command(p), "{p}");
+            assert!(p.starts_with("git ") && !p.contains('*'), "{p}");
+        }
+    }
+
+    #[test]
+    fn running_code_is_a_separate_opt_in() {
+        let code = vec!["npm test:*".to_string(), "*".to_string(), ":*".to_string()];
+        let a = claude_args(Tier::T2, &allow(), &code);
+        assert!(a.allowed.contains(&"Bash(npm test:*)".to_string()));
+        assert!(!a.allowed.iter().any(|x| x == "Bash(*)" || x == "Bash(:*)"));
+        assert!(claude_args(Tier::T1, &allow(), &code)
+            .allowed
+            .iter()
+            .all(|x| !x.starts_with("Bash")));
+    }
+
+    #[test]
+    fn git_internals_are_protected_from_t1_up() {
+        for t in [Tier::T1, Tier::T2] {
+            let a = claude_args(t, &allow(), &[]);
+            assert!(a.disallowed.contains(&"Edit(**/.git/**)".to_string()));
+            assert!(a.disallowed.contains(&"Write(**/.git/**)".to_string()));
+        }
+        let t2 = claude_args(Tier::T2, &allow(), &[]);
+        assert!(t2
+            .env
+            .contains(&("GIT_CONFIG_VALUE_0".to_string(), "false".to_string())));
     }
 
     #[test]
