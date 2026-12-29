@@ -447,6 +447,14 @@ async fn main() -> anyhow::Result<()> {
     if argv.get(1).is_some_and(|a| a == "hook") {
         std::process::exit(run_hook(argv[1..].to_vec()));
     }
+    // K-LOCALAGENT: the background service on the owner's laptop, and the
+    // CLI detection the desktop app shows. Neither touches the flags below.
+    if argv.get(1).is_some_and(|a| a == "service") {
+        std::process::exit(nubi_agent::local::service::main(argv[1..].to_vec()).await);
+    }
+    if argv.get(1).is_some_and(|a| a == "detect") {
+        std::process::exit(nubi_agent::local::service::detect_main().await);
+    }
     let args = Args::parse();
     if let Err(e) = check_mcp_room_scope(&args) {
         eprintln!("nubi-agent: {e}");
@@ -540,6 +548,11 @@ async fn main() -> anyhow::Result<()> {
         harness: args.harness,
         mandate_strict: args.mandate_strict,
         no_local_skills: args.no_local_skills,
+        // Service mode only (`nubi-agent service run`)
+        owner: None,
+        stale_after_ms: None,
+        offline_since_ms: None,
+        local: None,
     };
 
     let mut agent = Agent::connect(nubi, config).await;

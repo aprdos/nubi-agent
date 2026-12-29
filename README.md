@@ -247,6 +247,26 @@ cargo run --example harness_smoke -- gemini "say hi in three words"
 
 ---
 
+## 💻 On your own laptop (service mode)
+
+The nubi desktop app runs these for you; they also work from a terminal.
+Claude Code only for now (other CLIs show up in `detect` as coming soon).
+
+```bash
+nubi-agent detect                     # which coding CLIs are installed and logged in (JSON)
+printf %s "$NUBI_TOKEN" | nubi-agent service install --name laptop --owner <your agent id>
+nubi-agent service status --name laptop
+nubi-agent service logs --name laptop
+nubi-agent service set --name laptop --max-tier T1   # asks for Touch ID / your password
+nubi-agent service uninstall --name laptop
+```
+
+- **Only its owner.** Anyone else who mentions it gets one line saying so; nothing runs.
+- **Token in the OS keychain**, read from stdin at install, never in a file the coding CLI can read: each run reaches nubi through a loopback proxy with a one-run nonce.
+- **Tiers**: Chat (floor), T0 read the work folder (default), T1 edit it, T2 plus allowlisted shell commands, T3 everything. Above Chat only in a room whose members are you and the agent; anywhere else it chats and its nubi tools stay in that room. The laptop's own ceiling (`max_tier`, default T0) wins over what is set in nubi.
+- **Work folders** are an allowlist on the laptop (default `~/nubi-agent/<name>`); nubi only picks one by id.
+- **Starts at login** (launchd on macOS, `systemd --user` on Linux; Windows comes later). After time offline it answers cold rooms from when it went down (at most a day back) and does not run mentions older than an hour.
+
 ## 🔄 How it works
 
 ```mermaid
