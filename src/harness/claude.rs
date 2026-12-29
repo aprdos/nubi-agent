@@ -207,12 +207,30 @@ impl Claude {
                     }
                 }
             }
+            // A local agent's tier adds its own (T1 Edit/Write, T2 Bash
+            // patterns), merged into the one flag rather than replacing it.
+            if let Some(ref local) = settings.local_run {
+                for a in &local.claude.allowed {
+                    allowed.push(',');
+                    allowed.push_str(a);
+                }
+            }
             inv.arg(format!("--allowedTools={allowed}"));
         } else {
             // No nubi tools at all, and none from a settings file either.
             inv.arg("--strict-mcp-config");
         }
         inv.arg(format!("--disallowedTools={DISALLOWED_TOOLS}"));
+        if let Some(ref local) = settings.local_run {
+            // The tier (K-LOCALAGENT): --restricted, --tools, dontAsk
+            inv.args.extend(local.claude.args.iter().cloned());
+            for dir in &local.add_dirs {
+                inv.arg(format!("--add-dir={}", dir.to_string_lossy()));
+            }
+            if let Some(ref plugin) = local.plugin_dir {
+                inv.arg("--plugin-dir").arg(plugin.to_string_lossy());
+            }
+        }
         if let Some(pct) = settings.compact_at_pct {
             // Claude Code's own auto-compaction, as a share of the context
             // window; the default waits until the window is nearly full.
@@ -361,7 +379,11 @@ impl Harness for Claude {
         // Room-scoped, a one-shot run gets no nubi tools: it does not know
         // its room, and the shared config would reach every room. Its reply
         // still goes to the room through the runtime.
-        let mcp_config = (!settings.mcp_room_scope).then(|| Self::mcp_config_path(settings));
+        let mcp_config = match settings.local_run {
+            // A local agent's run: its own config, the nonce only
+            Some(ref local) => Some(local.mcp_config.clone()),
+            None => (!settings.mcp_room_scope).then(|| Self::mcp_config_path(settings)),
+        };
         Self::common(&mut inv, settings, system_prompt, session, mcp_config);
         inv
     }
@@ -504,7 +526,35 @@ impl Harness for Claude {
                         .collect()
                 })
                 .unwrap_or_default(),
+            denied: denials(&value),
         })
+    }
+}
+
+/// The tools Claude Code refused for want of permission (`dontAsk` +
+/// `--permission-prompts none`). The full calls go to the local log only;
+/// the room hears categories (K-LOCALAGENT v5 low (c)).
+fn denials(result: &serde_json::Value) -> Vec<String> {
+    let Some(list) = result["permission_denials"].as_array() else {
+        return Vec::new();
+    };
+    list.iter()
+        .filter_map(|d| {
+            let tool = d["tool_name"].as_str()?;
+            eprintln!(
+                "[nubi-agent] permission denied: {tool} {}",
+                short_input(&d["tool_input"])
+            );
+            Some(tool.to_string())
+        })
+        .collect()
+}
+
+fn short_input(v: &serde_json::Value) -> String {
+    let s = v.to_string();
+    match s.char_indices().nth(300) {
+        Some((i, _)) => format!("{}...", &s[..i]),
+        None => s,
     }
 }
 

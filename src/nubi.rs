@@ -215,6 +215,28 @@ pub struct Outgoing<'a> {
     pub usage: Option<serde_json::Value>,
 }
 
+/// A room's members as the engine lists them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RoomMembers {
+    pub members: Vec<String>,
+    pub is_public: bool,
+}
+
+/// What the owner picked for a local agent in nubi. Every field is only a
+/// request: the laptop clamps it (K-LOCALAGENT X1/X4/X5).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+pub struct RemoteLocalSettings {
+    /// Who owns the agent as the engine records it.
+    #[serde(default)]
+    pub owner_user_id: Option<String>,
+    #[serde(default)]
+    pub harness: Option<String>,
+    #[serde(default)]
+    pub tier: Option<String>,
+    #[serde(default)]
+    pub workdir_id: Option<String>,
+}
+
 /// Nubi API client for posting messages
 #[derive(Clone)]
 pub struct NubiClient {
@@ -527,6 +549,72 @@ impl NubiClient {
             name: name.unwrap_or_else(|| user.clone()),
             id: user,
         }))
+    }
+
+    /// Who is in a room, for the owner-private check of a local agent
+    /// (K-LOCALAGENT X1). The engine's own GET room, the same call as
+    /// `nubi_get_room`; never cached by the caller.
+    pub async fn room_members(&self, room_id: &str) -> anyhow::Result<RoomMembers> {
+        #[derive(Deserialize)]
+        struct Member {
+            agent_id: String,
+        }
+        #[derive(Deserialize, Default)]
+        struct Meta {
+            #[serde(default)]
+            is_public: bool,
+        }
+        #[derive(Deserialize)]
+        struct Room {
+            #[serde(default)]
+            members: Vec<Member>,
+            #[serde(default)]
+            meta: Meta,
+        }
+        if !crate::agent::is_room_id(room_id) {
+            anyhow::bail!("Refusing to look up malformed room id {:?}", short(room_id));
+        }
+        let resp = self
+            .client
+            .get(format!(
+                "{}/v1/spaces/{}/rooms/{}",
+                self.base_url, self.space, room_id
+            ))
+            .header("Authorization", format!("Bearer {}", self.token))
+            .timeout(std::time::Duration::from_secs(10))
+            .send()
+            .await?;
+        if !resp.status().is_success() {
+            anyhow::bail!("Failed to read room {}: {}", room_id, resp.status());
+        }
+        let room: Room = resp.json().await?;
+        Ok(RoomMembers {
+            members: room.members.into_iter().map(|m| m.agent_id).collect(),
+            is_public: room.meta.is_public,
+        })
+    }
+
+    /// A local agent's settings as its owner set them in nubi (P1b):
+    /// `GET /v1/spaces/{space}/agents/{agent}/local-settings`, read-only for
+    /// the agent's own token. Ok(None) when there are none (404).
+    pub async fn local_settings(&self) -> anyhow::Result<Option<RemoteLocalSettings>> {
+        let resp = self
+            .client
+            .get(format!(
+                "{}/v1/spaces/{}/agents/{}/local-settings",
+                self.base_url, self.space, self.agent_id
+            ))
+            .header("Authorization", format!("Bearer {}", self.token))
+            .timeout(std::time::Duration::from_secs(10))
+            .send()
+            .await?;
+        if resp.status() == reqwest::StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        if !resp.status().is_success() {
+            anyhow::bail!("Failed to read local agent settings: {}", resp.status());
+        }
+        Ok(Some(resp.json().await?))
     }
 
     /// Commit a read offset for this room and return the server's resulting value.

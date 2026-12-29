@@ -3,6 +3,7 @@ pub mod buffer;
 pub mod hardening;
 pub mod harness;
 pub mod live;
+pub mod local;
 pub mod mandate;
 #[cfg(test)]
 mod mock_engine;

@@ -115,6 +115,9 @@ pub struct RunOutput {
     /// The same tokens split by the model that used them, as the CLI names
     /// it. A run can use several (a small model for side tasks, a fallback).
     pub model_usage: BTreeMap<String, TokenUsage>,
+    /// Tools the CLI refused for want of permission, by name (a local
+    /// agent posts the categories, never the commands).
+    pub denied: Vec<String>,
 }
 
 /// Tokens one run used, as far as the CLI reports them. Fields the CLI
@@ -159,6 +162,17 @@ pub trait AgentRuntime: Send + Sync {
     /// the response together with the hash of the mandate that was in the
     /// system prompt it used.
     async fn run(&self, prompt: &str, session: Option<&Session>) -> anyhow::Result<RunOutput>;
+
+    /// Run a local agent's turn under `policy` (K-LOCALAGENT). A runtime
+    /// that cannot honour one refuses: never a run without it.
+    async fn run_local(
+        &self,
+        _prompt: &str,
+        _session: Option<&Session>,
+        _policy: &crate::local::policy::RunPolicy,
+    ) -> anyhow::Result<RunOutput> {
+        anyhow::bail!("this runtime cannot run a local agent")
+    }
 
     /// Whether `run` honours [`Session`]s.
     fn supports_sessions(&self) -> bool {
