@@ -220,6 +220,8 @@ pub struct Outgoing<'a> {
 pub struct RoomMembers {
     pub members: Vec<String>,
     pub is_public: bool,
+    /// The room is a DM (engine `meta.kind.type == "dm"`).
+    pub is_dm: bool,
 }
 
 /// What the owner picked for a local agent in nubi. Every field is only a
@@ -560,9 +562,16 @@ impl NubiClient {
             agent_id: String,
         }
         #[derive(Deserialize, Default)]
+        struct Kind {
+            #[serde(default, rename = "type")]
+            kind: String,
+        }
+        #[derive(Deserialize, Default)]
         struct Meta {
             #[serde(default)]
             is_public: bool,
+            #[serde(default)]
+            kind: Kind,
         }
         #[derive(Deserialize)]
         struct Room {
@@ -591,6 +600,7 @@ impl NubiClient {
         Ok(RoomMembers {
             members: room.members.into_iter().map(|m| m.agent_id).collect(),
             is_public: room.meta.is_public,
+            is_dm: room.meta.kind.kind == "dm",
         })
     }
 

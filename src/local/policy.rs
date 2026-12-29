@@ -40,9 +40,11 @@ impl Drop for TurnGrant {
     }
 }
 
-/// X1: a room is owner-private when its members are exactly the owner and
-/// the agent, and it is not public. A thread also needs its own members to
-/// be among those two.
+/// X1 (tightened by durian #50): a room is owner-private only when it is the
+/// owner's DM with the agent: kind DM, not public, members exactly the owner
+/// and the agent. A group that happens to hold just those two does not count
+/// (someone can plant an instruction there and leave). A thread counts when
+/// its root is that DM and its own members are among those two.
 pub fn owner_private(
     root: &RoomMembers,
     thread: Option<&RoomMembers>,
@@ -51,7 +53,8 @@ pub fn owner_private(
 ) -> bool {
     let only_us =
         |m: &RoomMembers| !m.is_public && m.members.iter().all(|a| a == owner || a == agent);
-    only_us(root)
+    root.is_dm
+        && only_us(root)
         && root.members.iter().any(|a| a == owner)
         && root.members.iter().any(|a| a == agent)
         && thread.is_none_or(only_us)
@@ -311,7 +314,16 @@ mod tests {
         RoomMembers {
             members: members.iter().map(|s| s.to_string()).collect(),
             is_public: public,
+            is_dm: true,
         }
+    }
+
+    #[test]
+    fn a_group_with_only_owner_and_agent_is_not_owner_private() {
+        let mut g = m(&["o", "a"], false);
+        g.is_dm = false;
+        assert!(!owner_private(&g, None, "o", "a"));
+        assert!(!owner_private(&g, Some(&m(&[], false)), "o", "a"));
     }
 
     #[test]
