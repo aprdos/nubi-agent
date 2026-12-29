@@ -1,0 +1,154 @@
+//! The folders a local agent may work in (X5): an allowlist kept on the
+//! laptop, picked in the desktop app. Remote settings only name an id.
+
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Workdir {
+    pub id: String,
+    pub label: String,
+    pub path: PathBuf,
+}
+
+/// Top-level system folders an agent never works in.
+const SYSTEM_DIRS: &[&str] = &[
+    "/System",
+    "/usr",
+    "/etc",
+    "/bin",
+    "/sbin",
+    "/boot",
+    "/dev",
+    "/proc",
+    "/sys",
+    "/Library",
+    "/private/etc",
+    "C:\\Windows",
+    "C:\\Program Files",
+    "C:\\Program Files (x86)",
+];
+
+/// Folders under the home directory that hold credentials or nubi's own
+/// state, relative to `home`.
+const SECRET_DIRS: &[&str] = &[
+    ".nubi-agents",
+    ".ssh",
+    ".aws",
+    ".config",
+    ".gnupg",
+    ".claude",
+    ".kube",
+    ".docker",
+    "Library/Keychains",
+    "Library/Application Support",
+    ".local/state/nubi",
+];
+
+/// Resolve `path` (symlinks included) and check it may be a work folder.
+/// `extra_forbidden` are nubi's own dirs (state, config, the secret file).
+pub fn validate(path: &Path, home: &Path, extra_forbidden: &[PathBuf]) -> Result<PathBuf, String> {
+    let real = std::fs::canonicalize(path)
+        .map_err(|e| format!("{} cannot be resolved: {e}", path.display()))?;
+    if !real.is_dir() {
+        return Err(format!("{} is not a folder", real.display()));
+    }
+    let home = std::fs::canonicalize(home).unwrap_or_else(|_| home.to_path_buf());
+    if real.parent().is_none() {
+        return Err("the root folder cannot be a work folder".into());
+    }
+    if real == home {
+        return Err("the home folder itself cannot be a work folder".into());
+    }
+    if home.starts_with(&real) {
+        return Err(format!("{} contains the home folder", real.display()));
+    }
+    for sys in SYSTEM_DIRS {
+        if real.starts_with(sys) {
+            return Err(format!("{} is a system folder", real.display()));
+        }
+    }
+    let mut forbidden: Vec<PathBuf> = SECRET_DIRS.iter().map(|d| home.join(d)).collect();
+    forbidden.extend(extra_forbidden.iter().cloned());
+    for f in forbidden {
+        let f = std::fs::canonicalize(&f).unwrap_or(f);
+        if real.starts_with(&f) || f.starts_with(&real) {
+            return Err(format!(
+                "{} holds credentials or nubi's own files ({})",
+                real.display(),
+                f.display()
+            ));
+        }
+    }
+    Ok(real)
+}
+
+/// Pick the folder for a turn: the remote id when the laptop knows it, else
+/// the first (the default). Never a path from the server.
+pub fn pick<'a>(workdirs: &'a [Workdir], remote_id: Option<&str>) -> Option<&'a Workdir> {
+    remote_id
+        .and_then(|id| workdirs.iter().find(|w| w.id == id))
+        .or_else(|| workdirs.first())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tmp() -> PathBuf {
+        let d = std::env::temp_dir().join(format!("nubi-wd-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::canonicalize(d).unwrap()
+    }
+
+    #[test]
+    fn refuses_root_home_its_ancestors_and_secret_dirs() {
+        let home = tmp();
+        for d in [".ssh", ".nubi-agents/x", "proj"] {
+            std::fs::create_dir_all(home.join(d)).unwrap();
+        }
+        assert!(validate(Path::new("/"), &home, &[]).is_err());
+        assert!(validate(&home, &home, &[]).is_err());
+        assert!(validate(home.parent().unwrap(), &home, &[]).is_err());
+        assert!(validate(&home.join(".ssh"), &home, &[]).is_err());
+        assert!(validate(&home.join(".nubi-agents/x"), &home, &[]).is_err());
+        assert!(validate(Path::new("/etc"), &home, &[]).is_err());
+        assert_eq!(
+            validate(&home.join("proj"), &home, &[]).unwrap(),
+            home.join("proj")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlink_is_judged_by_where_it_points() {
+        let home = tmp();
+        std::fs::create_dir_all(home.join(".ssh")).unwrap();
+        std::os::unix::fs::symlink(home.join(".ssh"), home.join("innocent")).unwrap();
+        assert!(validate(&home.join("innocent"), &home, &[]).is_err());
+        std::os::unix::fs::symlink(&home, home.join("loop")).ok();
+        assert!(validate(&home.join("loop"), &home, &[]).is_err());
+    }
+
+    #[test]
+    fn a_folder_holding_nubi_state_is_refused() {
+        let home = tmp();
+        let proj = home.join("proj");
+        std::fs::create_dir_all(proj.join("state")).unwrap();
+        assert!(validate(&proj, &home, &[proj.join("state")]).is_err());
+    }
+
+    #[test]
+    fn an_unknown_remote_id_gets_the_default() {
+        let w = |id: &str| Workdir {
+            id: id.into(),
+            label: id.into(),
+            path: PathBuf::from(format!("/x/{id}")),
+        };
+        let all = [w("default"), w("repo")];
+        assert_eq!(pick(&all, Some("repo")).unwrap().id, "repo");
+        assert_eq!(pick(&all, Some("/etc")).unwrap().id, "default");
+        assert_eq!(pick(&all, None).unwrap().id, "default");
+    }
+}

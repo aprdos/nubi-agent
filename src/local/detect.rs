@@ -1,0 +1,350 @@
+//! `nubi-agent detect`: which coding CLIs this laptop has, their versions
+//! and whether they are logged in (v3 D8, v5 X8). Never reads or prints a
+//! credential: login is the CLI's own status command, else whether a
+//! credential file or keychain item exists (attributes only, no prompt).
+
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use clap::ValueEnum;
+use serde::Serialize;
+
+use crate::harness::HarnessKind;
+
+use super::tier::Tier;
+
+const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+
+#[derive(Debug, Serialize, PartialEq)]
+pub struct HarnessReport {
+    pub id: String,
+    pub found: bool,
+    pub selectable: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub status: Option<&'static str>,
+    pub path: Option<PathBuf>,
+    pub version: Option<String>,
+    /// true / false, or null when it could not be told.
+    pub logged_in: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub login_check: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    pub tiers: Vec<Tier>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct Report {
+    pub harnesses: Vec<HarnessReport>,
+    /// `login_shell` when PATH came from the user's login shell, else
+    /// `process`.
+    pub path_source: &'static str,
+}
+
+/// The user's login-shell PATH: what a terminal sees, unlike launchd or a
+/// systemd unit (H3). Falls back to this process's PATH.
+pub async fn login_path() -> (String, &'static str) {
+    #[cfg(unix)]
+    {
+        let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".into());
+        let cmd = tokio::process::Command::new(&shell)
+            .args(["-lic", "printf '__NUBI_PATH__%s__NUBI_END__' \"$PATH\""])
+            .stdin(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .kill_on_drop(true)
+            .output();
+        if let Ok(Ok(out)) = tokio::time::timeout(PROBE_TIMEOUT, cmd).await {
+            let s = String::from_utf8_lossy(&out.stdout);
+            if let Some(p) = s
+                .split("__NUBI_PATH__")
+                .nth(1)
+                .and_then(|r| r.split("__NUBI_END__").next())
+                .filter(|p| !p.trim().is_empty())
+            {
+                return (p.to_string(), "login_shell");
+            }
+        }
+    }
+    (std::env::var("PATH").unwrap_or_default(), "process")
+}
+
+/// First executable `bin` on `path`.
+pub fn which(bin: &str, path: &str) -> Option<PathBuf> {
+    for dir in std::env::split_paths(path) {
+        if dir.as_os_str().is_empty() {
+            continue;
+        }
+        let cand = dir.join(bin);
+        if is_executable(&cand) {
+            return Some(cand);
+        }
+        #[cfg(windows)]
+        for ext in ["exe", "cmd", "bat"] {
+            let c = cand.with_extension(ext);
+            if c.is_file() {
+                return Some(c);
+            }
+        }
+    }
+    None
+}
+
+fn is_executable(p: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        p.metadata()
+            .map(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+            .unwrap_or(false)
+    }
+    #[cfg(not(unix))]
+    {
+        p.is_file()
+    }
+}
+
+async fn run_probe(bin: &Path, args: &[&str], path_env: &str) -> Result<(bool, String), String> {
+    let cmd = tokio::process::Command::new(bin)
+        .args(args)
+        .env("PATH", path_env)
+        .stdin(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .output();
+    match tokio::time::timeout(PROBE_TIMEOUT, cmd).await {
+        Ok(Ok(out)) => Ok((
+            out.status.success(),
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+        )),
+        Ok(Err(e)) => Err(format!("cannot run: {e}")),
+        Err(_) => Err(format!("timed out after {}s", PROBE_TIMEOUT.as_secs())),
+    }
+}
+
+/// `2.1.322 (Claude Code)` -> `2.1.322`: the first token with a digit.
+fn version_of(out: &str) -> Option<String> {
+    out.split_whitespace()
+        .find(|t| {
+            t.chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_digit() || c == 'v')
+        })
+        .map(|t| t.trim_start_matches('v').to_string())
+        .filter(|t| t.chars().next().is_some_and(|c| c.is_ascii_digit()))
+}
+
+/// Where a CLI keeps its login, relative to home, when it has no status
+/// command. Existence only.
+fn credential_files(kind: HarnessKind) -> &'static [&'static str] {
+    match kind {
+        HarnessKind::Codex => &[".codex/auth.json"],
+        HarnessKind::Gemini => &[".gemini/oauth_creds.json"],
+        HarnessKind::Opencode => &[".local/share/opencode/auth.json"],
+        _ => &[],
+    }
+}
+
+/// The tiers a Claude Code version supports: all four from the version the
+/// mapping was tested on (2.1.322, `--restricted` and `dontAsk`); none
+/// for an older or unreadable version (Chat only until it passes the
+/// headless acceptance).
+pub fn claude_tiers(version: Option<&str>) -> Vec<Tier> {
+    let parse = |v: &str| -> Option<(u64, u64, u64)> {
+        let mut it = v.split('.').map(|p| {
+            p.chars()
+                .take_while(|c| c.is_ascii_digit())
+                .collect::<String>()
+                .parse::<u64>()
+                .ok()
+        });
+        Some((it.next()??, it.next()??, it.next().flatten().unwrap_or(0)))
+    };
+    match version.and_then(parse) {
+        Some(v) if v >= (2, 1, 322) => vec![Tier::T0, Tier::T1, Tier::T2, Tier::T3],
+        _ => Vec::new(),
+    }
+}
+
+async fn probe(kind: HarnessKind, path_env: &str, home: Option<&Path>) -> HarnessReport {
+    let id = kind
+        .to_possible_value()
+        .map(|v| v.get_name().to_string())
+        .unwrap_or_default();
+    let selectable = kind == HarnessKind::Claude;
+    let mut r = HarnessReport {
+        id,
+        found: false,
+        selectable,
+        status: (!selectable).then_some("segera"),
+        path: None,
+        version: None,
+        logged_in: None,
+        login_check: None,
+        error: None,
+        tiers: Vec::new(),
+    };
+    let Some(path) = which(kind.harness().binary(), path_env) else {
+        return r;
+    };
+    r.found = true;
+    match run_probe(&path, &["--version"], path_env).await {
+        Ok((_, out)) => r.version = version_of(&out),
+        Err(e) => r.error = Some(e),
+    }
+    if kind == HarnessKind::Claude {
+        r.login_check = Some("claude auth status".into());
+        match run_probe(&path, &["auth", "status"], path_env).await {
+            Ok((ok, out)) => {
+                r.logged_in = serde_json::from_str::<serde_json::Value>(out.trim())
+                    .ok()
+                    .and_then(|v| v["loggedIn"].as_bool())
+                    .or(Some(ok));
+            }
+            Err(e) => {
+                r.error.get_or_insert(e);
+            }
+        }
+        if r.logged_in != Some(true) {
+            // Claude Code's subscription login lives in the keychain on
+            // macOS: an attribute-only query, never the secret.
+            if let Some(true) = super::keychain::item_exists("Claude Code-credentials") {
+                r.logged_in = Some(true);
+                r.login_check = Some("keychain item present".into());
+            }
+        }
+        r.tiers = claude_tiers(r.version.as_deref());
+    } else if let Some(home) = home {
+        let files = credential_files(kind);
+        if !files.is_empty() {
+            let present = files.iter().any(|f| home.join(f).exists());
+            r.logged_in = Some(present);
+            r.login_check = Some(if present {
+                "credential file present".into()
+            } else {
+                "credential file absent".into()
+            });
+        }
+    }
+    r.path = Some(path);
+    r
+}
+
+/// Every harness in the registry, probed side by side.
+pub async fn detect_with(path_env: &str, path_source: &'static str, home: Option<&Path>) -> Report {
+    let probes = HarnessKind::value_variants()
+        .iter()
+        .map(|k| probe(*k, path_env, home));
+    Report {
+        harnesses: futures::future::join_all(probes).await,
+        path_source,
+    }
+}
+
+pub async fn detect() -> Report {
+    let (path, source) = login_path().await;
+    detect_with(&path, source, dirs::home_dir().as_deref()).await
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    fn stub(dir: &Path, name: &str, script: &str) {
+        use std::os::unix::fs::PermissionsExt;
+        let p = dir.join(name);
+        std::fs::write(&p, format!("#!/bin/sh\n{script}\n")).unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    fn tmp() -> PathBuf {
+        let d = std::env::temp_dir().join(format!("nubi-detect-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    fn find<'a>(r: &'a Report, id: &str) -> &'a HarnessReport {
+        r.harnesses.iter().find(|h| h.id == id).unwrap()
+    }
+
+    #[tokio::test]
+    async fn nothing_installed_reports_every_harness_not_found() {
+        let bin = tmp();
+        let r = detect_with(bin.to_str().unwrap(), "process", Some(&bin)).await;
+        assert_eq!(r.harnesses.len(), HarnessKind::value_variants().len());
+        assert!(r.harnesses.iter().all(|h| !h.found));
+        assert!(find(&r, "claude").selectable);
+        assert_eq!(find(&r, "codex").status, Some("segera"));
+    }
+
+    #[tokio::test]
+    async fn installed_logged_out_and_logged_in() {
+        let bin = tmp();
+        stub(
+            &bin,
+            "claude",
+            r#"case "$1" in --version) echo "2.1.322 (Claude Code)";; auth) echo '{"loggedIn": false}'; exit 1;; esac"#,
+        );
+        let r = detect_with(bin.to_str().unwrap(), "login_shell", Some(&bin)).await;
+        let c = find(&r, "claude");
+        assert!(c.found && c.selectable);
+        assert_eq!(c.path.as_deref(), Some(bin.join("claude").as_path()));
+        assert_eq!(c.version.as_deref(), Some("2.1.322"));
+        assert_eq!(c.logged_in, Some(false));
+        assert_eq!(c.tiers, [Tier::T0, Tier::T1, Tier::T2, Tier::T3]);
+        assert_eq!(r.path_source, "login_shell");
+
+        stub(
+            &bin,
+            "claude",
+            r#"case "$1" in --version) echo "2.1.322 (Claude Code)";; auth) echo '{"loggedIn": true, "authMethod": "claude.ai"}';; esac"#,
+        );
+        let r = detect_with(bin.to_str().unwrap(), "login_shell", Some(&bin)).await;
+        assert_eq!(find(&r, "claude").logged_in, Some(true));
+    }
+
+    #[tokio::test]
+    async fn several_clis_only_claude_selectable_and_secrets_never_printed() {
+        let bin = tmp();
+        stub(
+            &bin,
+            "claude",
+            r#"case "$1" in --version) echo 2.1.400;; auth) echo '{"loggedIn": true}';; esac"#,
+        );
+        stub(&bin, "codex", "echo codex-cli 0.50.0");
+        stub(&bin, "gemini", "echo 0.9.1");
+        std::fs::create_dir_all(bin.join(".codex")).unwrap();
+        std::fs::write(
+            bin.join(".codex/auth.json"),
+            r#"{"token":"sk-FAKE-SECRET-123"}"#,
+        )
+        .unwrap();
+        let r = detect_with(bin.to_str().unwrap(), "process", Some(&bin)).await;
+        let codex = find(&r, "codex");
+        assert!(codex.found && !codex.selectable && codex.tiers.is_empty());
+        assert_eq!(codex.version.as_deref(), Some("0.50.0"));
+        assert_eq!(codex.logged_in, Some(true));
+        assert_eq!(find(&r, "gemini").logged_in, Some(false));
+        let json = serde_json::to_string(&r).unwrap();
+        assert!(!json.contains("sk-FAKE-SECRET-123"));
+    }
+
+    #[tokio::test]
+    async fn a_hanging_cli_times_out_and_the_rest_are_still_reported() {
+        let bin = tmp();
+        stub(&bin, "claude", "exec /bin/sleep 30");
+        stub(&bin, "gemini", "echo 0.9.1");
+        let t = std::time::Instant::now();
+        let r = detect_with(bin.to_str().unwrap(), "process", Some(&bin)).await;
+        assert!(t.elapsed() < Duration::from_secs(15));
+        let c = find(&r, "claude");
+        assert!(c.found && c.version.is_none() && c.error.is_some());
+        assert!(c.tiers.is_empty());
+        assert_eq!(find(&r, "gemini").version.as_deref(), Some("0.9.1"));
+    }
+
+    #[test]
+    fn old_or_unknown_claude_gets_no_tiers() {
+        assert!(claude_tiers(Some("2.1.200")).is_empty());
+        assert!(claude_tiers(None).is_empty());
+        assert_eq!(claude_tiers(Some("2.2.0")).len(), 4);
+    }
+}
