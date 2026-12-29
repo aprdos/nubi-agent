@@ -48,30 +48,70 @@ pub async fn login_path() -> (String, &'static str) {
     {
         let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".into());
         let cmd = tokio::process::Command::new(&shell)
-            .args(["-lic", "printf '__NUBI_PATH__%s__NUBI_END__' \"$PATH\""])
+            .args(["-lic", LOGIN_PATH_SCRIPT])
             .stdin(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .kill_on_drop(true)
             .output();
         if let Ok(Ok(out)) = tokio::time::timeout(PROBE_TIMEOUT, cmd).await {
-            let s = String::from_utf8_lossy(&out.stdout);
-            if let Some(p) = s
-                .split("__NUBI_PATH__")
-                .nth(1)
-                .and_then(|r| r.split("__NUBI_END__").next())
-                .filter(|p| !p.trim().is_empty())
-            {
-                return (p.to_string(), "login_shell");
+            if let Some(p) = parse_login_path(&out.stdout) {
+                return (p, "login_shell");
             }
         }
     }
-    (std::env::var("PATH").unwrap_or_default(), "process")
+    (
+        absolute_only(&std::env::var("PATH").unwrap_or_default()),
+        "process",
+    )
+}
+
+/// [`login_path`] without a runtime, for `service run` before it starts
+/// one. None when the shell gives nothing usable.
+pub fn login_path_blocking() -> Option<String> {
+    #[cfg(unix)]
+    {
+        let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".into());
+        let out = super::proc::output_timeout(
+            std::process::Command::new(&shell).args(["-lic", LOGIN_PATH_SCRIPT]),
+            None,
+            PROBE_TIMEOUT,
+        )
+        .ok()?;
+        parse_login_path(&out.stdout)
+    }
+    #[cfg(not(unix))]
+    {
+        None
+    }
+}
+
+const LOGIN_PATH_SCRIPT: &str = "printf '__NUBI_PATH__%s__NUBI_END__' \"$PATH\"";
+
+fn parse_login_path(stdout: &[u8]) -> Option<String> {
+    let s = String::from_utf8_lossy(stdout);
+    s.split("__NUBI_PATH__")
+        .nth(1)
+        .and_then(|r| r.split("__NUBI_END__").next())
+        .map(absolute_only)
+        .filter(|p| !p.trim().is_empty())
+}
+
+/// Only absolute entries (durian L4): `.` or `node_modules/.bin` on PATH
+/// would run whatever a cloned repo puts there when the harness's cwd is
+/// the work folder.
+pub fn absolute_only(path: &str) -> String {
+    let kept: Vec<std::path::PathBuf> = std::env::split_paths(path)
+        .filter(|p| p.is_absolute())
+        .collect();
+    std::env::join_paths(kept)
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default()
 }
 
 /// First executable `bin` on `path`.
 pub fn which(bin: &str, path: &str) -> Option<PathBuf> {
     for dir in std::env::split_paths(path) {
-        if dir.as_os_str().is_empty() {
+        if dir.as_os_str().is_empty() || !dir.is_absolute() {
             continue;
         }
         let cand = dir.join(bin);
@@ -104,7 +144,8 @@ fn is_executable(p: &Path) -> bool {
 }
 
 async fn run_probe(bin: &Path, args: &[&str], path_env: &str) -> Result<(bool, String), String> {
-    let cmd = tokio::process::Command::new(bin)
+    let mut cmd = tokio::process::Command::new(bin);
+    let cmd = super::proc::no_window_async(&mut cmd)
         .args(args)
         .env("PATH", path_env)
         .stdin(std::process::Stdio::null())
@@ -346,5 +387,11 @@ mod tests {
         assert!(claude_tiers(Some("2.1.200")).is_empty());
         assert!(claude_tiers(None).is_empty());
         assert_eq!(claude_tiers(Some("2.2.0")).len(), 4);
+    }
+
+    #[test]
+    fn relative_path_entries_are_dropped() {
+        let p = absolute_only("/usr/bin:.:node_modules/.bin::/opt/x/bin");
+        assert_eq!(p, "/usr/bin:/opt/x/bin");
     }
 }

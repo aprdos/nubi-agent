@@ -25,6 +25,12 @@ use crate::types::{file_kind_word, FileRef};
 mod amp;
 mod claude;
 pub use claude::{SCOPE_ROOM_HEADER, TRIGGER_ROOM_HEADER};
+
+/// The exact Claude Code argv and env a local agent's turn gets (the
+/// production path, for the headless acceptance tests: durian L7).
+pub fn claude_invocation(settings: &Settings, prompt: &str) -> Invocation {
+    claude::Claude.invocation(settings, "", prompt, None)
+}
 mod codex;
 mod copilot;
 mod cursor;
@@ -432,7 +438,27 @@ fn inherited_env(
 /// the output pipes open after the CLI itself has exited.
 struct ProcessGroup(Option<u32>);
 
+/// Every run's process group still alive, so a stopping service can end
+/// them all (K-LOCALAGENT durian M6: launchd does not kill a LaunchAgent's
+/// other process groups).
+static LIVE_GROUPS: std::sync::Mutex<Vec<u32>> = std::sync::Mutex::new(Vec::new());
+
+/// Kill every run still going (service stop). Unix only.
+pub fn kill_all_runs() {
+    let groups: Vec<u32> = LIVE_GROUPS.lock().map(|g| g.clone()).unwrap_or_default();
+    for pid in groups {
+        ProcessGroup(Some(pid)).kill();
+    }
+}
+
 impl ProcessGroup {
+    fn new(pid: Option<u32>) -> Self {
+        if let (Some(p), Ok(mut g)) = (pid, LIVE_GROUPS.lock()) {
+            g.push(p);
+        }
+        ProcessGroup(pid)
+    }
+
     fn kill(&self) {
         #[cfg(unix)]
         if let Some(pid) = self.0 {
@@ -447,6 +473,9 @@ impl ProcessGroup {
 impl Drop for ProcessGroup {
     fn drop(&mut self) {
         self.kill();
+        if let (Some(p), Ok(mut g)) = (self.0, LIVE_GROUPS.lock()) {
+            g.retain(|x| *x != p);
+        }
     }
 }
 
@@ -456,7 +485,7 @@ const MCP_TOKEN_ENV: &str = "NUBI_MCP_TOKEN";
 /// Sent to nubi-mcp with every harness: the agent shows typing for the whole
 /// run itself (`run_with_typing`), so nubi-mcp must not set it too, or it
 /// would keep re-setting typing after the answer is posted.
-const MCP_TYPING_HEADER: (&str, &str) = ("X-Nubi-Typing", "off");
+pub(crate) const MCP_TYPING_HEADER: (&str, &str) = ("X-Nubi-Typing", "off");
 
 /// Hand the token to the child through [`MCP_TOKEN_ENV`].
 fn pass_mcp_token(settings: &Settings, inv: &mut Invocation) {
@@ -1248,7 +1277,7 @@ impl CliRuntime {
         .stderr(Stdio::piped());
 
         let mut child = cmd.spawn()?;
-        let group = ProcessGroup(child.id());
+        let group = ProcessGroup::new(child.id());
 
         // Feed stdin and drain both output pipes together: a CLI that prints
         // before it has read all its input, or is chatty on stderr, would

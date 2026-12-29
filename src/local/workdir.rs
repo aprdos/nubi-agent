@@ -46,6 +46,27 @@ const SECRET_DIRS: &[&str] = &[
     ".local/state/nubi",
 ];
 
+/// A path as compared here: Windows' verbatim `\\?\` prefix dropped, and
+/// lowercase where the file system usually ignores case (macOS, Windows),
+/// so `~/.SSH` is `~/.ssh` (durian L5).
+fn key(p: &Path) -> PathBuf {
+    let s = p.to_string_lossy();
+    let s = s
+        .strip_prefix(r"\\?\UNC\")
+        .map(|r| format!(r"\\{r}"))
+        .or_else(|| s.strip_prefix(r"\\?\").map(str::to_string))
+        .unwrap_or_else(|| s.into_owned());
+    if cfg!(any(target_os = "macos", windows)) {
+        PathBuf::from(s.to_lowercase())
+    } else {
+        PathBuf::from(s)
+    }
+}
+
+fn under(a: &Path, b: &Path) -> bool {
+    key(a).starts_with(key(b))
+}
+
 /// Resolve `path` (symlinks included) and check it may be a work folder.
 /// `extra_forbidden` are nubi's own dirs (state, config, the secret file).
 pub fn validate(path: &Path, home: &Path, extra_forbidden: &[PathBuf]) -> Result<PathBuf, String> {
@@ -58,14 +79,14 @@ pub fn validate(path: &Path, home: &Path, extra_forbidden: &[PathBuf]) -> Result
     if real.parent().is_none() {
         return Err("the root folder cannot be a work folder".into());
     }
-    if real == home {
+    if key(&real) == key(&home) {
         return Err("the home folder itself cannot be a work folder".into());
     }
-    if home.starts_with(&real) {
+    if under(&home, &real) {
         return Err(format!("{} contains the home folder", real.display()));
     }
     for sys in SYSTEM_DIRS {
-        if real.starts_with(sys) {
+        if under(&real, Path::new(sys)) {
             return Err(format!("{} is a system folder", real.display()));
         }
     }
@@ -73,7 +94,7 @@ pub fn validate(path: &Path, home: &Path, extra_forbidden: &[PathBuf]) -> Result
     forbidden.extend(extra_forbidden.iter().cloned());
     for f in forbidden {
         let f = std::fs::canonicalize(&f).unwrap_or(f);
-        if real.starts_with(&f) || f.starts_with(&real) {
+        if under(&real, &f) || under(&f, &real) {
             return Err(format!(
                 "{} holds credentials or nubi's own files ({})",
                 real.display(),
@@ -150,5 +171,15 @@ mod tests {
         assert_eq!(pick(&all, Some("repo")).unwrap().id, "repo");
         assert_eq!(pick(&all, Some("/etc")).unwrap().id, "default");
         assert_eq!(pick(&all, None).unwrap().id, "default");
+    }
+
+    #[test]
+    fn verbatim_windows_prefixes_are_dropped() {
+        assert_eq!(
+            key(Path::new(r"\\?\C:\Windows\System32"))
+                .to_string_lossy()
+                .to_lowercase(),
+            r"c:\windows\system32"
+        );
     }
 }

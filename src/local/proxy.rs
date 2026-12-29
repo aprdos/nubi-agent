@@ -295,13 +295,19 @@ async fn handle(
         Ok(b) => b,
         Err(_) => return StatusCode::PAYLOAD_TOO_LARGE.into_response(),
     };
-    // A held run speaks JSON-RPC over POST (and DELETE to end its MCP
-    // session); the server-to-client GET stream is refused, which the MCP
-    // transport allows (405), so nothing reaches nubi unchecked.
-    if grant.restricted && method == Method::GET {
+    // A held run speaks JSON-RPC over POST only: the GET stream, DELETE,
+    // PUT, PATCH, HEAD... are refused (405, which the MCP transport allows),
+    // so nothing reaches nubi unchecked (durian L3). An owner-DM run also
+    // ends its session with DELETE.
+    let allowed = if grant.restricted {
+        method == Method::POST
+    } else {
+        method == Method::POST || method == Method::GET || method == Method::DELETE
+    };
+    if !allowed {
         return StatusCode::METHOD_NOT_ALLOWED.into_response();
     }
-    if grant.restricted && method == Method::POST {
+    if grant.restricted {
         if let Some(err) = refusal(&body, &grant.trigger_room) {
             eprintln!(
                 "[nubi-agent] proxy refused a call in {} (shared room)",
@@ -556,6 +562,19 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(get.status().as_u16(), 405);
+        for m in ["PUT", "PATCH", "DELETE", "HEAD"] {
+            let r = reqwest::Client::new()
+                .request(
+                    reqwest::Method::from_bytes(m.as_bytes()).unwrap(),
+                    proxy.url(),
+                )
+                .header("Authorization", format!("Bearer {}", g.nonce))
+                .body(dm)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(r.status().as_u16(), 405, "{m}");
+        }
         assert_eq!(seen.lock().unwrap().len(), 1);
     }
 }

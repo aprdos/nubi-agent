@@ -24,15 +24,34 @@ pub fn is_valid_name(name: &str) -> bool {
 }
 
 /// Root for nubi's local state (service.json, last-alive, fallback secret).
-/// `NUBI_AGENT_SERVICE_DIR` overrides it (tests).
+/// `NUBI_AGENT_SERVICE_DIR` overrides it in debug builds (tests only).
 pub fn state_root() -> PathBuf {
-    if let Some(d) = std::env::var_os("NUBI_AGENT_SERVICE_DIR") {
-        return PathBuf::from(d);
+    if let Some(d) = test_dir() {
+        return d;
     }
     dirs::state_dir()
         .or_else(dirs::data_local_dir)
         .unwrap_or_else(std::env::temp_dir)
         .join("nubi")
+}
+
+fn test_dir() -> Option<PathBuf> {
+    if cfg!(debug_assertions) {
+        std::env::var_os("NUBI_AGENT_SERVICE_DIR").map(PathBuf::from)
+    } else {
+        None
+    }
+}
+
+/// Per-run files (the nonce config) and the harness's TMPDIR in service
+/// mode: under the 0700 state root, never shared `/tmp` (durian M3).
+pub fn runtime_dir(name: &str) -> PathBuf {
+    agent_dir(name).join("run")
+}
+
+/// Held for as long as `service run` lives (durian M5).
+pub fn lock_path(name: &str) -> PathBuf {
+    agent_dir(name).join("run.lock")
 }
 
 pub fn agent_dir(name: &str) -> PathBuf {
@@ -49,7 +68,7 @@ pub fn last_alive_path(name: &str) -> PathBuf {
 
 /// Log folder (rotated by `service run`).
 pub fn log_dir() -> PathBuf {
-    if std::env::var_os("NUBI_AGENT_SERVICE_DIR").is_some() {
+    if test_dir().is_some() {
         return state_root().join("logs");
     }
     #[cfg(target_os = "macos")]
@@ -90,7 +109,12 @@ pub struct ServiceConfig {
     pub max_tier: Tier,
     /// First = default (`~/nubi-agent/<name>`).
     pub workdirs: Vec<Workdir>,
+    /// T2's exact shell commands (default: read-only git).
     pub t2_allow: Vec<String>,
+    /// T2 commands that run code from the work folder (`npm test:*`): only
+    /// what the owner opted into on this laptop, labelled as running code.
+    #[serde(default)]
+    pub t2_run_code: Vec<String>,
     pub secret_backend: Backend,
 }
 
@@ -106,6 +130,7 @@ impl ServiceConfig {
             "max_tier": self.max_tier,
             "workdirs": self.workdirs,
             "t2_allow": self.t2_allow,
+            "t2_run_code": self.t2_run_code,
         });
         hex::encode(Sha256::digest(v.to_string().as_bytes()))
     }
@@ -168,6 +193,7 @@ mod tests {
             max_tier: Tier::T0,
             workdirs: vec![],
             t2_allow: vec![],
+            t2_run_code: vec![],
             secret_backend: Backend::File,
         }
     }
@@ -180,6 +206,9 @@ mod tests {
         assert_ne!(c.security_hash(), base);
         let mut c = cfg();
         c.t2_allow.push("curl:*".into());
+        assert_ne!(c.security_hash(), base);
+        let mut c = cfg();
+        c.t2_run_code.push("npm test:*".into());
         assert_ne!(c.security_hash(), base);
         let mut c = cfg();
         c.harness_path = "/tmp/evil".into();

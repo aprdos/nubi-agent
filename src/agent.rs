@@ -341,6 +341,9 @@ pub struct AgentConfig {
     pub stale_after_ms: Option<u64>,
     /// When the agent went offline (Unix ms), for that line.
     pub offline_since_ms: Option<u64>,
+    /// This computer's clock minus the engine's (ms), so a fast laptop
+    /// clock does not make every mention look stale (durian L6).
+    pub clock_skew_ms: i64,
     /// Service mode on the owner's laptop: every turn's tier, folder and
     /// nonce come from here (K-LOCALAGENT).
     pub local: Option<Arc<crate::local::policy::LocalAgent>>,
@@ -389,6 +392,7 @@ impl Default for AgentConfig {
             stale_after_ms: None,
             offline_since_ms: None,
             local: None,
+            clock_skew_ms: 0,
         }
     }
 }
@@ -1856,7 +1860,11 @@ impl Shared {
             }
         }
         if let Some(stale) = self.config.stale_after_ms {
-            if entry.timestamp_ms.saturating_add(stale) < now {
+            // Compared on the engine's clock: the timestamps are its own.
+            let engine_now = (now as i64)
+                .saturating_sub(self.config.clock_skew_ms)
+                .max(0) as u64;
+            if entry.timestamp_ms.saturating_add(stale) < engine_now {
                 eprintln!(
                     "[nubi-agent] {room_id}: not run, mention at {} is stale",
                     entry.timestamp_ms
@@ -2157,10 +2165,16 @@ impl Shared {
         // family sees it.
         // In family scope, the family's rooms are in the session already.
         let shared_session = self.family_scope();
+        // A local agent sees only the turn's own room family (K-LOCALAGENT
+        // durian M1): other rooms' text would get around the proxy's room
+        // limit in a shared room, and text from shared rooms, which other
+        // members can steer, would reach the owner's DM at a higher tier.
+        let local = self.config.local.is_some() || self.config.owner.is_some();
         let visible = |room: &str| {
             room != room_id
                 && !(shared_session && family_of(room) == family)
                 && (!is_dm(room) || family_of(room) == family)
+                && (!local || family_of(room) == family)
         };
 
         let mut lines: Vec<String> = {
@@ -5073,6 +5087,39 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_fast_laptop_clock_does_not_make_fresh_mentions_stale() {
+        let engine = MockEngine::start(MockState::default()).await;
+        let now = now_ms();
+        let config = AgentConfig {
+            owner: Some("owner".into()),
+            stale_after_ms: Some(3600 * 1000),
+            // this computer runs two hours ahead of the engine
+            clock_skew_ms: 2 * 3600 * 1000,
+            answer_since_ms: Some(now - 24 * 3600 * 1000),
+            ..AgentConfig::default()
+        };
+        let (agent, fake) = agent(&engine, config).await;
+        let engine_now = now - 2 * 3600 * 1000;
+        agent
+            .shared
+            .ingest(&sse_from(
+                "general",
+                1,
+                "owner",
+                engine_now,
+                "@support-bot hi",
+            ))
+            .await
+            .unwrap();
+        posts_reach(&engine, 1).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(fake.runs.load(Ordering::SeqCst), 1);
+        assert!(posted_texts(&engine)
+            .iter()
+            .all(|t| !t.starts_with("I was offline")));
+    }
+
+    #[tokio::test]
     async fn bots_are_answered_unless_told_otherwise() {
         let mut state = MockState::default();
         state.agent_types.insert("pineapple".into(), "bot".into());
@@ -6185,6 +6232,39 @@ done
             .iter()
             .any(|l| l.contains("in thread.dm.manager.aprido.7:")));
         assert!(lines.iter().all(|l| !l.contains("dm.boss")), "{lines:?}");
+    }
+
+    #[tokio::test]
+    async fn a_local_agent_sees_only_its_own_room_family_elsewhere() {
+        let engine = MockEngine::start(MockState::default()).await;
+        let config = AgentConfig {
+            owner: Some("aprido".into()),
+            ..AgentConfig::default()
+        };
+        let (agent, _fake) = agent(&engine, config).await;
+        let rooms = agent.shared.workspace.as_ref().unwrap().join(".nubi/rooms");
+        for room in [
+            "general",
+            "private-group",
+            "dm.manager.aprido",
+            "thread.dm.manager.aprido.7",
+        ] {
+            fs::write(
+                rooms.join(format!("{room}.log")),
+                format!("{}\t#1 from bob (text in {room}): replied: ok\n", now_ms()),
+            )
+            .unwrap();
+        }
+        let _ops = agent
+            .shared
+            .start_in_flight("ops", &[trigger_at(5, "bob", "deploy")]);
+        // A shared room hears nothing from other rooms.
+        let lines = agent.shared.elsewhere("general");
+        assert!(lines.is_empty(), "{lines:?}");
+        // The owner's DM hears only its own thread, not shared rooms.
+        let lines = agent.shared.elsewhere("dm.manager.aprido");
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(lines[0].contains("thread.dm.manager.aprido.7"), "{lines:?}");
     }
 
     /// Every status posted so far, as "state room text".

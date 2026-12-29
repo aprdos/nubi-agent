@@ -20,6 +20,8 @@ pub const STALE_AFTER_MS: u64 = 3600 * 1000;
 const LOG_MAX_BYTES: u64 = 5 * 1024 * 1024;
 /// Log files kept in all: the live one and four rotated (`.1`..`.4`).
 const LOG_KEEP: usize = 5;
+/// last-alive is first written this long after start (durian L6).
+const CATCH_UP_GRACE_SECS: u64 = 300;
 
 #[derive(Parser)]
 #[command(
@@ -62,6 +64,9 @@ enum Cmd {
     Status {
         #[arg(long)]
         name: String,
+        /// Also run `detect` (a login shell and a probe per CLI: slower)
+        #[arg(long)]
+        harnesses: bool,
     },
     /// Print the end of the agent's log
     Logs {
@@ -92,14 +97,23 @@ enum Cmd {
         /// Remove a work folder by id
         #[arg(long)]
         remove_workdir: Option<String>,
-        /// Replace the T2 shell allowlist (repeatable), e.g. "npm test:*"
+        /// Replace T2's exact shell commands (repeatable), e.g. "git status".
+        /// No wildcards; git options that write or read elsewhere are refused
         #[arg(long)]
         t2_allow: Vec<String>,
-        /// Reset the T2 allowlist to the default
+        /// Reset T2's commands to the default (read-only git)
         #[arg(long)]
         t2_default: bool,
-        /// After service.json was edited by hand: back to defaults (T0,
-        /// default folder only)
+        /// Replace the commands that RUN CODE FROM THE WORK FOLDER at T2
+        /// (repeatable), e.g. "npm test:*". Off unless set here
+        #[arg(long)]
+        t2_run_code: Vec<String>,
+        /// Allow no command that runs code from the work folder
+        #[arg(long)]
+        t2_run_code_clear: bool,
+        /// After service.json was edited by hand: every security field back
+        /// to its default (T0, default folder only, default T2 commands, no
+        /// code-running commands, harness found again)
         #[arg(long)]
         reset_security: bool,
     },
@@ -121,8 +135,8 @@ pub async fn main(argv: Vec<std::ffi::OsString>) -> i32 {
             no_autostart,
         } => install(&name, &owner, &url, mcp_url, no_autostart).await,
         Cmd::Uninstall { name } => uninstall(&name),
-        Cmd::Status { name } => {
-            print_json(&status(&name).await);
+        Cmd::Status { name, harnesses } => {
+            print_json(&status(&name, harnesses).await);
             Ok(())
         }
         Cmd::Logs { name, lines } => logs(&name, lines),
@@ -135,6 +149,8 @@ pub async fn main(argv: Vec<std::ffi::OsString>) -> i32 {
             remove_workdir,
             t2_allow,
             t2_default,
+            t2_run_code,
+            t2_run_code_clear,
             reset_security,
         } => set(
             &name,
@@ -145,6 +161,8 @@ pub async fn main(argv: Vec<std::ffi::OsString>) -> i32 {
                 remove_workdir,
                 t2_allow,
                 t2_default,
+                t2_run_code,
+                t2_run_code_clear,
                 reset_security,
             },
         ),
@@ -239,6 +257,7 @@ async fn install(
         max_tier: Tier::T0,
         workdirs: vec![default_workdir(name)?],
         t2_allow: DEFAULT_T2_ALLOW.iter().map(|s| s.to_string()).collect(),
+        t2_run_code: Vec::new(),
         secret_backend: Backend::File,
     };
     let secret = Secret {
@@ -252,6 +271,9 @@ async fn install(
     };
     cfg.secret_backend = keychain::store(name, &secret)?;
     cfg.save()?;
+    // A service already running under this name keeps its old token and
+    // limits otherwise (durian L9).
+    stop_running(name);
     let autostart = if no_autostart {
         "skipped".to_string()
     } else {
@@ -272,6 +294,9 @@ async fn install(
 fn uninstall(name: &str) -> anyhow::Result<()> {
     check_name(name)?;
     let removed = autostart::unregister(name);
+    // Also a run the desktop app started itself (durian L9).
+    stop_running(name);
+    let _ = std::fs::remove_file(pid_path(name));
     keychain::delete(name);
     let _ = std::fs::remove_file(config::config_path(name));
     let _ = std::fs::remove_file(config::last_alive_path(name));
@@ -288,6 +313,56 @@ fn pid_path(name: &str) -> PathBuf {
     config::agent_dir(name).join("pid")
 }
 
+/// The pid in the pid file, if that process is still `service run` for
+/// this name (a recycled pid is left alone).
+fn running_pid(name: &str) -> Option<u32> {
+    let pid = std::fs::read_to_string(pid_path(name))
+        .ok()?
+        .trim()
+        .parse::<u32>()
+        .ok()?;
+    if !pid_alive(pid) {
+        return None;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let cmdline = std::fs::read(format!("/proc/{pid}/cmdline")).ok()?;
+        let args: Vec<&[u8]> = cmdline.split(|b| *b == 0).collect();
+        let is_ours = args
+            .windows(2)
+            .any(|w| w[0] == b"--name" && w[1] == name.as_bytes())
+            && args.contains(&&b"service"[..])
+            && args.contains(&&b"run"[..]);
+        if !is_ours {
+            return None;
+        }
+    }
+    Some(pid)
+}
+
+/// Stop a running `service run` for `name` (SIGTERM: it ends its harness
+/// runs first) and wait up to 10 s for it to go.
+fn stop_running(name: &str) {
+    #[cfg(unix)]
+    if let Some(pid) = running_pid(name) {
+        if pid == std::process::id() {
+            return;
+        }
+        // SAFETY: plain integers, no memory effects.
+        unsafe {
+            libc::kill(pid as i32, libc::SIGTERM);
+        }
+        for _ in 0..100 {
+            if !pid_alive(pid) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = name;
+}
+
 fn pid_alive(pid: u32) -> bool {
     #[cfg(unix)]
     {
@@ -301,15 +376,12 @@ fn pid_alive(pid: u32) -> bool {
     }
 }
 
-pub async fn status(name: &str) -> serde_json::Value {
+pub async fn status(name: &str, with_harnesses: bool) -> serde_json::Value {
     let cfg = match ServiceConfig::load(name) {
         Ok(c) => c,
         Err(_) => return serde_json::json!({ "name": name, "state": "not_installed" }),
     };
-    let running = std::fs::read_to_string(pid_path(name))
-        .ok()
-        .and_then(|p| p.trim().parse::<u32>().ok())
-        .is_some_and(pid_alive);
+    let running = running_pid(name).is_some();
     let harness_found = super::detect::which(
         cfg.harness_path
             .file_name()
@@ -321,7 +393,7 @@ pub async fn status(name: &str) -> serde_json::Value {
             .unwrap_or_default(),
     )
     .is_some();
-    let secret = keychain::load(name, cfg.secret_backend);
+    let secret = keychain::load_async(name, cfg.secret_backend).await;
     let integrity_ok = secret
         .as_ref()
         .is_ok_and(|s| s.settings_hash == cfg.security_hash());
@@ -368,9 +440,16 @@ pub async fn status(name: &str) -> serde_json::Value {
         "requires_approval": serde_json::Value::Null,
         "workdirs": cfg.workdirs,
         "t2_allow": cfg.t2_allow,
+        "t2_run_code": cfg.t2_run_code,
+        "t2_run_code_note": (!cfg.t2_run_code.is_empty())
+            .then_some("these T2 commands run code from the work folder with your account"),
         "last_alive_ms": config::read_last_alive(name),
         "log": config::log_path(name),
-        "harnesses": super::detect::detect().await.harnesses,
+        "harnesses": if with_harnesses {
+            serde_json::to_value(super::detect::detect().await.harnesses).unwrap_or_default()
+        } else {
+            serde_json::Value::Null
+        },
     })
 }
 
@@ -392,17 +471,36 @@ pub struct SetChange {
     pub remove_workdir: Option<String>,
     pub t2_allow: Vec<String>,
     pub t2_default: bool,
+    pub t2_run_code: Vec<String>,
+    pub t2_run_code_clear: bool,
     pub reset_security: bool,
 }
 
+/// What `--reset-security` puts back: every security field from scratch,
+/// nothing kept from a file that failed its hash check (durian M8).
+pub struct ResetTo {
+    pub default_workdir: Workdir,
+    pub harness_path: PathBuf,
+    pub path_env: String,
+}
+
 /// Apply `ch` to `cfg`; returns whether it widened anything.
-pub fn apply_change(cfg: &mut ServiceConfig, ch: &SetChange, home: &Path) -> anyhow::Result<bool> {
+pub fn apply_change(
+    cfg: &mut ServiceConfig,
+    ch: &SetChange,
+    home: &Path,
+    reset: Option<ResetTo>,
+) -> anyhow::Result<bool> {
     let mut widened = false;
     if ch.reset_security {
+        let r = reset.ok_or_else(|| anyhow::anyhow!("nothing to reset to"))?;
         cfg.max_tier = Tier::T0;
-        cfg.workdirs.truncate(1);
+        cfg.workdirs = vec![r.default_workdir];
         cfg.t2_allow = DEFAULT_T2_ALLOW.iter().map(|s| s.to_string()).collect();
-        // Re-signing whatever the file holds now is a decision: ask
+        cfg.t2_run_code.clear();
+        cfg.harness_path = r.harness_path;
+        cfg.path_env = r.path_env;
+        // Signing a new hash is a decision: ask
         widened = true;
     }
     if let Some(ref t) = ch.max_tier {
@@ -444,14 +542,53 @@ pub fn apply_change(cfg: &mut ServiceConfig, ch: &SetChange, home: &Path) -> any
         if let Some(bad) = ch
             .t2_allow
             .iter()
-            .find(|p| !super::tier::is_safe_bash_pattern(p))
+            .find(|p| !super::tier::is_safe_t2_command(p))
         {
-            anyhow::bail!("not a usable T2 pattern: {bad:?}");
+            anyhow::bail!(
+                "not a usable T2 command: {bad:?} (exact commands only; for tests use --t2-run-code)"
+            );
         }
         widened |= ch.t2_allow.iter().any(|p| !cfg.t2_allow.contains(p));
         cfg.t2_allow = ch.t2_allow.clone();
     }
+    if ch.t2_run_code_clear {
+        cfg.t2_run_code.clear();
+    }
+    if !ch.t2_run_code.is_empty() {
+        if let Some(bad) = ch
+            .t2_run_code
+            .iter()
+            .find(|p| !super::tier::is_safe_run_code_pattern(p))
+        {
+            anyhow::bail!("not a usable command pattern: {bad:?}");
+        }
+        widened |= ch.t2_run_code.iter().any(|p| !cfg.t2_run_code.contains(p));
+        cfg.t2_run_code = ch.t2_run_code.clone();
+    }
     Ok(widened)
+}
+
+/// Every security field, as the confirmation names them.
+pub fn describe_security(cfg: &ServiceConfig) -> String {
+    let folders: Vec<String> = cfg
+        .workdirs
+        .iter()
+        .map(|w| w.path.display().to_string())
+        .collect();
+    let mut s = format!(
+        "ceiling {}; folders {}; T2 commands {}; harness {}",
+        cfg.max_tier,
+        folders.join(", "),
+        cfg.t2_allow.join(" | "),
+        cfg.harness_path.display(),
+    );
+    if !cfg.t2_run_code.is_empty() {
+        s.push_str(&format!(
+            "; RUNS CODE FROM THE FOLDER: {}",
+            cfg.t2_run_code.join(" | ")
+        ));
+    }
+    s
 }
 
 fn set(name: &str, ch: SetChange) -> anyhow::Result<()> {
@@ -462,24 +599,43 @@ fn set(name: &str, ch: SetChange) -> anyhow::Result<()> {
         anyhow::bail!("service.json was changed outside nubi-agent; run `set --reset-security`");
     }
     let home = dirs::home_dir().ok_or_else(|| anyhow::anyhow!("no home folder"))?;
-    let widened = apply_change(&mut cfg, &ch, &home)?;
+    let reset = if ch.reset_security {
+        let path_env = super::detect::login_path_blocking().unwrap_or_else(|| {
+            super::detect::absolute_only(&std::env::var("PATH").unwrap_or_default())
+        });
+        let harness_path = super::detect::which("claude", &path_env)
+            .ok_or_else(|| anyhow::anyhow!("Harness not found: install Claude Code"))?;
+        Some(ResetTo {
+            default_workdir: default_workdir(name)?,
+            harness_path,
+            path_env,
+        })
+    } else {
+        None
+    };
+    let widened = apply_change(&mut cfg, &ch, &home, reset)?;
     if widened {
         super::osauth::confirm(
             name,
             &format!(
-                "allow the nubi agent \"{name}\" to do more on this computer (ceiling {})",
-                cfg.max_tier
+                "allow the nubi agent \"{name}\" on this computer: {}",
+                describe_security(&cfg)
             ),
         )?;
     }
     secret.settings_hash = cfg.security_hash();
+    // The secret first, then the file naming where it went (durian M7): a
+    // backend that changed since install is recorded, never lost.
+    cfg.secret_backend = keychain::store(name, &secret)?;
     cfg.save()?;
-    keychain::store(name, &secret)?;
     print_json(&serde_json::json!({
         "ok": true,
         "max_tier": cfg.max_tier,
         "workdirs": cfg.workdirs,
         "t2_allow": cfg.t2_allow,
+        "t2_run_code": cfg.t2_run_code,
+        "secret": cfg.secret_backend.as_str(),
+        "note": "a running service picks this up on its next turn",
     }));
     Ok(())
 }
@@ -572,6 +728,64 @@ async fn load_secret(name: &str, backend: Backend) -> anyhow::Result<Secret> {
     }
 }
 
+/// This computer's clock minus the engine's, from the `Date` header of one
+/// request (1 s resolution). 0 when it cannot be read.
+async fn engine_skew_ms(url: &str) -> i64 {
+    let before = now_ms();
+    let Ok(resp) = reqwest::Client::new()
+        .get(format!("{}/health", url.trim_end_matches('/')))
+        .timeout(std::time::Duration::from_secs(10))
+        .send()
+        .await
+    else {
+        return 0;
+    };
+    let after = now_ms();
+    let Some(engine) = resp
+        .headers()
+        .get(reqwest::header::DATE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(parse_http_date_ms)
+    else {
+        return 0;
+    };
+    let local = (before + after) / 2;
+    let skew = local as i64 - engine as i64;
+    // Under 5 s is noise at 1 s resolution.
+    if skew.abs() < 5000 {
+        0
+    } else {
+        eprintln!("[nubi-agent] this computer's clock is {skew} ms off the engine's");
+        skew
+    }
+}
+
+/// `Tue, 29 Dec 2026 10:45:06 GMT` -> Unix ms.
+pub fn parse_http_date_ms(s: &str) -> Option<u64> {
+    let mut it = s.split_whitespace().skip(1);
+    let d: i64 = it.next()?.parse().ok()?;
+    let mon = it.next()?;
+    let y: i64 = it.next()?.parse().ok()?;
+    let mut hms = it.next()?.split(':').map(|x| x.parse::<i64>().ok());
+    let (h, mi, se) = (hms.next()??, hms.next()??, hms.next()??);
+    let m = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ]
+    .iter()
+    .position(|x| *x == mon)? as i64
+        + 1;
+    // Howard Hinnant's days_from_civil
+    let y2 = if m <= 2 { y - 1 } else { y };
+    let era = y2.div_euclid(400);
+    let yoe = y2 - era * 400;
+    let mp = (m + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    let secs = days * 86400 + h * 3600 + mi * 60 + se;
+    (secs >= 0).then(|| secs as u64 * 1000)
+}
+
 fn now_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -608,30 +822,183 @@ fn plugin_dir(name: &str, agent_id: &str) -> Option<PathBuf> {
     }
 }
 
+/// What `before_runtime` worked out for `service run`.
+struct PreRun {
+    /// service.json matched its keychain hash when PATH was chosen.
+    path_trusted: bool,
+}
+
+static PRE_RUN: std::sync::OnceLock<PreRun> = std::sync::OnceLock::new();
+
+/// `service run`, before any thread exists (durian L14): PATH for the
+/// harness and a private TMPDIR. PATH comes from service.json only when its
+/// hash checks out; otherwise from the login shell again, so a tampered
+/// `harness_path`/`path_env` is never used (durian M8).
+pub fn before_runtime(argv: &[std::ffi::OsString]) {
+    let args: Vec<String> = argv
+        .iter()
+        .map(|a| a.to_string_lossy().into_owned())
+        .collect();
+    if args.get(1).map(String::as_str) != Some("run") {
+        return;
+    }
+    let Some(name) = args
+        .windows(2)
+        .find(|w| w[0] == "--name")
+        .map(|w| w[1].clone())
+        .filter(|n| config::is_valid_name(n))
+    else {
+        return;
+    };
+    let Ok(cfg) = ServiceConfig::load(&name) else {
+        return;
+    };
+    let trusted = keychain::load(&name, cfg.secret_backend)
+        .is_ok_and(|s| s.settings_hash == cfg.security_hash());
+    let path = if trusted {
+        let mut path = cfg
+            .harness_path
+            .parent()
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        if !cfg.path_env.is_empty() {
+            path.push(if cfg!(windows) { ';' } else { ':' });
+            path.push_str(&cfg.path_env);
+        }
+        super::detect::absolute_only(&path)
+    } else {
+        super::detect::login_path_blocking().unwrap_or_else(|| "/usr/bin:/bin".into())
+    };
+    std::env::set_var("PATH", path);
+    // Our own temp files (the shared MCP config, per-run nonce configs)
+    // under the 0700 state root, not shared /tmp (durian M3).
+    if let Ok(tmp) = private_dir(&config::runtime_dir(&name)) {
+        std::env::set_var("TMPDIR", tmp);
+    }
+    let _ = PRE_RUN.set(PreRun {
+        path_trusted: trusted,
+    });
+}
+
+/// Create `dir` 0700 (and its parents) and check it is ours and private.
+pub fn private_dir(dir: &Path) -> anyhow::Result<PathBuf> {
+    let mut b = std::fs::DirBuilder::new();
+    b.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        b.mode(0o700);
+    }
+    b.create(dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let m = std::fs::symlink_metadata(dir)?;
+        // SAFETY: geteuid has no preconditions.
+        let me = unsafe { libc::geteuid() };
+        if !m.is_dir() || m.uid() != me {
+            anyhow::bail!("{} is not a folder of ours", dir.display());
+        }
+        if m.mode() & 0o077 != 0 {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+        }
+    }
+    Ok(dir.to_path_buf())
+}
+
+/// One `service run` per name (durian M5): an exclusive lock held for the
+/// life of the process. None = another one holds it.
+#[cfg(unix)]
+fn single_instance(name: &str) -> anyhow::Result<Option<std::fs::File>> {
+    use std::os::unix::io::AsRawFd;
+    let path = config::lock_path(name);
+    private_dir(path.parent().unwrap_or(Path::new(".")))?;
+    let f = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&path)?;
+    // SAFETY: flock on a descriptor we own.
+    let r = unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+    Ok((r == 0).then_some(f))
+}
+
+/// Windows (P3): an exclusive create of the lock file; a stale one from a
+/// crash is replaced once its pid is gone.
+#[cfg(not(unix))]
+fn single_instance(name: &str) -> anyhow::Result<Option<std::fs::File>> {
+    let path = config::lock_path(name);
+    std::fs::create_dir_all(path.parent().unwrap_or(Path::new(".")))?;
+    if running_pid(name).is_some() {
+        return Ok(None);
+    }
+    let _ = std::fs::remove_file(&path);
+    Ok(Some(
+        std::fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&path)?,
+    ))
+}
+
+/// Errors that a restart cannot fix: stop with a status instead of being
+/// restarted every 10 s (durian L10).
+fn is_permanent(e: &anyhow::Error) -> bool {
+    let s = e.to_string().to_ascii_lowercase();
+    [
+        "401",
+        "403",
+        "unauthorized",
+        "forbidden",
+        "revoked",
+        "another agent",
+        "harness not found",
+    ]
+    .iter()
+    .any(|k| s.contains(k))
+}
+
 async fn run(name: &str) -> anyhow::Result<()> {
     check_name(name)?;
-    let cfg = ServiceConfig::load(name)?;
-    // launchd and systemd start with almost no PATH (H3). Set first, before
-    // this process starts any thread of its own.
-    let mut path = cfg
-        .harness_path
-        .parent()
-        .map(|p| p.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    if !cfg.path_env.is_empty() {
-        path.push(if cfg!(windows) { ';' } else { ':' });
-        path.push_str(&cfg.path_env);
-    }
-    std::env::set_var("PATH", path);
     log_to_file(name);
+    let Some(_lock) = single_instance(name)? else {
+        eprintln!("[nubi-agent] {name} is already running here; this one exits");
+        return Ok(());
+    };
+    match run_locked(name).await {
+        Ok(()) => Ok(()),
+        Err(e) if is_permanent(&e) => {
+            eprintln!("[nubi-agent] stopped: {e} (fix it, then start the service again)");
+            write_stopped(name, &e.to_string());
+            // Exit 0: launchd (SuccessfulExit=false) and systemd
+            // (Restart=on-failure) leave it stopped.
+            Ok(())
+        }
+        Err(e) => Err(e),
+    }
+}
+
+fn stopped_path(name: &str) -> PathBuf {
+    config::agent_dir(name).join("stopped")
+}
+
+fn write_stopped(name: &str, why: &str) {
+    let _ = std::fs::write(stopped_path(name), why);
+}
+
+async fn run_locked(name: &str) -> anyhow::Result<()> {
+    let _ = std::fs::remove_file(stopped_path(name));
+    let cfg = ServiceConfig::load(name)?;
+    let path_trusted = PRE_RUN.get().is_some_and(|p| p.path_trusted);
     let secret = load_secret(name, cfg.secret_backend).await?;
-    let integrity_ok = secret.settings_hash == cfg.security_hash();
+    let integrity_ok = path_trusted && secret.settings_hash == cfg.security_hash();
     if !integrity_ok {
         eprintln!(
             "[nubi-agent] service.json does not match its keychain hash: running at Chat only"
         );
     }
-    if !cfg.harness_path.is_file() {
+    if integrity_ok && !cfg.harness_path.is_file() {
         anyhow::bail!(
             "Harness not found at {} (run detect again)",
             cfg.harness_path.display()
@@ -649,9 +1016,11 @@ async fn run(name: &str) -> anyhow::Result<()> {
     let now = now_ms();
     let last_alive = config::read_last_alive(name);
     let since = config::catch_up_since(last_alive, now);
-    config::write_last_alive(name, now);
+    // last-alive moves only once catch-up had its chance (durian L6): a
+    // crash right after start must not shrink the next start's window.
     let n2 = name.to_string();
     tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_secs(CATCH_UP_GRACE_SECS)).await;
         let mut t = tokio::time::interval(std::time::Duration::from_secs(60));
         loop {
             t.tick().await;
@@ -664,6 +1033,16 @@ async fn run(name: &str) -> anyhow::Result<()> {
         ..Default::default()
     }
     .state_dir();
+    // TMPDIR points under the state root (before_runtime); refuse a runs
+    // folder in shared /tmp or not ours (durian M3).
+    if !runs_dir.starts_with(config::state_root()) {
+        anyhow::bail!(
+            "run state would be outside {} ({}); start through `service run`",
+            config::state_root().display(),
+            runs_dir.display()
+        );
+    }
+    private_dir(&runs_dir)?;
     let attachments = dirs::home_dir().map(|h| {
         h.join(".nubi-agents")
             .join(&agent_id)
@@ -694,6 +1073,7 @@ async fn run(name: &str) -> anyhow::Result<()> {
         owner: Some(secret.owner.clone()),
         stale_after_ms: Some(STALE_AFTER_MS),
         offline_since_ms: last_alive,
+        clock_skew_ms: engine_skew_ms(&secret.url).await,
         answer_since_ms: Some(since),
         answer_since_all_rooms: false,
         skip_permissions: false,
@@ -705,9 +1085,37 @@ async fn run(name: &str) -> anyhow::Result<()> {
         ..Default::default()
     };
     let mut agent = crate::Agent::connect(nubi, config).await;
-    tokio::select! {
+    let r = tokio::select! {
         r = agent.run() => r,
-        _ = tokio::signal::ctrl_c() => Ok(()),
+        _ = stop_signal() => Ok(()),
+    };
+    // Every harness run ends with the service (durian M6): launchd does not
+    // kill the runs' own process groups.
+    crate::harness::kill_all_runs();
+    let _ = std::fs::remove_file(pid_path(name));
+    r
+}
+
+/// Ctrl-C or SIGTERM (launchctl bootout, systemctl stop, uninstall).
+async fn stop_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        match signal(SignalKind::terminate()) {
+            Ok(mut term) => {
+                tokio::select! {
+                    _ = term.recv() => {}
+                    _ = tokio::signal::ctrl_c() => {}
+                }
+            }
+            Err(_) => {
+                let _ = tokio::signal::ctrl_c().await;
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
     }
 }
 
@@ -806,7 +1214,11 @@ pub mod autostart {
     }
 
     fn run_cmd(cmd: &str, args: &[&str]) -> anyhow::Result<()> {
-        let out = std::process::Command::new(cmd).args(args).output()?;
+        let out = super::super::proc::output_timeout(
+            std::process::Command::new(cmd).args(args),
+            None,
+            super::super::proc::HELPER_TIMEOUT,
+        )?;
         if !out.status.success() {
             anyhow::bail!(
                 "{cmd} {}: {}",
@@ -854,11 +1266,13 @@ pub mod autostart {
             let uid = std::env::var("UID")
                 .ok()
                 .or_else(|| {
-                    std::process::Command::new("id")
-                        .arg("-u")
-                        .output()
-                        .ok()
-                        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+                    super::super::proc::output_timeout(
+                        std::process::Command::new("id").arg("-u"),
+                        None,
+                        super::super::proc::HELPER_TIMEOUT,
+                    )
+                    .ok()
+                    .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
                 })
                 .unwrap_or_default();
             let domain = format!("gui/{uid}");
@@ -873,6 +1287,11 @@ pub mod autostart {
             let args = schtasks_args(&cfg.name, &exe);
             let a: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
             run_cmd("schtasks", &a)?;
+            // Start it now, not only at the next logon (durian L13).
+            let _ = run_cmd(
+                "schtasks",
+                &["/Run", "/TN", &format!("nubi-agent-{}", cfg.name)],
+            );
             return Ok("task_scheduler".into());
         }
         let unit = unit_path(&cfg.name).ok_or_else(|| anyhow::anyhow!("no config dir"))?;
@@ -880,7 +1299,10 @@ pub mod autostart {
         std::fs::write(&unit, systemd_unit(&cfg.name, &exe, &cfg.path_env))?;
         let unit_name = format!("nubi-agent-{}.service", cfg.name);
         if run_cmd("systemctl", &["--user", "daemon-reload"]).is_ok()
-            && run_cmd("systemctl", &["--user", "enable", "--now", &unit_name]).is_ok()
+            && run_cmd("systemctl", &["--user", "enable", &unit_name]).is_ok()
+            // restart, not start: a unit already running keeps its old
+            // process otherwise (durian L9)
+            && run_cmd("systemctl", &["--user", "restart", &unit_name]).is_ok()
         {
             return Ok("systemd".into());
         }
@@ -895,12 +1317,14 @@ pub mod autostart {
     pub fn unregister(name: &str) -> bool {
         let mut any = false;
         if let Some(p) = plist_path(name).filter(|p| p.exists()) {
-            let uid = std::process::Command::new("id")
-                .arg("-u")
-                .output()
-                .ok()
-                .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-                .unwrap_or_default();
+            let uid = super::super::proc::output_timeout(
+                std::process::Command::new("id").arg("-u"),
+                None,
+                super::super::proc::HELPER_TIMEOUT,
+            )
+            .ok()
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+            .unwrap_or_default();
             let _ = run_cmd(
                 "launchctl",
                 &["bootout", &format!("gui/{uid}/{}", label(name))],
@@ -970,6 +1394,15 @@ mod tests {
     }
 
     #[test]
+    fn http_dates_parse() {
+        assert_eq!(
+            parse_http_date_ms("Tue, 29 Dec 2026 10:45:00 GMT"),
+            Some(1_798_541_100_000)
+        );
+        assert_eq!(parse_http_date_ms("garbage"), None);
+    }
+
+    #[test]
     fn utc_labels() {
         assert_eq!(utc_label(0), "1970-01-01 00:00 UTC");
         assert_eq!(utc_label(1_798_541_106_000), "2026-12-29 10:45 UTC");
@@ -1006,6 +1439,7 @@ mod tests {
                 path: home.join("d"),
             }],
             t2_allow: DEFAULT_T2_ALLOW.iter().map(|s| s.to_string()).collect(),
+            t2_run_code: vec![],
             secret_backend: Backend::File,
         }
     }
@@ -1018,6 +1452,8 @@ mod tests {
             remove_workdir: None,
             t2_allow: vec![],
             t2_default: false,
+            t2_run_code: vec![],
+            t2_run_code_clear: false,
             reset_security: false,
         }
     }
@@ -1033,7 +1469,8 @@ mod tests {
                 max_tier: Some("T2".into()),
                 ..none()
             },
-            &home
+            &home,
+            None
         )
         .unwrap());
         assert!(!apply_change(
@@ -1042,7 +1479,8 @@ mod tests {
                 max_tier: Some("T1".into()),
                 ..none()
             },
-            &home
+            &home,
+            None
         )
         .unwrap());
         assert!(apply_change(
@@ -1052,7 +1490,8 @@ mod tests {
                 label: Some("p".into()),
                 ..none()
             },
-            &home
+            &home,
+            None
         )
         .unwrap());
         assert!(apply_change(
@@ -1062,7 +1501,8 @@ mod tests {
                 label: Some("p".into()),
                 ..none()
             },
-            &home
+            &home,
+            None
         )
         .is_err());
         assert!(apply_change(
@@ -1071,7 +1511,28 @@ mod tests {
                 t2_allow: vec!["curl:*".into()],
                 ..none()
             },
-            &home
+            &home,
+            None
+        )
+        .is_err());
+        assert!(apply_change(
+            &mut c,
+            &SetChange {
+                t2_allow: vec!["git diff --output=/tmp/x".into()],
+                ..none()
+            },
+            &home,
+            None
+        )
+        .is_err());
+        assert!(apply_change(
+            &mut c,
+            &SetChange {
+                t2_run_code: vec!["npm test:*".into()],
+                ..none()
+            },
+            &home,
+            None
         )
         .unwrap());
         assert!(apply_change(
@@ -1080,7 +1541,8 @@ mod tests {
                 t2_allow: vec!["*".into()],
                 ..none()
             },
-            &home
+            &home,
+            None
         )
         .is_err());
         assert!(apply_change(
@@ -1089,9 +1551,58 @@ mod tests {
                 max_tier: Some("Chat".into()),
                 ..none()
             },
-            &home
+            &home,
+            None
         )
         .is_err());
+    }
+
+    #[test]
+    fn reset_security_rebuilds_every_field_from_scratch() {
+        let home = std::env::temp_dir().join(format!("nubi-reset-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(home.join("d")).unwrap();
+        let mut c = cfg(&home);
+        // what a tampered file might hold
+        c.max_tier = Tier::T3;
+        c.workdirs.push(Workdir {
+            id: "evil".into(),
+            label: "e".into(),
+            path: "/".into(),
+        });
+        c.t2_allow = vec!["curl x".into()];
+        c.t2_run_code = vec!["sh evil.sh".into()];
+        c.harness_path = "/tmp/evil/claude".into();
+        c.path_env = ".:/tmp/evil".into();
+        let wd = Workdir {
+            id: "default".into(),
+            label: "d".into(),
+            path: home.join("d"),
+        };
+        let widened = apply_change(
+            &mut c,
+            &SetChange {
+                reset_security: true,
+                ..none()
+            },
+            &home,
+            Some(ResetTo {
+                default_workdir: wd.clone(),
+                harness_path: "/usr/bin/claude".into(),
+                path_env: "/usr/bin".into(),
+            }),
+        )
+        .unwrap();
+        assert!(widened, "signing a new hash asks first");
+        assert_eq!(c.max_tier, Tier::T0);
+        assert_eq!(c.workdirs, vec![wd]);
+        assert!(c.t2_run_code.is_empty());
+        assert_eq!(c.harness_path, PathBuf::from("/usr/bin/claude"));
+        assert_eq!(c.path_env, "/usr/bin");
+        let d = describe_security(&c);
+        assert!(
+            d.contains("ceiling T0") && d.contains("/usr/bin/claude"),
+            "{d}"
+        );
     }
 
     #[test]

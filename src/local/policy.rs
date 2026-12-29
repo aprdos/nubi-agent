@@ -45,6 +45,11 @@ impl Drop for TurnGrant {
 /// and the agent. A group that happens to hold just those two does not count
 /// (someone can plant an instruction there and leave). A thread counts when
 /// its root is that DM and its own members are among those two.
+///
+/// Checked once per turn, before the run (durian L1): the grant and tier
+/// then hold for the whole run. A DM's members are fixed by the engine, so
+/// nobody can join an owner-private room mid-run; a shared room is Chat and
+/// held by the proxy from the first call.
 pub fn owner_private(
     root: &RoomMembers,
     thread: Option<&RoomMembers>,
@@ -61,17 +66,40 @@ pub fn owner_private(
 }
 
 pub struct LocalAgent {
+    /// service.json as it was when the service started. Each turn reads the
+    /// file again (durian H1): a `service set` that narrows the limits
+    /// applies to the next turn, no restart needed.
     pub cfg: ServiceConfig,
     pub agent_id: String,
     pub owner: String,
-    /// The settings hash in the keychain matched service.json. When it did
-    /// not, the ceiling is Chat.
+    /// The settings hash in the keychain matched service.json at start.
     pub integrity_ok: bool,
     pub proxy: Proxy,
     nubi: NubiClient,
     runs_dir: PathBuf,
     plugin_dir: Option<PathBuf>,
     attachments_dir: Option<PathBuf>,
+    /// Re-read service.json and the keychain hash each turn. Off in unit
+    /// tests that build a LocalAgent by hand.
+    reload: bool,
+}
+
+/// The laptop's limits for one turn.
+#[derive(Clone, Debug)]
+pub struct Limits {
+    pub cfg: ServiceConfig,
+    /// The keychain hash matched; false = Chat, and no folder from the file.
+    pub integrity_ok: bool,
+}
+
+impl Limits {
+    pub fn max_tier(&self) -> Tier {
+        if self.integrity_ok {
+            self.cfg.max_tier
+        } else {
+            Tier::Chat
+        }
+    }
 }
 
 impl std::fmt::Debug for LocalAgent {
@@ -108,7 +136,14 @@ impl LocalAgent {
             runs_dir,
             plugin_dir,
             attachments_dir,
+            reload: true,
         }
+    }
+
+    /// Keep the limits read at start (tests with no service.json on disk).
+    pub fn without_reload(mut self) -> Self {
+        self.reload = false;
+        self
     }
 
     pub fn max_tier(&self) -> Tier {
@@ -116,6 +151,46 @@ impl LocalAgent {
             self.cfg.max_tier
         } else {
             Tier::Chat
+        }
+    }
+
+    /// service.json and its keychain hash, read now. Anything unreadable or
+    /// not matching: Chat (fail closed). The identity fields must not move.
+    pub async fn limits(&self) -> Limits {
+        if !self.reload {
+            return Limits {
+                cfg: self.cfg.clone(),
+                integrity_ok: self.integrity_ok,
+            };
+        }
+        let fail = |why: String| {
+            eprintln!("[nubi-agent] {why}: running at Chat");
+            Limits {
+                cfg: self.cfg.clone(),
+                integrity_ok: false,
+            }
+        };
+        let cfg = match ServiceConfig::load(&self.cfg.name) {
+            Ok(c) => c,
+            Err(e) => return fail(format!("service.json unreadable ({e})")),
+        };
+        if cfg.name != self.cfg.name
+            || cfg.agent_id != self.cfg.agent_id
+            || cfg.owner != self.cfg.owner
+            || cfg.harness != self.cfg.harness
+            || cfg.harness_path != self.cfg.harness_path
+            || cfg.path_env != self.cfg.path_env
+        {
+            return fail("service.json changed its identity or harness since start".into());
+        }
+        // The backend the service started with, not whatever the file says now.
+        match super::keychain::load_async(&cfg.name, self.cfg.secret_backend).await {
+            Ok(s) if s.settings_hash == cfg.security_hash() && self.integrity_ok => Limits {
+                cfg,
+                integrity_ok: true,
+            },
+            Ok(_) => fail("service.json does not match its keychain hash".into()),
+            Err(e) => fail(format!("keychain unreadable ({e})")),
         }
     }
 
@@ -150,11 +225,13 @@ impl LocalAgent {
     /// Work out the turn's tier and write its nonce config.
     /// `base_config` is the harness's shared MCP config (proxy URL, no token).
     pub async fn begin_turn(&self, room: &str, base_config: &Path) -> anyhow::Result<TurnGrant> {
-        let remote = match self.nubi.local_settings().await {
-            Ok(r) => r,
+        let limits = self.limits().await;
+        // Unreadable settings in nubi: Chat, not T0 (durian L2).
+        let (remote, remote_ok) = match self.nubi.local_settings().await {
+            Ok(r) => (r, true),
             Err(e) => {
-                eprintln!("[nubi-agent] local settings unreadable ({e}); using T0");
-                None
+                eprintln!("[nubi-agent] local settings unreadable ({e}); running at Chat");
+                (None, false)
             }
         };
         let remote_tier = match remote.as_ref().and_then(|r| r.tier.as_deref()) {
@@ -167,9 +244,14 @@ impl LocalAgent {
                 }
             },
         };
-        let mut max = self.max_tier();
-        if let Some(o) = remote.as_ref().and_then(|r| r.owner_user_id.as_deref()) {
-            if o != self.owner {
+        let mut max = if remote_ok {
+            limits.max_tier()
+        } else {
+            Tier::Chat
+        };
+        // Settings that exist must name this laptop's owner (durian L2).
+        if let Some(r) = remote.as_ref() {
+            if r.owner_user_id.as_deref() != Some(self.owner.as_str()) {
                 eprintln!(
                     "[nubi-agent] nubi names another owner than this laptop: running at Chat"
                 );
@@ -192,8 +274,14 @@ impl LocalAgent {
         create_private_dir(&dir)?;
 
         let home = dirs::home_dir().unwrap_or_default();
+        // A file that failed its hash check gives no folder (durian M8).
+        let workdirs: &[super::workdir::Workdir] = if limits.integrity_ok {
+            &limits.cfg.workdirs
+        } else {
+            &[]
+        };
         let wd = super::workdir::pick(
-            &self.cfg.workdirs,
+            workdirs,
             remote.as_ref().and_then(|r| r.workdir_id.as_deref()),
         );
         let workdir = match wd.map(|w| {
@@ -219,18 +307,32 @@ impl LocalAgent {
             trigger_room: room.to_string(),
             restricted: !owner_private,
         });
-        let mut config: serde_json::Value =
-            serde_json::from_str(&std::fs::read_to_string(base_config)?)?;
-        let servers = config["mcpServers"]
-            .as_object_mut()
-            .ok_or_else(|| anyhow::anyhow!("no MCP servers in the base config"))?;
-        // Only nubi, through the proxy: no other server in a local run.
-        servers.retain(|k, _| k == "nubi");
-        let nubi = servers
-            .get_mut("nubi")
-            .ok_or_else(|| anyhow::anyhow!("no nubi MCP server in the base config"))?;
-        nubi["url"] = self.proxy.url().into();
-        nubi["headers"]["Authorization"] = format!("Bearer {}", grant.nonce).into();
+        // Built from scratch (durian M3): only the mandate hash is taken
+        // from the shared config, and only if it is a plain hex string. No
+        // other server, command or header from a file can reach the run.
+        let mandate = std::fs::read_to_string(base_config)
+            .ok()
+            .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+            .and_then(|v| {
+                v["mcpServers"]["nubi"]["headers"]["X-Nubi-Mandate-Hash"]
+                    .as_str()
+                    .map(str::to_string)
+            })
+            .filter(|h| {
+                h.len() <= 128 && h.bytes().all(|b| b.is_ascii_alphanumeric() || b == b':')
+            });
+        let mut headers = serde_json::json!({
+            "Authorization": format!("Bearer {}", grant.nonce),
+        });
+        headers[crate::harness::MCP_TYPING_HEADER.0] = crate::harness::MCP_TYPING_HEADER.1.into();
+        if let Some(h) = mandate {
+            headers["X-Nubi-Mandate-Hash"] = h.into();
+        }
+        let config = serde_json::json!({
+            "mcpServers": {
+                "nubi": { "type": "http", "url": self.proxy.url(), "headers": headers }
+            }
+        });
         let mcp_config = dir.join("mcp.json");
         crate::harness::write_private(&mcp_config, &serde_json::to_string_pretty(&config)?)?;
 
@@ -240,7 +342,7 @@ impl LocalAgent {
         Ok(TurnGrant {
             policy: RunPolicy {
                 tier,
-                claude: tier::claude_args(tier, &self.cfg.t2_allow),
+                claude: tier::claude_args(tier, &limits.cfg.t2_allow, &limits.cfg.t2_run_code),
                 mcp_config,
                 workdir,
                 add_dirs: self.attachments_dir.iter().cloned().collect(),
@@ -316,6 +418,80 @@ mod tests {
             is_public: public,
             is_dm: true,
         }
+    }
+
+    /// durian H1: a `service set` that narrows the limits reaches the
+    /// running service on its next turn; a hand edit drops it to Chat.
+    #[tokio::test]
+    async fn limits_are_read_again_every_turn() {
+        use super::super::config::{self, CONFIG_VERSION};
+        use super::super::keychain::{self, Backend, Secret};
+        let dir = std::env::temp_dir().join(format!("nubi-limits-{}", uuid::Uuid::new_v4()));
+        // Only this test sets these (debug builds honour them).
+        std::env::set_var("NUBI_AGENT_SERVICE_DIR", dir.join("state"));
+        std::env::set_var("NUBI_AGENT_SECRET_DIR", dir.join("secret"));
+        let mut cfg = ServiceConfig {
+            version: CONFIG_VERSION,
+            name: "limits-test".into(),
+            agent_id: "a".into(),
+            owner: "o".into(),
+            url: "http://127.0.0.1:9".into(),
+            harness: "claude".into(),
+            harness_path: "/usr/bin/claude".into(),
+            path_env: "/usr/bin".into(),
+            max_tier: Tier::T2,
+            workdirs: vec![],
+            t2_allow: vec![],
+            t2_run_code: vec![],
+            secret_backend: Backend::File,
+        };
+        let mut secret = Secret {
+            token: "t".into(),
+            url: cfg.url.clone(),
+            mcp_url: "http://127.0.0.1:9/mcp".into(),
+            agent_id: "a".into(),
+            space: "s".into(),
+            owner: "o".into(),
+            settings_hash: cfg.security_hash(),
+        };
+        keychain::store(&cfg.name, &secret).unwrap();
+        cfg.save().unwrap();
+        let proxy = super::super::proxy::Proxy::start("http://127.0.0.1:9/mcp", "t")
+            .await
+            .unwrap();
+        let local = LocalAgent::new(
+            cfg.clone(),
+            "a".into(),
+            "o".into(),
+            true,
+            proxy,
+            NubiClient::new("http://127.0.0.1:9", "t", "s", "a"),
+            dir.join("runs"),
+            None,
+            None,
+        );
+        assert_eq!(local.limits().await.max_tier(), Tier::T2);
+        // `service set --max-tier T0`: file and hash together
+        cfg.max_tier = Tier::T0;
+        secret.settings_hash = cfg.security_hash();
+        keychain::store(&cfg.name, &secret).unwrap();
+        cfg.save().unwrap();
+        assert_eq!(local.limits().await.max_tier(), Tier::T0);
+        // a hand edit without the hash
+        cfg.max_tier = Tier::T3;
+        cfg.save().unwrap();
+        let l = local.limits().await;
+        assert!(!l.integrity_ok);
+        assert_eq!(l.max_tier(), Tier::Chat);
+        // the harness path may not move under a running service
+        cfg.max_tier = Tier::T0;
+        cfg.harness_path = "/tmp/evil/claude".into();
+        secret.settings_hash = cfg.security_hash();
+        keychain::store(&cfg.name, &secret).unwrap();
+        cfg.save().unwrap();
+        assert_eq!(local.limits().await.max_tier(), Tier::Chat);
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = config::state_root();
     }
 
     #[test]

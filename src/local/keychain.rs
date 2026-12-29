@@ -59,8 +59,14 @@ impl Backend {
     }
 }
 
+/// Tests only (durian L12): a release build never honours the override,
+/// so nothing outside can push the token into a plaintext file.
 fn forced_dir() -> Option<PathBuf> {
-    std::env::var_os("NUBI_AGENT_SECRET_DIR").map(PathBuf::from)
+    if cfg!(debug_assertions) {
+        std::env::var_os("NUBI_AGENT_SECRET_DIR").map(PathBuf::from)
+    } else {
+        None
+    }
 }
 
 /// The fallback file for agent `name`.
@@ -139,18 +145,21 @@ pub fn delete(name: &str) {
     }
     #[cfg(target_os = "linux")]
     {
-        let _ = std::process::Command::new("secret-tool")
-            .args(["clear", "service", SERVICE, "account", name])
-            .output();
+        let _ = super::proc::output_timeout(
+            std::process::Command::new("secret-tool")
+                .args(["clear", "service", SERVICE, "account", name]),
+            None,
+            super::proc::HELPER_TIMEOUT,
+        );
     }
 }
 
 #[cfg(target_os = "linux")]
 fn secret_tool_store(name: &str, json: &str) -> anyhow::Result<()> {
-    use std::io::Write;
-    use std::process::{Command, Stdio};
-    let mut child = Command::new("secret-tool")
-        .args([
+    // A keyring still locked at login must not hang install or the service
+    // (durian M4): killed after a deadline, the caller's retry takes over.
+    let out = super::proc::output_timeout(
+        std::process::Command::new("secret-tool").args([
             "store",
             "--label",
             &format!("nubi agent {name}"),
@@ -158,17 +167,10 @@ fn secret_tool_store(name: &str, json: &str) -> anyhow::Result<()> {
             SERVICE,
             "account",
             name,
-        ])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()?;
-    child
-        .stdin
-        .take()
-        .ok_or_else(|| anyhow::anyhow!("no stdin"))?
-        .write_all(json.as_bytes())?;
-    let out = child.wait_with_output()?;
+        ]),
+        Some(json.as_bytes()),
+        super::proc::HELPER_TIMEOUT,
+    )?;
     if !out.status.success() {
         anyhow::bail!(
             "secret-tool store failed: {}",
@@ -180,13 +182,31 @@ fn secret_tool_store(name: &str, json: &str) -> anyhow::Result<()> {
 
 #[cfg(target_os = "linux")]
 fn secret_tool_lookup(name: &str) -> anyhow::Result<String> {
-    let out = std::process::Command::new("secret-tool")
-        .args(["lookup", "service", SERVICE, "account", name])
-        .output()?;
+    let out = super::proc::output_timeout(
+        std::process::Command::new("secret-tool")
+            .args(["lookup", "service", SERVICE, "account", name]),
+        None,
+        super::proc::HELPER_TIMEOUT,
+    )?;
     if !out.status.success() || out.stdout.is_empty() {
         anyhow::bail!("Secret Service has no item for {name} (locked or missing)");
     }
     Ok(String::from_utf8(out.stdout)?)
+}
+
+/// [`load`] off the async workers, with a deadline.
+pub async fn load_async(name: &str, backend: Backend) -> anyhow::Result<Secret> {
+    let n = name.to_string();
+    match tokio::time::timeout(
+        super::proc::HELPER_TIMEOUT + std::time::Duration::from_secs(2),
+        tokio::task::spawn_blocking(move || load(&n, backend)),
+    )
+    .await
+    {
+        Ok(Ok(r)) => r,
+        Ok(Err(e)) => anyhow::bail!("keychain read failed: {e}"),
+        Err(_) => anyhow::bail!("keychain read timed out"),
+    }
 }
 
 /// Whether a generic-password item for `service` exists, without reading

@@ -440,8 +440,21 @@ fn check_mcp_room_scope(args: &Args) -> Result<(), String> {
     Ok(())
 }
 
-#[tokio::main]
-async fn main() -> anyhow::Result<()> {
+fn main() -> anyhow::Result<()> {
+    // `service run` sets PATH and TMPDIR while this process is still single
+    // threaded (K-LOCALAGENT durian L14): set_var with other threads running
+    // is unsound.
+    let argv: Vec<std::ffi::OsString> = std::env::args_os().collect();
+    if argv.get(1).is_some_and(|a| a == "service") {
+        nubi_agent::local::service::before_runtime(&argv[1..]);
+    }
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?
+        .block_on(async_main())
+}
+
+async fn async_main() -> anyhow::Result<()> {
     nubi_agent::hardening::deny_same_user_inspection();
     let argv: Vec<std::ffi::OsString> = std::env::args_os().collect();
     if argv.get(1).is_some_and(|a| a == "hook") {
@@ -552,6 +565,7 @@ async fn main() -> anyhow::Result<()> {
         owner: None,
         stale_after_ms: None,
         offline_since_ms: None,
+        clock_skew_ms: 0,
         local: None,
     };
 

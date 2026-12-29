@@ -7,6 +7,7 @@ pub mod detect;
 pub mod keychain;
 pub mod osauth;
 pub mod policy;
+pub mod proc;
 pub mod proxy;
 pub mod service;
 pub mod tier;
