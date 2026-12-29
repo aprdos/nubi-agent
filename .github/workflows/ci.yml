@@ -201,3 +201,27 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: cargo build --workspace
+
+  # K-LOCALAGENT P1: the local agent runs on people's laptops, so the
+  # macOS (keychain, LocalAuthentication, launchd) and Windows (P3) code
+  # must build there too, and pass its tests on macOS. GitHub-hosted only: no self-hosted
+  # macOS/Windows runner exists.
+  test-desktop-os:
+    name: Test (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+      # Windows tests come with P3 (many existing tests spawn `sh`)
+      - if: runner.os == 'macOS'
+        run: cargo test --workspace
