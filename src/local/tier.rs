@@ -273,12 +273,19 @@ pub fn claude_args(
     // turn (round 3 M2).
     out.env
         .push(("CLAUDE_CODE_DISABLE_AUTO_MEMORY".into(), "1".into()));
+    // No hooks at any tier (round 3 L3): `--restricted` still runs a
+    // plugin's own `hooks/hooks.json` (headless probe), this does not.
+    out.args.push("--settings".into());
+    out.args.push(NO_HOOKS.into());
     if tier == Tier::Chat {
         out.env
             .push(("CLAUDE_CODE_DISABLE_CLAUDE_MDS".into(), "1".into()));
     }
     out
 }
+
+/// The only settings a local run gets on the command line.
+pub const NO_HOOKS: &str = r#"{"disableAllHooks":true}"#;
 
 /// Goes into one comma-separated flag: a comma or a paren would split or
 /// close the rule; control characters never belong.
@@ -371,7 +378,13 @@ mod tests {
         let t3 = claude_args(Tier::T3, &allow(), &[], repo());
         assert_eq!(
             t3.args,
-            ["--dangerously-skip-permissions", "--setting-sources", ""]
+            [
+                "--dangerously-skip-permissions",
+                "--setting-sources",
+                "",
+                "--settings",
+                NO_HOOKS
+            ]
         );
     }
 

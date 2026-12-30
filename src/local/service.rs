@@ -946,6 +946,21 @@ fn plugin_dir(name: &str, agent_id: &str) -> Option<PathBuf> {
     std::fs::create_dir_all(&skills).ok()?;
     let dir = config::agent_dir(name).join("plugin");
     std::fs::create_dir_all(dir.join(".claude-plugin")).ok()?;
+    // Only what is written here: a `hooks/` or `.mcp.json` that got into
+    // the plugin root would load with it (round 3 L3).
+    for (folder, keep) in [
+        (dir.clone(), [".claude-plugin", "skills"]),
+        (dir.join(".claude-plugin"), ["plugin.json", "plugin.json"]),
+    ] {
+        if let Ok(entries) = std::fs::read_dir(&folder) {
+            for e in entries.flatten() {
+                if !keep.iter().any(|k| e.file_name() == *k) {
+                    let p = e.path();
+                    let _ = std::fs::remove_dir_all(&p).or_else(|_| std::fs::remove_file(&p));
+                }
+            }
+        }
+    }
     std::fs::write(
         dir.join(".claude-plugin").join("plugin.json"),
         r#"{"name":"nubi-agent","description":"Skills from this agent's nubi mandate"}"#,
