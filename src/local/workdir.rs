@@ -43,8 +43,39 @@ const SECRET_DIRS: &[&str] = &[
     ".docker",
     "Library/Keychains",
     "Library/Application Support",
+    // Started at login or on PATH: a file written there runs later as the
+    // owner (round 3 L4).
+    "Library/LaunchAgents",
+    ".local/share",
+    ".local/bin",
     ".local/state/nubi",
 ];
+
+/// Files the login shell and git read at start. When one is a symlink into
+/// a dotfiles repo, that repo's folder is off limits too (round 3 L4).
+const SOURCED_DOTFILES: &[&str] = &[
+    ".zshrc",
+    ".zshenv",
+    ".zprofile",
+    ".zlogin",
+    ".bashrc",
+    ".bash_profile",
+    ".bash_login",
+    ".profile",
+    ".gitconfig",
+];
+
+/// The folders that sourced dotfiles link into (not the home folder).
+fn dotfile_repos(home: &Path) -> Vec<PathBuf> {
+    SOURCED_DOTFILES
+        .iter()
+        .map(|f| home.join(f))
+        .filter(|p| std::fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_symlink()))
+        .filter_map(|p| std::fs::canonicalize(p).ok())
+        .filter_map(|t| t.parent().map(Path::to_path_buf))
+        .filter(|d| !under(home, d))
+        .collect()
+}
 
 /// A path as compared here: Windows' verbatim `\\?\` prefix dropped, and
 /// lowercase where the file system usually ignores case (macOS, Windows),
@@ -91,6 +122,7 @@ pub fn validate(path: &Path, home: &Path, extra_forbidden: &[PathBuf]) -> Result
         }
     }
     let mut forbidden: Vec<PathBuf> = SECRET_DIRS.iter().map(|d| home.join(d)).collect();
+    forbidden.extend(dotfile_repos(&home));
     forbidden.extend(extra_forbidden.iter().cloned());
     for f in forbidden {
         let f = std::fs::canonicalize(&f).unwrap_or(f);
@@ -150,6 +182,30 @@ mod tests {
         assert!(validate(&home.join("innocent"), &home, &[]).is_err());
         std::os::unix::fs::symlink(&home, home.join("loop")).ok();
         assert!(validate(&home.join("loop"), &home, &[]).is_err());
+    }
+
+    #[test]
+    fn login_and_dotfile_folders_are_refused() {
+        let home = tmp();
+        for d in [
+            "Library/LaunchAgents",
+            ".local/share/x",
+            ".local/bin",
+            "dotfiles",
+            "proj",
+        ] {
+            std::fs::create_dir_all(home.join(d)).unwrap();
+        }
+        assert!(validate(&home.join("Library/LaunchAgents"), &home, &[]).is_err());
+        assert!(validate(&home.join(".local/share/x"), &home, &[]).is_err());
+        assert!(validate(&home.join(".local/bin"), &home, &[]).is_err());
+        #[cfg(unix)]
+        {
+            std::fs::write(home.join("dotfiles/zshrc"), "").unwrap();
+            std::os::unix::fs::symlink(home.join("dotfiles/zshrc"), home.join(".zshrc")).unwrap();
+            assert!(validate(&home.join("dotfiles"), &home, &[]).is_err());
+        }
+        assert!(validate(&home.join("proj"), &home, &[]).is_ok());
     }
 
     #[test]

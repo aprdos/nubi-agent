@@ -2,7 +2,7 @@
 //! launchctl, schtasks, the login shell): never without a deadline, and on
 //! Windows never with a console window (durian M4, L13).
 
-use std::io::Write;
+use std::io::{Read, Write};
 use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
@@ -30,8 +30,10 @@ pub fn no_window_async(cmd: &mut tokio::process::Command) -> &mut tokio::process
     cmd
 }
 
-/// Run `cmd` with `input` on stdin; killed after `timeout`. Output is small
-/// (a secret, a PATH), so reading it after exit cannot fill a pipe first.
+/// Run `cmd` with `input` on stdin; killed after `timeout`, the deadline
+/// covering the output too: a helper (a login shell's profile) that leaves
+/// a background process holding stdout open does not hang the caller
+/// (round 3 L5). The child leads its own process group, killed whole.
 pub fn output_timeout(
     cmd: &mut Command,
     input: Option<&[u8]>,
@@ -45,24 +47,77 @@ pub fn output_timeout(
         })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
     let mut child = cmd.spawn()?;
+    let kill = |child: &mut std::process::Child| {
+        #[cfg(unix)]
+        // SAFETY: killpg takes plain integers.
+        unsafe {
+            libc::killpg(child.id() as libc::pid_t, libc::SIGKILL);
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+    };
     if let Some(input) = input {
         if let Some(mut stdin) = child.stdin.take() {
             stdin.write_all(input)?;
         }
     }
+    // Each pipe read on its own thread; the result waits with a deadline.
+    let reader = |pipe: Option<Box<dyn Read + Send>>| {
+        let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            if let Some(mut p) = pipe {
+                let _ = p.read_to_end(&mut buf);
+            }
+            let _ = tx.send(buf);
+        });
+        rx
+    };
+    let out_rx = reader(
+        child
+            .stdout
+            .take()
+            .map(|p| Box::new(p) as Box<dyn Read + Send>),
+    );
+    let err_rx = reader(
+        child
+            .stderr
+            .take()
+            .map(|p| Box::new(p) as Box<dyn Read + Send>),
+    );
     let start = Instant::now();
-    loop {
-        if child.try_wait()?.is_some() {
-            return Ok(child.wait_with_output()?);
+    let status = loop {
+        if let Some(st) = child.try_wait()? {
+            break st;
         }
         if start.elapsed() >= timeout {
-            let _ = child.kill();
-            let _ = child.wait();
+            kill(&mut child);
             anyhow::bail!("timed out after {}s", timeout.as_secs());
         }
         std::thread::sleep(Duration::from_millis(25));
-    }
+    };
+    let left = |start: Instant| timeout.saturating_sub(start.elapsed());
+    let (Ok(stdout), Ok(stderr)) = (
+        out_rx.recv_timeout(left(start)),
+        err_rx.recv_timeout(left(start)),
+    ) else {
+        kill(&mut child);
+        anyhow::bail!(
+            "output still open after {}s (a process it started holds it)",
+            timeout.as_secs()
+        );
+    };
+    Ok(Output {
+        status,
+        stdout,
+        stderr,
+    })
 }
 
 #[cfg(all(test, unix))]
@@ -79,6 +134,18 @@ mod tests {
         );
         assert!(r.is_err());
         assert!(t.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn a_background_process_holding_stdout_does_not_hang_it() {
+        let t = Instant::now();
+        let r = output_timeout(
+            Command::new("sh").args(["-c", "sleep 5 & echo hi"]),
+            None,
+            Duration::from_millis(500),
+        );
+        assert!(r.is_err());
+        assert!(t.elapsed() < Duration::from_secs(3));
     }
 
     #[test]
