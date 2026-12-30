@@ -453,10 +453,15 @@ static LIVE_GROUPS: std::sync::Mutex<Vec<u32>> = std::sync::Mutex::new(Vec::new(
 /// killed at once instead of outliving it (K-LOCALAGENT round 3 L9).
 static STOPPING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// Kill every run still going (service stop). Unix only. On Linux the
-/// service is a child subreaper, so a process that left its run's group
-/// (`setsid`) was handed to us and is killed here too; on macOS such a
-/// process is out of reach (stated in the PR).
+/// Kill every run still going (service stop). Unix only.
+///
+/// Linux: the service is a child subreaper, so a process that left its
+/// run's group (`setsid`) is handed to us, but only once its parent is
+/// gone. So the sweep repeats, killing and reaping our children (and their
+/// own groups), until none is left, for at most 3 s (round 4 M4). A process
+/// that detaches again after that is out of reach, as is anything on macOS:
+/// under systemd the unit's cgroup kill is the backstop, xdg autostart and
+/// runs the desktop app started have none (stated in the PR).
 pub fn kill_all_runs() {
     STOPPING.store(true, std::sync::atomic::Ordering::SeqCst);
     let groups: Vec<u32> = LIVE_GROUPS.lock().map(|g| g.clone()).unwrap_or_default();
@@ -464,35 +469,62 @@ pub fn kill_all_runs() {
         ProcessGroup(Some(pid)).kill();
     }
     #[cfg(target_os = "linux")]
-    kill_own_children();
+    sweep_children(std::time::Duration::from_secs(3));
 }
 
-/// SIGKILL every direct child of this process (Linux, from /proc).
+/// Kill and reap every child of this process until none is left or
+/// `limit` passes (Linux, from /proc).
 #[cfg(target_os = "linux")]
-fn kill_own_children() {
-    let me = std::process::id().to_string();
-    let Ok(dir) = std::fs::read_dir("/proc") else {
-        return;
-    };
-    for e in dir.flatten() {
-        let name = e.file_name();
-        let Some(pid) = name.to_str().and_then(|n| n.parse::<i32>().ok()) else {
-            continue;
-        };
-        let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
-            continue;
-        };
-        // `pid (comm) state ppid ...`: comm may hold spaces and parens
-        let ppid = stat
-            .rsplit_once(')')
-            .and_then(|(_, rest)| rest.split_whitespace().nth(1));
-        if ppid == Some(me.as_str()) {
-            // SAFETY: kill takes plain integers.
+fn sweep_children(limit: std::time::Duration) {
+    let deadline = std::time::Instant::now() + limit;
+    // SAFETY: getpgrp has no preconditions.
+    let own_group = unsafe { libc::getpgrp() };
+    loop {
+        // Reap whatever already died, adopted orphans included.
+        // SAFETY: waitpid with a null status pointer is allowed.
+        while unsafe { libc::waitpid(-1, std::ptr::null_mut(), libc::WNOHANG) } > 0 {}
+        let kids = live_children();
+        if kids.is_empty() || std::time::Instant::now() >= deadline {
+            return;
+        }
+        for pid in kids {
+            // SAFETY: kill/getpgid/killpg take plain integers.
             unsafe {
                 libc::kill(pid, libc::SIGKILL);
+                let group = libc::getpgid(pid);
+                if group > 0 && group != own_group {
+                    libc::killpg(group, libc::SIGKILL);
+                }
             }
         }
+        std::thread::sleep(std::time::Duration::from_millis(50));
     }
+}
+
+/// This process's children that are not zombies yet.
+#[cfg(target_os = "linux")]
+fn live_children() -> Vec<i32> {
+    let me = std::process::id().to_string();
+    let Ok(dir) = std::fs::read_dir("/proc") else {
+        return Vec::new();
+    };
+    dir.flatten()
+        .filter_map(|e| e.file_name().to_str().and_then(|n| n.parse::<i32>().ok()))
+        .filter(|pid| {
+            let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
+                return false;
+            };
+            // `pid (comm) state ppid ...`: comm may hold spaces and parens
+            let mut rest = stat
+                .rsplit_once(')')
+                .map(|(_, r)| r.split_whitespace())
+                .into_iter()
+                .flatten();
+            let state = rest.next();
+            let ppid = rest.next();
+            ppid == Some(me.as_str()) && state != Some("Z")
+        })
+        .collect()
 }
 
 impl ProcessGroup {

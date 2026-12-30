@@ -30,10 +30,33 @@ pub fn no_window_async(cmd: &mut tokio::process::Command) -> &mut tokio::process
     cmd
 }
 
+/// Start `cmd` as the leader of a new session, with no controlling
+/// terminal: its process group id is its pid, so `killpg` reaches it and
+/// what it started, and no terminal stops it for reading (round 4 M3).
+pub fn new_session(cmd: &mut Command) -> &mut Command {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        // SAFETY: setsid is async-signal-safe and touches no memory.
+        unsafe {
+            cmd.pre_exec(|| {
+                if libc::setsid() == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+    }
+    cmd
+}
+
 /// Run `cmd` with `input` on stdin; killed after `timeout`, the deadline
 /// covering the output too: a helper (a login shell's profile) that leaves
 /// a background process holding stdout open does not hang the caller
-/// (round 3 L5). The child leads its own process group, killed whole.
+/// (round 3 L5). The child leads its own session (`setsid`), killed whole:
+/// not merely its own process group, which under a terminal is a
+/// background group, so an interactive `$SHELL -lic` stops on SIGTTIN
+/// (round 4 M3).
 pub fn output_timeout(
     cmd: &mut Command,
     input: Option<&[u8]>,
@@ -47,11 +70,7 @@ pub fn output_timeout(
         })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        cmd.process_group(0);
-    }
+    new_session(cmd);
     let mut child = cmd.spawn()?;
     let kill = |child: &mut std::process::Child| {
         #[cfg(unix)]
@@ -146,6 +165,22 @@ mod tests {
         );
         assert!(r.is_err());
         assert!(t.elapsed() < Duration::from_secs(3));
+    }
+
+    /// round 4 M3: the helper leads its own session, so a terminal's job
+    /// control (SIGTTIN on an interactive shell) never stops it.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_helper_leads_its_own_session() {
+        let out = output_timeout(
+            Command::new("sh").args(["-c", "echo $$; cut -d' ' -f6 /proc/$$/stat"]),
+            None,
+            HELPER_TIMEOUT,
+        )
+        .unwrap();
+        let s = String::from_utf8_lossy(&out.stdout);
+        let mut l = s.lines();
+        assert_eq!(l.next(), l.next(), "pid and session id");
     }
 
     #[test]
