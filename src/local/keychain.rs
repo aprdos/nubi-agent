@@ -3,7 +3,10 @@
 //! and reads it itself, so on macOS the item's ACL names this binary and no
 //! other process reads it without an OS prompt.
 //!
-//! - macOS: login keychain (Security framework).
+//! - macOS: login keychain (Security framework), and nothing else: a
+//!   service.json naming the file backend is refused there (round 3 M1),
+//!   so same-user code cannot swap in a secret file of its own to skip
+//!   Touch ID.
 //! - Linux: Secret Service through `secret-tool` (secret on stdin), else a
 //!   0600 file outside every work folder, with a warning in `status`.
 //! - Windows (P3): the 0600-equivalent file for now.
@@ -77,6 +80,19 @@ pub fn fallback_path(name: &str) -> PathBuf {
     super::config::state_root().join(format!("agent-{name}.secret"))
 }
 
+/// Where [`store`] puts a secret first on this OS.
+pub fn preferred() -> Backend {
+    if forced_dir().is_some() {
+        Backend::File
+    } else if cfg!(target_os = "macos") {
+        Backend::Keychain
+    } else if cfg!(target_os = "linux") {
+        Backend::SecretService
+    } else {
+        Backend::File
+    }
+}
+
 /// Store the secret; returns where it went.
 pub fn store(name: &str, secret: &Secret) -> anyhow::Result<Backend> {
     let json = serde_json::to_string(secret)?;
@@ -91,6 +107,9 @@ pub fn store(name: &str, secret: &Secret) -> anyhow::Result<Backend> {
 
 #[cfg(target_os = "macos")]
 fn store_native(name: &str, json: &str) -> anyhow::Result<Option<Backend>> {
+    // Delete, then add (round 3 M1): an update keeps the existing item's
+    // ACL, which may name another program; a new item trusts this binary.
+    let _ = security_framework::passwords::delete_generic_password(SERVICE, name);
     security_framework::passwords::set_generic_password(SERVICE, name, json.as_bytes())?;
     let _ = std::fs::remove_file(fallback_path(name));
     Ok(Some(Backend::Keychain))
@@ -119,6 +138,13 @@ fn store_native(_name: &str, _json: &str) -> anyhow::Result<Option<Backend>> {
 
 /// Read the secret from `backend`.
 pub fn load(name: &str, backend: Backend) -> anyhow::Result<Secret> {
+    // macOS: only the Keychain (round 3 M1). Tests force the file.
+    if cfg!(target_os = "macos") && backend != Backend::Keychain && forced_dir().is_none() {
+        anyhow::bail!(
+            "secret backend {} is refused on macOS (Keychain only)",
+            backend.as_str()
+        );
+    }
     let raw = match backend {
         Backend::File => std::fs::read_to_string(fallback_path(name))?,
         #[cfg(target_os = "macos")]

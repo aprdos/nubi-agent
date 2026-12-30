@@ -131,6 +131,9 @@ impl ServiceConfig {
             "workdirs": self.workdirs,
             "t2_allow": self.t2_allow,
             "t2_run_code": self.t2_run_code,
+            // Where the secret lives is signed too (round 3 M1): a file
+            // that names another backend no longer matches.
+            "secret_backend": self.secret_backend,
         });
         hex::encode(Sha256::digest(v.to_string().as_bytes()))
     }
@@ -212,6 +215,12 @@ mod tests {
         assert_ne!(c.security_hash(), base);
         let mut c = cfg();
         c.harness_path = "/tmp/evil".into();
+        assert_ne!(c.security_hash(), base);
+        let mut c = cfg();
+        c.path_env = "/tmp/evil".into();
+        assert_ne!(c.security_hash(), base);
+        let mut c = cfg();
+        c.secret_backend = Backend::Keychain;
         assert_ne!(c.security_hash(), base);
         let mut c = cfg();
         c.workdirs.push(Workdir {

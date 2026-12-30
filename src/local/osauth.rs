@@ -4,8 +4,10 @@
 //!
 //! - macOS: LocalAuthentication `deviceOwnerAuthentication` (Touch ID or the
 //!   login password).
-//! - Linux / Windows: the person types the agent's name. Weaker: any process
-//!   of the same user can type it. Stated in the PR and in `status`.
+//! - Linux / Windows: the person types the agent's name, on a terminal
+//!   (round 3 M4: `echo <name> | ... set` is refused). Weaker still: a
+//!   process of the same user can open a pseudo-terminal and type it.
+//!   Stated in the PR, the README and `status`.
 
 /// Ask the person at the laptop to confirm `reason` for agent `name`.
 pub fn confirm(name: &str, reason: &str) -> anyhow::Result<()> {
@@ -26,15 +28,20 @@ fn confirm_native(_name: &str, reason: &str) -> anyhow::Result<()> {
     let reason = NSString::from_str(reason);
     // SAFETY: a fresh context, a valid NSString and a 'static block; the
     // reply runs on a framework queue and only sends on a channel.
-    unsafe {
+    let ctx = unsafe {
         let ctx = LAContext::new();
         ctx.evaluatePolicy_localizedReason_reply(
             LAPolicy::DeviceOwnerAuthentication,
             &reason,
             &reply,
         );
-    }
-    match rx.recv_timeout(std::time::Duration::from_secs(120)) {
+        ctx
+    };
+    let r = rx.recv_timeout(std::time::Duration::from_secs(120));
+    // The context lives until the reply came (round 3 L12): dropping it
+    // while Touch ID runs may cancel the prompt.
+    drop(ctx);
+    match r {
         Ok(true) => Ok(()),
         Ok(false) => anyhow::bail!("not confirmed (cancelled or failed)"),
         Err(_) => anyhow::bail!("not confirmed (timed out)"),
@@ -43,6 +50,12 @@ fn confirm_native(_name: &str, reason: &str) -> anyhow::Result<()> {
 
 #[cfg(not(target_os = "macos"))]
 fn confirm_native(name: &str, reason: &str) -> anyhow::Result<()> {
+    use std::io::IsTerminal;
+    if !std::io::stdin().is_terminal() {
+        anyhow::bail!(
+            "not confirmed: widening needs the agent's name typed on a terminal, not piped in"
+        );
+    }
     eprintln!("{reason}\nType the agent's name ({name}) to confirm:");
     let mut line = String::new();
     std::io::stdin().read_line(&mut line)?;
