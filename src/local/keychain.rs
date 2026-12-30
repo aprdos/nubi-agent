@@ -236,20 +236,27 @@ pub fn delete(name: &str) {
     if forced_dir().is_some() {
         return;
     }
-    #[cfg(target_os = "macos")]
-    {
-        let _ = security_framework::passwords::delete_generic_password(SERVICE, name);
-    }
-    #[cfg(target_os = "linux")]
-    {
-        let _ = super::proc::output_timeout(
-            std::process::Command::new("secret-tool")
-                .args(["clear", "service", SERVICE, "account", name]),
-            None,
-            super::proc::HELPER_TIMEOUT,
-        );
-    }
+    os_delete(name);
 }
+
+#[cfg(target_os = "macos")]
+fn os_delete(name: &str) {
+    let _ = security_framework::passwords::delete_generic_password(SERVICE, name);
+}
+
+#[cfg(target_os = "linux")]
+fn os_delete(name: &str) {
+    let _ = super::proc::output_timeout(
+        std::process::Command::new("secret-tool")
+            .args(["clear", "service", SERVICE, "account", name]),
+        None,
+        super::proc::HELPER_TIMEOUT,
+    );
+}
+
+/// No OS secret store here: only the fallback file, removed above.
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn os_delete(_name: &str) {}
 
 #[cfg(target_os = "linux")]
 fn secret_tool_store(name: &str, json: &str) -> anyhow::Result<()> {

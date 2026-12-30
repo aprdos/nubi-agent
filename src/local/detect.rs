@@ -75,8 +75,10 @@ pub fn login_path_blocking() -> Option<String> {
     }
 }
 
+#[cfg(unix)]
 const LOGIN_PATH_SCRIPT: &str = "printf '__NUBI_PATH__%s__NUBI_END__' \"$PATH\"";
 
+#[cfg(unix)]
 fn parse_login_path(stdout: &[u8]) -> Option<String> {
     let s = String::from_utf8_lossy(stdout);
     s.split("__NUBI_PATH__")

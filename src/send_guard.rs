@@ -133,6 +133,7 @@ fn dedup_check(
     let dir = lock_path.parent().unwrap_or(Path::new("."));
     let _ = std::fs::create_dir_all(dir);
 
+    #[cfg_attr(not(unix), allow(unused_variables))]
     let lock_file = match std::fs::OpenOptions::new()
         .create(true)
         .write(true)

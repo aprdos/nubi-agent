@@ -531,6 +531,7 @@ mod tests {
     }
 
     /// A session's own files exist (0600) only while it runs.
+    #[cfg(unix)]
     #[tokio::test]
     async fn a_sessions_files_live_as_long_as_it_does() {
         use std::os::unix::fs::PermissionsExt;

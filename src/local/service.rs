@@ -17,6 +17,7 @@ use super::workdir::{self, Workdir};
 pub const HOSTED_ENGINE: &str = "https://api.nubi.chat";
 /// A mention older than this is not run after the agent was offline (D7).
 pub const STALE_AFTER_MS: u64 = 3600 * 1000;
+#[cfg(unix)]
 const LOG_MAX_BYTES: u64 = 5 * 1024 * 1024;
 /// Log files kept in all: the live one and four rotated (`.1`..`.4`).
 const LOG_KEEP: usize = 5;
