@@ -49,6 +49,9 @@ const SECRET_DIRS: &[&str] = &[
     ".local/share",
     ".local/bin",
     ".local/state/nubi",
+    // Windows: Startup (AppData\Roaming\Microsoft\Windows\Start Menu\
+    // Programs\Startup) and every app's own settings (round 4 L4).
+    "AppData",
 ];
 
 /// Files the login shell and git read at start. When one is a symlink into
@@ -75,6 +78,53 @@ fn dotfile_repos(home: &Path) -> Vec<PathBuf> {
         .filter_map(|t| t.parent().map(Path::to_path_buf))
         .filter(|d| !under(home, d))
         .collect()
+}
+
+/// Files the dotfiles source (`source f`, `. f`): a work folder holding one
+/// would hand the next login shell a file the agent wrote (round 4 L4).
+/// A line-by-line reading, not a shell: it catches the plain forms.
+fn sourced_files(home: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    for f in SOURCED_DOTFILES {
+        let Ok(text) = std::fs::read_to_string(home.join(f)) else {
+            continue;
+        };
+        for line in text.lines() {
+            let line = line.trim();
+            let target = line
+                .strip_prefix("source ")
+                .or_else(|| line.strip_prefix(". "))
+                .and_then(|r| r.split_whitespace().next());
+            let Some(t) = target else { continue };
+            let t = t.trim_matches(|c| c == '"' || c == '\'');
+            let t = ["~/", "$HOME/", "${HOME}/"]
+                .iter()
+                .find_map(|p| t.strip_prefix(p).map(|r| home.join(r)))
+                .unwrap_or_else(|| home.join(t));
+            out.push(t);
+        }
+    }
+    out
+}
+
+/// Files the owner's global git config includes (`include.path`,
+/// `includeIf.*.path`): git reads them in every repo (round 4 L4).
+fn git_includes(home: &Path) -> Vec<PathBuf> {
+    let Ok(out) = super::proc::output_timeout(
+        std::process::Command::new("git")
+            .env_clear()
+            .envs(
+                std::env::vars_os()
+                    .filter(|(k, _)| !k.to_string_lossy().to_ascii_uppercase().starts_with("GIT_")),
+            )
+            .env("HOME", home)
+            .args(["config", "--global", "--show-origin", "--null", "--list"]),
+        None,
+        super::proc::HELPER_TIMEOUT,
+    ) else {
+        return Vec::new();
+    };
+    super::gitwrap::include_targets(&out.stdout, home)
 }
 
 /// A path as compared here: Windows' verbatim `\\?\` prefix dropped, and
@@ -123,6 +173,8 @@ pub fn validate(path: &Path, home: &Path, extra_forbidden: &[PathBuf]) -> Result
     }
     let mut forbidden: Vec<PathBuf> = SECRET_DIRS.iter().map(|d| home.join(d)).collect();
     forbidden.extend(dotfile_repos(&home));
+    forbidden.extend(sourced_files(&home));
+    forbidden.extend(git_includes(&home));
     forbidden.extend(extra_forbidden.iter().cloned());
     for f in forbidden {
         let f = std::fs::canonicalize(&f).unwrap_or(f);
@@ -182,6 +234,36 @@ mod tests {
         assert!(validate(&home.join("innocent"), &home, &[]).is_err());
         std::os::unix::fs::symlink(&home, home.join("loop")).ok();
         assert!(validate(&home.join("loop"), &home, &[]).is_err());
+    }
+
+    /// round 4 L4: a folder a dotfile sources from, or the global git
+    /// config includes from, and Windows' AppData.
+    #[test]
+    fn sourced_and_included_folders_are_refused() {
+        let home = tmp();
+        for d in ["aliases", "gitshared", "AppData/Roaming/x", "proj"] {
+            std::fs::create_dir_all(home.join(d)).unwrap();
+        }
+        std::fs::write(
+            home.join(".zshrc"),
+            "export X=1\nsource ~/aliases/a.sh\n. \"$HOME/aliases/b.sh\"\n",
+        )
+        .unwrap();
+        assert!(validate(&home.join("aliases"), &home, &[]).is_err());
+        assert!(validate(&home.join("AppData/Roaming/x"), &home, &[]).is_err());
+        if std::process::Command::new("git")
+            .arg("--version")
+            .output()
+            .is_ok()
+        {
+            std::fs::write(
+                home.join(".gitconfig"),
+                "[includeIf \"gitdir:~/proj/\"]\n\tpath = gitshared/c\n",
+            )
+            .unwrap();
+            assert!(validate(&home.join("gitshared"), &home, &[]).is_err());
+        }
+        assert!(validate(&home.join("proj"), &home, &[]).is_ok());
     }
 
     #[test]
