@@ -560,7 +560,8 @@ mod tests {
                 .stdout,
         );
         assert_eq!(config_inside(&entries, &wd, &[], Some(&d)), None);
-        assert_eq!(drivers(&entries, "filter.", &["clean"]), ["x"]);
+        // (a runner may define its own, git-lfs on GitHub's)
+        assert!(drivers(&entries, "filter.", &["clean"]).contains(&"x".to_string()));
         let mut cmd = Command::new("git");
         cmd.current_dir(&wd).env("HOME", &d);
         for (k, v) in [
