@@ -1195,8 +1195,10 @@ async fn run(name: &str) -> anyhow::Result<()> {
         return Ok(());
     };
     // The pid file from the moment the lock is held, so a reinstall finds
-    // a service still waiting for its secret, and gone on every way out
-    // (round 4 L7, L8).
+    // a service still waiting for its secret (round 4 L7, L8). Removed on
+    // every return from here; a crash or a kill can leave it, which is why
+    // readers also check the instance lock is held and the pid is a live
+    // `service run --name` for this agent (round 5 L12).
     let _pid = PidFile::write(name);
     match run_locked(name).await {
         // Stopped by a reinstall: exit non-zero, so launchd (KeepAlive
