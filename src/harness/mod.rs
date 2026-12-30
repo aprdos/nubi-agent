@@ -31,6 +31,12 @@ pub use claude::{SCOPE_ROOM_HEADER, TRIGGER_ROOM_HEADER};
 pub fn claude_invocation(settings: &Settings, prompt: &str) -> Invocation {
     claude::Claude.invocation(settings, "", prompt, None)
 }
+
+/// The part of this process's env a Claude Code run inherits, filtered
+/// exactly like production (headless tests: durian round 3 L10).
+pub fn claude_inherited_env(pass_env: &[String]) -> Vec<(OsString, OsString)> {
+    inherited_env(std::env::vars_os(), &claude::Claude, pass_env)
+}
 mod codex;
 mod copilot;
 mod cursor;
@@ -443,11 +449,49 @@ struct ProcessGroup(Option<u32>);
 /// other process groups).
 static LIVE_GROUPS: std::sync::Mutex<Vec<u32>> = std::sync::Mutex::new(Vec::new());
 
-/// Kill every run still going (service stop). Unix only.
+/// Set once the service stops: a run that starts after the sweep is
+/// killed at once instead of outliving it (K-LOCALAGENT round 3 L9).
+static STOPPING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Kill every run still going (service stop). Unix only. On Linux the
+/// service is a child subreaper, so a process that left its run's group
+/// (`setsid`) was handed to us and is killed here too; on macOS such a
+/// process is out of reach (stated in the PR).
 pub fn kill_all_runs() {
+    STOPPING.store(true, std::sync::atomic::Ordering::SeqCst);
     let groups: Vec<u32> = LIVE_GROUPS.lock().map(|g| g.clone()).unwrap_or_default();
     for pid in groups {
         ProcessGroup(Some(pid)).kill();
+    }
+    #[cfg(target_os = "linux")]
+    kill_own_children();
+}
+
+/// SIGKILL every direct child of this process (Linux, from /proc).
+#[cfg(target_os = "linux")]
+fn kill_own_children() {
+    let me = std::process::id().to_string();
+    let Ok(dir) = std::fs::read_dir("/proc") else {
+        return;
+    };
+    for e in dir.flatten() {
+        let name = e.file_name();
+        let Some(pid) = name.to_str().and_then(|n| n.parse::<i32>().ok()) else {
+            continue;
+        };
+        let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
+            continue;
+        };
+        // `pid (comm) state ppid ...`: comm may hold spaces and parens
+        let ppid = stat
+            .rsplit_once(')')
+            .and_then(|(_, rest)| rest.split_whitespace().nth(1));
+        if ppid == Some(me.as_str()) {
+            // SAFETY: kill takes plain integers.
+            unsafe {
+                libc::kill(pid, libc::SIGKILL);
+            }
+        }
     }
 }
 
@@ -456,7 +500,11 @@ impl ProcessGroup {
         if let (Some(p), Ok(mut g)) = (pid, LIVE_GROUPS.lock()) {
             g.push(p);
         }
-        ProcessGroup(pid)
+        let group = ProcessGroup(pid);
+        if STOPPING.load(std::sync::atomic::Ordering::SeqCst) {
+            group.kill();
+        }
+        group
     }
 
     fn kill(&self) {

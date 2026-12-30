@@ -258,9 +258,10 @@ async fn install(
         workdirs: vec![default_workdir(name)?],
         t2_allow: DEFAULT_T2_ALLOW.iter().map(|s| s.to_string()).collect(),
         t2_run_code: Vec::new(),
-        secret_backend: Backend::File,
+        secret_backend: keychain::preferred(),
     };
-    let secret = Secret {
+    let _lock = settings_lock(name)?;
+    let mut secret = Secret {
         token,
         url: url.to_string(),
         mcp_url: mcp_url.unwrap_or_else(|| default_mcp_url(url)),
@@ -269,16 +270,22 @@ async fn install(
         owner: owner.to_string(),
         settings_hash: cfg.security_hash(),
     };
-    cfg.secret_backend = keychain::store(name, &secret)?;
+    store_signed(name, &mut cfg, &mut secret)?;
     cfg.save()?;
     // A service already running under this name keeps its old token and
-    // limits otherwise (durian L9).
-    stop_running(name);
+    // limits otherwise (durian L9). It exits non-zero, so launchd
+    // (KeepAlive SuccessfulExit=false) and systemd (on-failure) start the
+    // new install even when nothing below registers it (round 3 M5).
+    let was_running = stop_running(name, true);
     let autostart = if no_autostart {
         "skipped".to_string()
     } else {
         autostart::register(&cfg)?
     };
+    // xdg autostart has no supervisor: start the new install ourselves.
+    if was_running && autostart == "xdg_autostart" {
+        spawn_detached(name)?;
+    }
     print_json(&serde_json::json!({
         "ok": true,
         "name": name,
@@ -295,7 +302,7 @@ fn uninstall(name: &str) -> anyhow::Result<()> {
     check_name(name)?;
     let removed = autostart::unregister(name);
     // Also a run the desktop app started itself (durian L9).
-    stop_running(name);
+    stop_running(name, false);
     let _ = std::fs::remove_file(pid_path(name));
     keychain::delete(name);
     let _ = std::fs::remove_file(config::config_path(name));
@@ -313,6 +320,117 @@ fn pid_path(name: &str) -> PathBuf {
     config::agent_dir(name).join("pid")
 }
 
+/// Written before a reinstall stops the running service: that one then
+/// exits non-zero so its service manager starts it again (round 3 M5).
+fn restart_marker(name: &str) -> PathBuf {
+    config::agent_dir(name).join("restart")
+}
+
+/// Sign `cfg` into `secret` and store it. The backend is part of the hash
+/// (round 3 M1): if the secret lands somewhere else than `cfg` says (Secret
+/// Service gone, file fallback), sign again for where it went.
+fn store_signed(name: &str, cfg: &mut ServiceConfig, secret: &mut Secret) -> anyhow::Result<()> {
+    secret.settings_hash = cfg.security_hash();
+    let went = keychain::store(name, secret)?;
+    if went != cfg.secret_backend {
+        cfg.secret_backend = went;
+        secret.settings_hash = cfg.security_hash();
+        if keychain::store(name, secret)? != went {
+            anyhow::bail!("the secret store changed while saving; run the command again");
+        }
+    }
+    Ok(())
+}
+
+/// Held while install or `set` reads, changes and writes the settings, so
+/// two of them cannot lose each other's change (round 3 L6).
+struct SettingsLock(
+    #[allow(dead_code)] std::fs::File,
+    #[allow(dead_code)] PathBuf,
+);
+
+#[cfg(unix)]
+fn settings_lock(name: &str) -> anyhow::Result<SettingsLock> {
+    use std::os::unix::io::AsRawFd;
+    let path = config::agent_dir(name).join("settings.lock");
+    private_dir(path.parent().unwrap_or(Path::new(".")))?;
+    let f = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&path)?;
+    // SAFETY: flock on a descriptor we own; blocks until the other ends.
+    if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX) } != 0 {
+        anyhow::bail!("cannot lock {}", path.display());
+    }
+    Ok(SettingsLock(f, path))
+}
+
+/// Windows (P3): an exclusive create, waited for up to 2 min; a lock left
+/// by a crash older than that is taken over.
+#[cfg(not(unix))]
+fn settings_lock(name: &str) -> anyhow::Result<SettingsLock> {
+    let path = config::agent_dir(name).join("settings.lock");
+    std::fs::create_dir_all(path.parent().unwrap_or(Path::new(".")))?;
+    for _ in 0..1200 {
+        match std::fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&path)
+        {
+            Ok(f) => return Ok(SettingsLock(f, path)),
+            Err(_) => std::thread::sleep(std::time::Duration::from_millis(100)),
+        }
+    }
+    let _ = std::fs::remove_file(&path);
+    Ok(SettingsLock(
+        std::fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&path)?,
+        path,
+    ))
+}
+
+#[cfg(not(unix))]
+impl Drop for SettingsLock {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.1);
+    }
+}
+
+/// Start `service run --name` in the background, outside this process's
+/// group (xdg autostart after a reinstall stopped the old one).
+fn spawn_detached(name: &str) -> anyhow::Result<()> {
+    let mut cmd = std::process::Command::new(std::env::current_exe()?);
+    cmd.args(["service", "run", "--name", name])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    super::proc::no_window(&mut cmd).spawn()?;
+    Ok(())
+}
+
+/// Whether a `service run` for `name` holds its single-instance lock: the
+/// liveness test that a recycled pid cannot fool (round 3 L8).
+#[cfg(unix)]
+fn lock_held(name: &str) -> bool {
+    use std::os::unix::io::AsRawFd;
+    let Ok(f) = std::fs::OpenOptions::new()
+        .write(true)
+        .open(config::lock_path(name))
+    else {
+        return false;
+    };
+    // SAFETY: flock on a descriptor we own; released when `f` drops.
+    unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) != 0 }
+}
+
 /// The pid in the pid file, if that process is still `service run` for
 /// this name (a recycled pid is left alone).
 fn running_pid(name: &str) -> Option<u32> {
@@ -322,6 +440,11 @@ fn running_pid(name: &str) -> Option<u32> {
         .parse::<u32>()
         .ok()?;
     if !pid_alive(pid) {
+        return None;
+    }
+    // The pid file outlives its process; the lock does not (round 3 L8).
+    #[cfg(unix)]
+    if !lock_held(name) {
         return None;
     }
     #[cfg(target_os = "linux")]
@@ -341,12 +464,17 @@ fn running_pid(name: &str) -> Option<u32> {
 }
 
 /// Stop a running `service run` for `name` (SIGTERM: it ends its harness
-/// runs first) and wait up to 10 s for it to go.
-fn stop_running(name: &str) {
+/// runs first) and wait up to 10 s for it to go. With `restart`, it exits
+/// non-zero so its service manager starts it again. Returns whether one
+/// was running.
+fn stop_running(name: &str, restart: bool) -> bool {
     #[cfg(unix)]
     if let Some(pid) = running_pid(name) {
         if pid == std::process::id() {
-            return;
+            return false;
+        }
+        if restart {
+            let _ = std::fs::write(restart_marker(name), "");
         }
         // SAFETY: plain integers, no memory effects.
         unsafe {
@@ -358,9 +486,11 @@ fn stop_running(name: &str) {
             }
             std::thread::sleep(std::time::Duration::from_millis(100));
         }
+        return true;
     }
     #[cfg(not(unix))]
-    let _ = name;
+    let _ = (name, restart);
+    false
 }
 
 fn pid_alive(pid: u32) -> bool {
@@ -412,8 +542,13 @@ pub async fn status(name: &str, with_harnesses: bool) -> serde_json::Value {
     } else {
         Tier::Chat
     };
+    let stopped_reason = std::fs::read_to_string(stopped_path(name))
+        .ok()
+        .filter(|_| !running);
     let state = if !harness_found || !integrity_ok || secret.is_err() {
         "error"
+    } else if stopped_reason.is_some() {
+        "stopped_error"
     } else if running {
         "running"
     } else {
@@ -430,7 +565,8 @@ pub async fn status(name: &str, with_harnesses: bool) -> serde_json::Value {
         "secret": cfg.secret_backend.as_str(),
         "secret_ok": secret.is_ok(),
         "secret_warning": (cfg.secret_backend == Backend::File)
-            .then_some("token kept in a 0600 file, not the OS keychain"),
+            .then_some("token kept in a plaintext 0600 file, not the OS keychain"),
+        "stopped_reason": stopped_reason,
         "integrity_ok": integrity_ok,
         "max_tier": max,
         "remote_tier": remote_tier,
@@ -575,12 +711,16 @@ pub fn describe_security(cfg: &ServiceConfig) -> String {
         .iter()
         .map(|w| w.path.display().to_string())
         .collect();
+    // Every signed field (round 3 L13): PATH decides which programs the
+    // agent's commands run.
     let mut s = format!(
-        "ceiling {}; folders {}; T2 commands {}; harness {}",
+        "ceiling {}; folders {}; T2 commands {}; harness {}; PATH {}; secret in {}",
         cfg.max_tier,
         folders.join(", "),
         cfg.t2_allow.join(" | "),
         cfg.harness_path.display(),
+        cfg.path_env,
+        cfg.secret_backend.as_str(),
     );
     if !cfg.t2_run_code.is_empty() {
         s.push_str(&format!(
@@ -593,6 +733,8 @@ pub fn describe_security(cfg: &ServiceConfig) -> String {
 
 fn set(name: &str, ch: SetChange) -> anyhow::Result<()> {
     check_name(name)?;
+    // Read, change and write under one lock (round 3 L6).
+    let _lock = settings_lock(name)?;
     let mut cfg = ServiceConfig::load(name)?;
     let mut secret = keychain::load(name, cfg.secret_backend)?;
     if secret.settings_hash != cfg.security_hash() && !ch.reset_security {
@@ -623,10 +765,13 @@ fn set(name: &str, ch: SetChange) -> anyhow::Result<()> {
             ),
         )?;
     }
-    secret.settings_hash = cfg.security_hash();
     // The secret first, then the file naming where it went (durian M7): a
-    // backend that changed since install is recorded, never lost.
-    cfg.secret_backend = keychain::store(name, &secret)?;
+    // backend that changed since install is recorded, never lost, and is
+    // signed with the rest (round 3 M1).
+    if ch.reset_security {
+        cfg.secret_backend = keychain::preferred();
+    }
+    store_signed(name, &mut cfg, &mut secret)?;
     cfg.save()?;
     print_json(&serde_json::json!({
         "ok": true,
@@ -942,21 +1087,36 @@ fn single_instance(name: &str) -> anyhow::Result<Option<std::fs::File>> {
     ))
 }
 
-/// Errors that a restart cannot fix: stop with a status instead of being
-/// restarted every 10 s (durian L10).
+/// An error a restart cannot fix: the service stops with a status instead
+/// of being restarted every 10 s (durian L10). Marked where it happens, not
+/// guessed from the text (round 3 L8: a captive portal's 403 is not one).
+#[derive(Debug)]
+pub struct Permanent(pub String);
+
+impl std::fmt::Display for Permanent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Permanent {}
+
+fn permanent(msg: impl Into<String>) -> anyhow::Error {
+    anyhow::Error::new(Permanent(msg.into()))
+}
+
 fn is_permanent(e: &anyhow::Error) -> bool {
-    let s = e.to_string().to_ascii_lowercase();
-    [
-        "401",
-        "403",
-        "unauthorized",
-        "forbidden",
-        "revoked",
-        "another agent",
-        "harness not found",
-    ]
-    .iter()
-    .any(|k| s.contains(k))
+    e.downcast_ref::<Permanent>().is_some()
+}
+
+/// nubi itself refused the token: a 401, or a 403 with nubi's own JSON
+/// error body. A 403 page from a proxy or captive portal is not nubi's
+/// answer and is retried.
+pub fn is_token_refusal(e: &anyhow::Error) -> bool {
+    let s = e.to_string();
+    s.starts_with("Rejected by nubi")
+        && (s.contains(" 401 Unauthorized")
+            || (s.contains(" 403 Forbidden") && s.contains("{\"error\"")))
 }
 
 async fn run(name: &str) -> anyhow::Result<()> {
@@ -967,6 +1127,12 @@ async fn run(name: &str) -> anyhow::Result<()> {
         return Ok(());
     };
     match run_locked(name).await {
+        // Stopped by a reinstall: exit non-zero, so launchd (KeepAlive
+        // SuccessfulExit=false) or systemd (on-failure) starts the new
+        // install (round 3 M5).
+        Ok(()) if std::fs::remove_file(restart_marker(name)).is_ok() => {
+            anyhow::bail!("stopped for a reinstall; exiting non-zero to be started again")
+        }
         Ok(()) => Ok(()),
         Err(e) if is_permanent(&e) => {
             eprintln!("[nubi-agent] stopped: {e} (fix it, then start the service again)");
@@ -989,9 +1155,26 @@ fn write_stopped(name: &str, why: &str) {
 
 async fn run_locked(name: &str) -> anyhow::Result<()> {
     let _ = std::fs::remove_file(stopped_path(name));
-    let cfg = ServiceConfig::load(name)?;
+    let _ = std::fs::remove_file(restart_marker(name));
+    // Orphans of a run (a process that left its group with setsid) become
+    // our children, so the stop sweep finds them (round 3 L9). Linux only.
+    #[cfg(target_os = "linux")]
+    // SAFETY: prctl with plain integers.
+    unsafe {
+        libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0);
+    }
+    let cfg = ServiceConfig::load(name)
+        .map_err(|e| permanent(format!("not installed ({e}); install it again")))?;
     let path_trusted = PRE_RUN.get().is_some_and(|p| p.path_trusted);
-    let secret = load_secret(name, cfg.secret_backend).await?;
+    let secret = match load_secret(name, cfg.secret_backend).await {
+        Ok(s) => s,
+        // A missing file, or a backend this OS refuses, is not fixed by
+        // waiting: a locked keychain is (restart).
+        Err(e) if cfg.secret_backend == Backend::File || cfg!(target_os = "macos") => {
+            return Err(permanent(format!("the agent's secret is unreadable ({e})")))
+        }
+        Err(e) => return Err(e),
+    };
     let integrity_ok = path_trusted && secret.settings_hash == cfg.security_hash();
     if !integrity_ok {
         eprintln!(
@@ -999,16 +1182,22 @@ async fn run_locked(name: &str) -> anyhow::Result<()> {
         );
     }
     if integrity_ok && !cfg.harness_path.is_file() {
-        anyhow::bail!(
+        return Err(permanent(format!(
             "Harness not found at {} (run detect again)",
             cfg.harness_path.display()
-        );
+        )));
     }
     let _ = std::fs::write(pid_path(name), std::process::id().to_string());
 
-    let nubi = crate::nubi::NubiClient::connect(&secret.url, &secret.token).await?;
+    let nubi = match crate::nubi::NubiClient::connect(&secret.url, &secret.token).await {
+        Ok(n) => n,
+        Err(e) if is_token_refusal(&e) => return Err(permanent(e.to_string())),
+        Err(e) => return Err(e),
+    };
     if nubi.agent_id() != secret.agent_id {
-        anyhow::bail!("the token belongs to another agent than the one installed");
+        return Err(permanent(
+            "the token belongs to another agent than the one installed",
+        ));
     }
     let agent_id = nubi.agent_id().to_string();
     let proxy = super::proxy::Proxy::start(&secret.mcp_url, &secret.token).await?;
@@ -1603,6 +1792,28 @@ mod tests {
             d.contains("ceiling T0") && d.contains("/usr/bin/claude"),
             "{d}"
         );
+    }
+
+    #[test]
+    fn only_nubis_own_refusal_stops_the_service() {
+        let e = |s: &str| anyhow::anyhow!("{s}");
+        assert!(is_token_refusal(&e(
+            "Rejected by nubi at u: 401 Unauthorized {\"error\":\"bad token\"}"
+        )));
+        assert!(is_token_refusal(&e(
+            "Rejected by nubi at u: 403 Forbidden {\"error\":{\"code\":\"revoked\"}}"
+        )));
+        // a captive portal or proxy page
+        assert!(!is_token_refusal(&e(
+            "Rejected by nubi at u: 403 Forbidden <html>login</html>"
+        )));
+        assert!(!is_token_refusal(&e(
+            "Rejected by nubi at u: 502 Bad Gateway"
+        )));
+        assert!(is_permanent(&permanent("x")));
+        assert!(!is_permanent(&e(
+            "Harness not found, 401 forbidden revoked"
+        )));
     }
 
     #[test]
