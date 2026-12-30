@@ -4,6 +4,8 @@
 //! Claude Code flags (v1: Claude only), checked against 2.1.322 with the
 //! headless tests in `tests/local_claude_headless.rs`.
 
+use std::path::Path;
+
 use serde::{Deserialize, Serialize};
 
 /// Ordered from least to most: `min` of two tiers is the safer one.
@@ -62,31 +64,110 @@ impl std::fmt::Display for Tier {
 /// The shell commands T2 allows unless the owner changed the list on the
 /// laptop: read-only git, as exact Claude Code `Bash(<command>)` rules (no
 /// `:*`), so `git diff --no-index`, `--output=<path>`, `-c ...` and the like
-/// are not allowed (durian M2, palm #76 (a)).
+/// are not allowed (durian M2, palm #76 (a)). `diff` and `log` always carry
+/// `--no-ext-diff --no-textconv` (round 3 H1): no diff driver from any
+/// config runs.
 pub const DEFAULT_T2_ALLOW: &[&str] = &[
     "git status",
     "git status --short",
-    "git diff",
-    "git diff --stat",
-    "git diff --cached",
-    "git log --oneline -20",
+    "git diff --no-ext-diff --no-textconv",
+    "git diff --no-ext-diff --no-textconv --stat",
+    "git diff --no-ext-diff --no-textconv --cached",
+    "git log --no-ext-diff --no-textconv --oneline -20",
 ];
 
-/// Files T1/T2 may never change: git's own config and hooks would turn a
-/// read-only `git status` into running code.
-pub const PROTECTED_PATHS: &[&str] = &["Edit(**/.git/**)", "Write(**/.git/**)"];
+/// The git subcommands a T2 command may be (durian round 3 L2): anything
+/// else (`npm test`, `git grep -O`, `git submodule foreach`) runs code and
+/// belongs in `t2_run_code`, labelled as such.
+const T2_GIT_SUBCOMMANDS: &[&str] = &["status", "diff", "log"];
+
+/// Every spelling of `.git` on a file system that ignores case (macOS,
+/// Windows): `.GIT/config` there is the real `.git/config` (round 3 H1).
+pub fn dot_git_spellings() -> Vec<String> {
+    (0..8u8)
+        .map(|m| {
+            "git"
+                .chars()
+                .enumerate()
+                .map(|(i, c)| {
+                    if m & (1 << i) != 0 {
+                        c.to_ascii_uppercase()
+                    } else {
+                        c
+                    }
+                })
+                .collect::<String>()
+        })
+        .map(|g| format!(".{g}"))
+        .collect()
+}
+
+/// Files T1/T2 may never create or change: git's own folder (config and
+/// hooks would turn a read-only `git status` into running code) and a
+/// `.git` *file* (a `gitdir:` pointer to a planted repo), in every case
+/// spelling (round 3 H1).
+pub fn protected_paths() -> Vec<String> {
+    let mut out = Vec::new();
+    for tool in ["Edit", "Write"] {
+        for g in dot_git_spellings() {
+            out.push(format!("{tool}(**/{g})"));
+            out.push(format!("{tool}(**/{g}/**)"));
+        }
+    }
+    out
+}
 
 /// Git settings forced on every T2 run, above any repo config: no
-/// fsmonitor hook, no pager.
-pub const T2_GIT_ENV: &[(&str, &str)] = &[
-    ("GIT_CONFIG_COUNT", "2"),
-    ("GIT_CONFIG_KEY_0", "core.fsmonitor"),
-    ("GIT_CONFIG_VALUE_0", "false"),
-    ("GIT_CONFIG_KEY_1", "core.pager"),
-    ("GIT_CONFIG_VALUE_1", "cat"),
-    ("GIT_PAGER", "cat"),
-    ("PAGER", "cat"),
+/// fsmonitor or hooks (`git status` runs `post-index-change`, Git for
+/// Windows runs `#!` hooks: L1), no external diff, no attributes file
+/// outside the repo, no pager. `GIT_CONFIG_NOSYSTEM` drops /etc/gitconfig.
+pub const T2_GIT_CONFIG: &[(&str, &str)] = &[
+    ("core.fsmonitor", "false"),
+    ("core.hooksPath", "/dev/null"),
+    ("core.pager", "cat"),
+    ("core.attributesFile", "/dev/null"),
+    ("diff.external", ""),
 ];
+
+/// The env of a T2 run. With a repo (`<workdir>/.git` a real folder), git
+/// is pinned to it: `GIT_DIR`, `GIT_WORK_TREE` and the ceiling, so a
+/// planted `.git` file or a folder above never decides which repo (and
+/// which config) git reads (round 3 H1).
+pub fn t2_git_env(repo: Option<&Path>) -> Vec<(String, String)> {
+    let mut env: Vec<(String, String)> = vec![
+        ("GIT_CONFIG_NOSYSTEM".into(), "1".into()),
+        ("GIT_CONFIG_COUNT".into(), T2_GIT_CONFIG.len().to_string()),
+        ("GIT_PAGER".into(), "cat".into()),
+        ("PAGER".into(), "cat".into()),
+    ];
+    for (i, (k, v)) in T2_GIT_CONFIG.iter().enumerate() {
+        env.push((format!("GIT_CONFIG_KEY_{i}"), k.to_string()));
+        env.push((format!("GIT_CONFIG_VALUE_{i}"), v.to_string()));
+    }
+    if let Some(wd) = repo {
+        env.push((
+            "GIT_DIR".into(),
+            wd.join(".git").to_string_lossy().into_owned(),
+        ));
+        env.push(("GIT_WORK_TREE".into(), wd.to_string_lossy().into_owned()));
+        if let Some(parent) = wd.parent() {
+            env.push((
+                "GIT_CEILING_DIRECTORIES".into(),
+                parent.to_string_lossy().into_owned(),
+            ));
+        }
+    }
+    env
+}
+
+/// `<workdir>` when `<workdir>/.git` is a real folder (not a file, not a
+/// symlink): only then do the T2 git rules apply (round 3 H1). A subfolder
+/// of a repo, a linked worktree or a plain folder gets no git.
+pub fn git_repo_root(workdir: &Path) -> Option<&Path> {
+    std::fs::symlink_metadata(workdir.join(".git"))
+        .is_ok_and(|m| m.file_type().is_dir())
+        .then_some(workdir)
+}
 
 /// The tier a turn runs at. Above the floor only in an owner-private room
 /// (X1); the remote setting is a request, clamped by the laptop's own
@@ -122,9 +203,15 @@ pub struct ClaudeTierArgs {
 ///   `acceptEdits`: headless tests showed it lets `echo x > f` through Bash
 ///   at T2 without the allowlist.
 /// - `auto` (classifier) is never used.
-/// - T2: `t2_allow` are exact commands; `t2_run_code` are the owner's
-///   opt-in patterns that run code from the folder (`npm test:*`).
-pub fn claude_args(tier: Tier, t2_allow: &[String], t2_run_code: &[String]) -> ClaudeTierArgs {
+/// - T2: `t2_allow` are exact commands, used only when `repo` is set (see
+///   [`git_repo_root`]); `t2_run_code` are the owner's opt-in patterns that
+///   run code from the folder (`npm test:*`).
+pub fn claude_args(
+    tier: Tier,
+    t2_allow: &[String],
+    t2_run_code: &[String],
+    repo: Option<&Path>,
+) -> ClaudeTierArgs {
     let strs = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
     let locked = |tools: &str| {
         strs(&[
@@ -137,7 +224,7 @@ pub fn claude_args(tier: Tier, t2_allow: &[String], t2_run_code: &[String]) -> C
             "none",
         ])
     };
-    match tier {
+    let mut out = match tier {
         Tier::Chat => ClaudeTierArgs {
             args: locked(""),
             ..Default::default()
@@ -149,17 +236,19 @@ pub fn claude_args(tier: Tier, t2_allow: &[String], t2_run_code: &[String]) -> C
         Tier::T1 => ClaudeTierArgs {
             args: locked("Read,Grep,Glob,Edit,Write"),
             allowed: strs(&["Edit", "Write"]),
-            disallowed: strs(PROTECTED_PATHS),
+            disallowed: protected_paths(),
             env: Vec::new(),
         },
         Tier::T2 => {
             let mut allowed = strs(&["Edit", "Write"]);
-            allowed.extend(
-                t2_allow
-                    .iter()
-                    .filter(|p| is_safe_t2_command(p))
-                    .map(|p| format!("Bash({})", p.trim())),
-            );
+            if repo.is_some() {
+                allowed.extend(
+                    t2_allow
+                        .iter()
+                        .filter(|p| is_safe_t2_command(p))
+                        .map(|p| format!("Bash({})", p.trim())),
+                );
+            }
             allowed.extend(
                 t2_run_code
                     .iter()
@@ -169,18 +258,26 @@ pub fn claude_args(tier: Tier, t2_allow: &[String], t2_run_code: &[String]) -> C
             ClaudeTierArgs {
                 args: locked("Read,Grep,Glob,Edit,Write,Bash"),
                 allowed,
-                disallowed: strs(PROTECTED_PATHS),
-                env: T2_GIT_ENV
-                    .iter()
-                    .map(|(k, v)| (k.to_string(), v.to_string()))
-                    .collect(),
+                disallowed: protected_paths(),
+                env: t2_git_env(repo),
             }
         }
         Tier::T3 => ClaudeTierArgs {
             args: strs(&["--dangerously-skip-permissions", "--setting-sources", ""]),
             ..Default::default()
         },
+    };
+    // Auto-memory is keyed by cwd and would carry one room's turn into
+    // another's: off on every local run. At Chat no CLAUDE.md either (the
+    // owner's `~/.claude/CLAUDE.md` included): someone else steers that
+    // turn (round 3 M2).
+    out.env
+        .push(("CLAUDE_CODE_DISABLE_AUTO_MEMORY".into(), "1".into()));
+    if tier == Tier::Chat {
+        out.env
+            .push(("CLAUDE_CODE_DISABLE_CLAUDE_MDS".into(), "1".into()));
     }
+    out
 }
 
 /// Goes into one comma-separated flag: a comma or a paren would split or
@@ -206,18 +303,31 @@ const UNSAFE_GIT: &[&str] = &[
     "-c",
     "-C",
     "-o",
+    "-O",
 ];
 
-/// An exact T2 command: no wildcard, no shell syntax, no git option that
-/// writes, reads outside the folder or loads config.
+/// An exact T2 command: `git status|diff|log` only (L2), no wildcard, no
+/// shell syntax, no git option that writes, reads outside the folder or
+/// loads config; `diff` and `log` with `--no-ext-diff --no-textconv` (H1).
 pub fn is_safe_t2_command(p: &str) -> bool {
     let p = p.trim();
+    let words: Vec<&str> = p.split_whitespace().collect();
+    let sub = words.get(1).copied().unwrap_or("");
     fits_one_rule(p)
-        && !p.contains(['*', ':', ';', '&', '|', '>', '<', '$', '`', '\\', '\'', '"'])
-        && !p.split_whitespace().any(|w| {
-            UNSAFE_GIT
-                .iter()
-                .any(|bad| w == *bad || w.starts_with(&format!("{bad}=")))
+        && !p.contains([
+            '*', ':', ';', '&', '|', '>', '<', '$', '`', '\\', '\'', '"', '\n',
+        ])
+        && words.first() == Some(&"git")
+        && T2_GIT_SUBCOMMANDS.contains(&sub)
+        && (sub == "status"
+            || (words.contains(&"--no-ext-diff") && words.contains(&"--no-textconv")))
+        && !words.iter().any(|w| {
+            UNSAFE_GIT.iter().any(|bad| {
+                w == bad
+                    || w.starts_with(&format!("{bad}="))
+                    // `-O<file>`, `-c<k=v>`, `-C<dir>`: short options glued to a value
+                    || (bad.len() == 2 && !bad.starts_with("--") && w.starts_with(bad))
+            })
         })
 }
 
@@ -240,10 +350,14 @@ mod tests {
         DEFAULT_T2_ALLOW.iter().map(|s| s.to_string()).collect()
     }
 
+    fn repo() -> Option<&'static Path> {
+        Some(Path::new("/home/u/proj"))
+    }
+
     #[test]
     fn restricted_on_every_tier_but_t3_which_drops_all_settings() {
         for t in [Tier::Chat, Tier::T0, Tier::T1, Tier::T2] {
-            let a = claude_args(t, &allow(), &[]);
+            let a = claude_args(t, &allow(), &[], repo());
             assert!(a.args.contains(&"--restricted".into()), "{t}");
             assert!(!a.args.iter().any(|x| x.contains("skip-permissions")));
             assert_eq!(
@@ -254,7 +368,7 @@ mod tests {
                 1
             );
         }
-        let t3 = claude_args(Tier::T3, &allow(), &[]);
+        let t3 = claude_args(Tier::T3, &allow(), &[], repo());
         assert_eq!(
             t3.args,
             ["--dangerously-skip-permissions", "--setting-sources", ""]
@@ -262,9 +376,22 @@ mod tests {
     }
 
     #[test]
+    fn memory_is_off_everywhere_and_claude_mds_at_chat() {
+        for t in [Tier::Chat, Tier::T0, Tier::T1, Tier::T2, Tier::T3] {
+            let e = claude_args(t, &allow(), &[], repo()).env;
+            assert!(e.contains(&("CLAUDE_CODE_DISABLE_AUTO_MEMORY".into(), "1".into())));
+            assert_eq!(
+                e.contains(&("CLAUDE_CODE_DISABLE_CLAUDE_MDS".into(), "1".into())),
+                t == Tier::Chat,
+                "{t}"
+            );
+        }
+    }
+
+    #[test]
     fn auto_mode_is_never_used() {
         for t in [Tier::Chat, Tier::T0, Tier::T1, Tier::T2, Tier::T3] {
-            assert!(!claude_args(t, &allow(), &[])
+            assert!(!claude_args(t, &allow(), &[], repo())
                 .args
                 .iter()
                 .any(|a| a == "auto"));
@@ -274,7 +401,7 @@ mod tests {
     #[test]
     fn tools_per_tier() {
         let tools = |t| {
-            let a = claude_args(t, &allow(), &[]).args;
+            let a = claude_args(t, &allow(), &[], repo()).args;
             let i = a.iter().position(|x| x == "--tools").unwrap();
             a[i + 1].clone()
         };
@@ -295,11 +422,26 @@ mod tests {
             "git diff --output=/tmp/x".to_string(),
             "git -c core.pager=sh log".to_string(),
             "git log; curl x".to_string(),
+            "git status\nx".to_string(),
+            "git diff".to_string(),
+            "git diff --no-ext-diff --no-textconv -O/etc/passwd".to_string(),
+            "git grep -O x".to_string(),
+            "git submodule foreach x".to_string(),
+            "npm test".to_string(),
             "".to_string(),
+            "git log --no-ext-diff --no-textconv -p".to_string(),
         ];
-        let a = claude_args(Tier::T2, &pats, &[]);
-        assert_eq!(a.allowed, ["Edit", "Write", "Bash(git status)"]);
-        assert!(claude_args(Tier::T1, &pats, &[])
+        let a = claude_args(Tier::T2, &pats, &[], repo());
+        assert_eq!(
+            a.allowed,
+            [
+                "Edit",
+                "Write",
+                "Bash(git status)",
+                "Bash(git log --no-ext-diff --no-textconv -p)"
+            ]
+        );
+        assert!(claude_args(Tier::T1, &pats, &[], repo())
             .allowed
             .iter()
             .all(|x| !x.starts_with("Bash")));
@@ -310,13 +452,71 @@ mod tests {
         }
     }
 
+    /// round 3 H1: no repo at the work folder's root, no git at all.
+    #[test]
+    fn git_rules_only_in_a_real_repo_and_git_is_pinned_to_it() {
+        let none = claude_args(Tier::T2, &allow(), &[], None);
+        assert_eq!(none.allowed, ["Edit", "Write"]);
+        assert!(!none.env.iter().any(|(k, _)| k == "GIT_DIR"));
+        let a = claude_args(Tier::T2, &allow(), &[], repo());
+        assert_eq!(a.allowed.len(), 2 + DEFAULT_T2_ALLOW.len());
+        let env = |k: &str| {
+            a.env
+                .iter()
+                .find(|(x, _)| x == k)
+                .map(|(_, v)| v.clone())
+                .unwrap_or_default()
+        };
+        assert_eq!(env("GIT_DIR"), "/home/u/proj/.git");
+        assert_eq!(env("GIT_WORK_TREE"), "/home/u/proj");
+        assert_eq!(env("GIT_CEILING_DIRECTORIES"), "/home/u");
+        assert_eq!(env("GIT_CONFIG_NOSYSTEM"), "1");
+        let forced: Vec<(String, String)> = (0..env("GIT_CONFIG_COUNT").parse().unwrap())
+            .map(|i| {
+                (
+                    env(&format!("GIT_CONFIG_KEY_{i}")),
+                    env(&format!("GIT_CONFIG_VALUE_{i}")),
+                )
+            })
+            .collect();
+        for want in [
+            ("core.hooksPath", "/dev/null"),
+            ("diff.external", ""),
+            ("core.attributesFile", "/dev/null"),
+            ("core.fsmonitor", "false"),
+        ] {
+            assert!(
+                forced.contains(&(want.0.to_string(), want.1.to_string())),
+                "{want:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_git_file_or_symlink_is_not_a_repo() {
+        let d = std::env::temp_dir().join(format!("nubi-tier-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(d.join("real/.git")).unwrap();
+        std::fs::create_dir_all(d.join("file")).unwrap();
+        std::fs::write(d.join("file/.git"), "gitdir: ../evil\n").unwrap();
+        assert!(git_repo_root(&d.join("real")).is_some());
+        assert!(git_repo_root(&d.join("file")).is_none());
+        assert!(git_repo_root(&d.join("plain")).is_none());
+        #[cfg(unix)]
+        {
+            std::fs::create_dir_all(d.join("link")).unwrap();
+            std::os::unix::fs::symlink(d.join("real/.git"), d.join("link/.git")).unwrap();
+            assert!(git_repo_root(&d.join("link")).is_none());
+        }
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
     #[test]
     fn running_code_is_a_separate_opt_in() {
         let code = vec!["npm test:*".to_string(), "*".to_string(), ":*".to_string()];
-        let a = claude_args(Tier::T2, &allow(), &code);
+        let a = claude_args(Tier::T2, &allow(), &code, repo());
         assert!(a.allowed.contains(&"Bash(npm test:*)".to_string()));
         assert!(!a.allowed.iter().any(|x| x == "Bash(*)" || x == "Bash(:*)"));
-        assert!(claude_args(Tier::T1, &allow(), &code)
+        assert!(claude_args(Tier::T1, &allow(), &code, repo())
             .allowed
             .iter()
             .all(|x| !x.starts_with("Bash")));
@@ -325,14 +525,24 @@ mod tests {
     #[test]
     fn git_internals_are_protected_from_t1_up() {
         for t in [Tier::T1, Tier::T2] {
-            let a = claude_args(t, &allow(), &[]);
-            assert!(a.disallowed.contains(&"Edit(**/.git/**)".to_string()));
-            assert!(a.disallowed.contains(&"Write(**/.git/**)".to_string()));
+            let a = claude_args(t, &allow(), &[], repo());
+            for rule in [
+                "Edit(**/.git/**)",
+                "Write(**/.git/**)",
+                "Write(**/.git)",
+                "Edit(**/.git)",
+                "Write(**/.GIT/**)",
+                "Write(**/.Git)",
+                "Edit(**/.gIT/**)",
+            ] {
+                assert!(a.disallowed.contains(&rule.to_string()), "{rule}");
+            }
+            assert_eq!(a.disallowed.len(), 32);
         }
-        let t2 = claude_args(Tier::T2, &allow(), &[]);
+        let t2 = claude_args(Tier::T2, &allow(), &[], repo());
         assert!(t2
             .env
-            .contains(&("GIT_CONFIG_VALUE_0".to_string(), "false".to_string())));
+            .contains(&("GIT_CONFIG_KEY_0".to_string(), "core.fsmonitor".to_string())));
     }
 
     #[test]

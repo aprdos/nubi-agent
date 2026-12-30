@@ -3809,6 +3809,14 @@ impl Shared {
         .state_dir()
         .join("claude-mcp.json");
         let turn = local.begin_turn(room_id, &base).await?;
+        // Claude Code keeps a session per cwd: a room whose folder changed
+        // (Chat <-> work folder, another folder picked) cannot resume it.
+        // Failing before the run costs no tokens; the turn loop then starts
+        // a fresh session with the full context (round 3 L12).
+        let same_cwd = local.same_cwd(room_id, &turn.policy.workdir);
+        if !same_cwd && session.is_some_and(|s| s.resume) {
+            anyhow::bail!("the room's work folder changed since its last turn: new session");
+        }
         let out = self.runtime.run_local(prompt, session, &turn.policy).await;
         if let Ok(ref o) = out {
             if let Some(note) = crate::local::policy::denial_notice(&o.denied, turn.policy.tier) {

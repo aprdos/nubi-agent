@@ -18,7 +18,9 @@ pub struct RunPolicy {
     pub claude: ClaudeTierArgs,
     /// The run's own MCP config: proxy URL + nonce, never the token.
     pub mcp_config: PathBuf,
-    /// cwd: a folder from the laptop's allowlist.
+    /// cwd: a folder from the laptop's allowlist at T0..T3; at Chat an empty
+    /// folder of nubi's own, so no `CLAUDE.md` or auto-memory of the owner's
+    /// folder reaches a turn someone else steers (round 3 M2).
     pub workdir: PathBuf,
     /// Also readable (and at T1+ writable): the attachments folder.
     pub add_dirs: Vec<PathBuf>,
@@ -73,6 +75,8 @@ pub struct LocalAgent {
     pub agent_id: String,
     pub owner: String,
     /// The settings hash in the keychain matched service.json at start.
+    /// Informational: every turn checks it again (round 3 M3), so a keyring
+    /// still locked at boot does not pin the service to Chat.
     pub integrity_ok: bool,
     pub proxy: Proxy,
     nubi: NubiClient,
@@ -82,6 +86,9 @@ pub struct LocalAgent {
     /// Re-read service.json and the keychain hash each turn. Off in unit
     /// tests that build a LocalAgent by hand.
     reload: bool,
+    /// The cwd each room's last run had: Claude Code keys sessions by cwd,
+    /// so a room whose folder changed starts a new session (round 3 L12).
+    last_cwd: std::sync::Mutex<std::collections::HashMap<String, PathBuf>>,
 }
 
 /// The laptop's limits for one turn.
@@ -137,6 +144,7 @@ impl LocalAgent {
             plugin_dir,
             attachments_dir,
             reload: true,
+            last_cwd: Default::default(),
         }
     }
 
@@ -183,9 +191,12 @@ impl LocalAgent {
         {
             return fail("service.json changed its identity or harness since start".into());
         }
-        // The backend the service started with, not whatever the file says now.
-        match super::keychain::load_async(&cfg.name, self.cfg.secret_backend).await {
-            Ok(s) if s.settings_hash == cfg.security_hash() && self.integrity_ok => Limits {
+        // The backend the file names now (round 3 L7: a `set` that moved
+        // the secret applies on the next turn). It is covered by the hash,
+        // and macOS reads nothing but the Keychain (round 3 M1). Computed
+        // again every turn, not pinned to the start (round 3 M3).
+        match super::keychain::load_async(&cfg.name, cfg.secret_backend).await {
+            Ok(s) if s.settings_hash == cfg.security_hash() => Limits {
                 cfg,
                 integrity_ok: true,
             },
@@ -284,24 +295,30 @@ impl LocalAgent {
             workdirs,
             remote.as_ref().and_then(|r| r.workdir_id.as_deref()),
         );
-        let workdir = match wd.map(|w| {
+        let mut workdir = match wd.map(|w| {
             super::workdir::validate(
                 &w.path,
                 &home,
                 &[self.runs_dir.clone(), super::config::state_root()],
             )
         }) {
-            Some(Ok(p)) => p,
+            Some(Ok(p)) => Some(p),
             other => {
                 if let Some(Err(e)) = other {
                     eprintln!("[nubi-agent] work folder refused ({e}); running at Chat");
                 }
                 tier = Tier::Chat;
-                let empty = dir.join("empty");
-                std::fs::create_dir_all(&empty)?;
-                empty
+                None
             }
         };
+        if tier == Tier::Chat {
+            workdir = None;
+        }
+        let workdir = match workdir {
+            Some(p) => p,
+            None => self.chat_dir(&dir)?,
+        };
+        let repo = tier::git_repo_root(&workdir).map(Path::to_path_buf);
 
         let grant = self.proxy.grant(Grant {
             trigger_room: room.to_string(),
@@ -342,7 +359,12 @@ impl LocalAgent {
         Ok(TurnGrant {
             policy: RunPolicy {
                 tier,
-                claude: tier::claude_args(tier, &limits.cfg.t2_allow, &limits.cfg.t2_run_code),
+                claude: tier::claude_args(
+                    tier,
+                    &limits.cfg.t2_allow,
+                    &limits.cfg.t2_run_code,
+                    repo.as_deref(),
+                ),
                 mcp_config,
                 workdir,
                 add_dirs: self.attachments_dir.iter().cloned().collect(),
@@ -352,6 +374,41 @@ impl LocalAgent {
             _grant: grant,
             dir,
         })
+    }
+}
+
+impl LocalAgent {
+    /// The cwd of a Chat turn: one empty folder of nubi's own, the same for
+    /// every Chat turn so a shared room's session resumes. Chat has no file
+    /// tools, so nothing writes there; if something did, the turn gets a
+    /// fresh empty folder of its own instead.
+    fn chat_dir(&self, run_dir: &Path) -> std::io::Result<PathBuf> {
+        let chat = self.runs_dir.join("chat");
+        create_private_dir(&chat)?;
+        let empty = std::fs::read_dir(&chat)
+            .map(|mut d| d.next().is_none())
+            .unwrap_or(false);
+        if empty {
+            return Ok(chat);
+        }
+        eprintln!(
+            "[nubi-agent] {} is not empty: this Chat turn gets its own folder",
+            chat.display()
+        );
+        let own = run_dir.join("empty");
+        create_private_dir(&own)?;
+        Ok(own)
+    }
+
+    /// Whether a run in `room` may resume its session in `cwd`: not when
+    /// the room's last run here had another folder (Claude Code keys
+    /// sessions by cwd, round 3 L12). Records `cwd` for the next turn.
+    pub fn same_cwd(&self, room: &str, cwd: &Path) -> bool {
+        let mut m = self.last_cwd.lock().unwrap_or_else(|e| e.into_inner());
+        match m.insert(room.to_string(), cwd.to_path_buf()) {
+            Some(prev) => prev == cwd,
+            None => true,
+        }
     }
 }
 
@@ -471,6 +528,25 @@ mod tests {
             None,
         );
         assert_eq!(local.limits().await.max_tier(), Tier::T2);
+        // round 3 M3: a keychain miss at start (integrity false then) does
+        // not pin the service to Chat once the hash reads fine.
+        let late = LocalAgent::new(
+            cfg.clone(),
+            "a".into(),
+            "o".into(),
+            false,
+            local.proxy.clone(),
+            NubiClient::new("http://127.0.0.1:9", "t", "s", "a"),
+            dir.join("runs2"),
+            None,
+            None,
+        );
+        assert_eq!(late.limits().await.max_tier(), Tier::T2);
+        // round 3 L12: a room whose cwd changed does not resume
+        assert!(late.same_cwd("r", Path::new("/w/a")));
+        assert!(late.same_cwd("r", Path::new("/w/a")));
+        assert!(!late.same_cwd("r", Path::new("/w/b")));
+        assert!(late.same_cwd("r2", Path::new("/w/b")));
         // `service set --max-tier T0`: file and hash together
         cfg.max_tier = Tier::T0;
         secret.settings_hash = cfg.security_hash();
