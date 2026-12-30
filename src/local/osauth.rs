@@ -56,10 +56,20 @@ fn confirm_native(name: &str, reason: &str) -> anyhow::Result<()> {
             "not confirmed: widening needs the agent's name typed on a terminal, not piped in"
         );
     }
-    eprintln!("{reason}\nType the agent's name ({name}) to confirm:");
-    let mut line = String::new();
-    std::io::stdin().read_line(&mut line)?;
-    typed_matches(name, &line)
+    eprintln!("{reason}\nType the agent's name ({name}) to confirm (2 min):");
+    // Bounded like Touch ID (round 5 L10): a prompt nobody answers must not
+    // hold the settings lock forever.
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut line = String::new();
+        let r = std::io::stdin().read_line(&mut line).map(|_| line);
+        let _ = tx.send(r);
+    });
+    match rx.recv_timeout(std::time::Duration::from_secs(120)) {
+        Ok(Ok(line)) => typed_matches(name, &line),
+        Ok(Err(e)) => Err(e.into()),
+        Err(_) => anyhow::bail!("not confirmed (timed out)"),
+    }
 }
 
 #[cfg_attr(target_os = "macos", allow(dead_code))]

@@ -360,11 +360,22 @@ fn settings_lock(name: &str) -> anyhow::Result<SettingsLock> {
         .truncate(false)
         .write(true)
         .open(&path)?;
-    // SAFETY: flock on a descriptor we own; blocks until the other ends.
-    if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX) } != 0 {
-        anyhow::bail!("cannot lock {}", path.display());
+    // Waited for up to 2 min, like Windows: a `set` left at its prompt
+    // never hangs the desktop's install or uninstall (round 5 L10).
+    for _ in 0..1200 {
+        // SAFETY: flock on a descriptor we own, non-blocking.
+        if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+            return Ok(SettingsLock(f, path));
+        }
+        let e = std::io::Error::last_os_error();
+        if e.raw_os_error() != Some(libc::EWOULDBLOCK) {
+            anyhow::bail!("cannot lock {}: {e}", path.display());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
     }
-    Ok(SettingsLock(f, path))
+    anyhow::bail!(
+        "another nubi-agent install, set or uninstall for {name} is still running; try again when it ends"
+    )
 }
 
 /// Windows (P3): the lock file opened with no sharing, so a second opener
@@ -758,7 +769,17 @@ fn set(name: &str, ch: SetChange) -> anyhow::Result<()> {
     } else {
         None
     };
+    let (old_path, old_harness, old_backend) = (
+        cfg.path_env.clone(),
+        cfg.harness_path.clone(),
+        cfg.secret_backend,
+    );
     let widened = apply_change(&mut cfg, &ch, &home, reset)?;
+    // Where the secret goes, decided before the prompt so it names that
+    // place (round 5 L11).
+    if ch.reset_security {
+        cfg.secret_backend = keychain::preferred();
+    }
     if widened {
         super::osauth::confirm(
             name,
@@ -768,14 +789,36 @@ fn set(name: &str, ch: SetChange) -> anyhow::Result<()> {
             ),
         )?;
     }
-    // The secret first, then the file naming where it went (durian M7): a
-    // backend that changed since install is recorded, never lost, and is
-    // signed with the rest (round 3 M1).
-    if ch.reset_security {
-        cfg.secret_backend = keychain::preferred();
+    // The secret first, then the file naming where it went (durian M7),
+    // signed with the rest (round 3 M1). Exactly where the prompt said: a
+    // keyring that is down never moves the token into the plaintext file
+    // (round 5 L11). Only a token already in the file may stay there.
+    secret.settings_hash = cfg.security_hash();
+    if let Err(e) = keychain::store_to(name, &secret, cfg.secret_backend) {
+        if cfg.secret_backend == old_backend || old_backend != keychain::Backend::File {
+            anyhow::bail!(
+                "nothing changed: the token could not be stored in {} ({e}). Unlock the \
+                 keyring (or start the Secret Service) and run this again",
+                cfg.secret_backend.as_str()
+            );
+        }
+        eprintln!(
+            "[nubi-agent] {} is not reachable ({e}); the token stays in its 0600 file",
+            cfg.secret_backend.as_str()
+        );
+        cfg.secret_backend = old_backend;
+        secret.settings_hash = cfg.security_hash();
+        keychain::store_to(name, &secret, old_backend)?;
     }
-    store_signed(name, &mut cfg, &mut secret)?;
     cfg.save()?;
+    // A running service pinned PATH and the harness at its start: a reset
+    // that changed either restarts it, else every turn would run at Chat
+    // until the next login (round 5 L11).
+    let restarted =
+        (cfg.path_env != old_path || cfg.harness_path != old_harness) && stop_running(name, true);
+    if restarted && autostart::xdg_only(name) {
+        spawn_detached(name)?;
+    }
     print_json(&serde_json::json!({
         "ok": true,
         "max_tier": cfg.max_tier,
@@ -783,7 +826,11 @@ fn set(name: &str, ch: SetChange) -> anyhow::Result<()> {
         "t2_allow": cfg.t2_allow,
         "t2_run_code": cfg.t2_run_code,
         "secret": cfg.secret_backend.as_str(),
-        "note": "a running service picks this up on its next turn",
+        "note": if restarted {
+            "PATH or the harness changed: the running service was restarted to pick it up"
+        } else {
+            "a running service picks this up on its next turn"
+        },
     }));
     Ok(())
 }
@@ -864,7 +911,12 @@ async fn load_secret(name: &str, backend: Backend) -> anyhow::Result<Secret> {
             Ok(s) => return Ok(s),
             // A Secret Service not up yet, or a keychain still locked after
             // a restart (round 4 L6), is waited for; a missing item is not.
-            Err(e) if backend != Backend::File && !keychain::is_missing(&e) && tries < 10 => {
+            Err(e)
+                if backend != Backend::File
+                    && keychain::supported(backend)
+                    && !keychain::is_missing(&e)
+                    && tries < 10 =>
+            {
                 eprintln!(
                     "[nubi-agent] secret not readable yet ({e}); retrying in {}s",
                     wait.as_secs()
@@ -1190,10 +1242,12 @@ async fn run_locked(name: &str) -> anyhow::Result<()> {
         Ok(s) => s,
         // A missing secret, or a backend this OS refuses, is not fixed by
         // waiting: a locked keychain is (restart, round 4 L6).
+        // A backend this OS cannot read (a hand-edited service.json) stops
+        // too, instead of a restart every few minutes (round 5 L12).
         Err(e)
             if keychain::is_missing(&e)
                 || cfg.secret_backend == Backend::File
-                || (cfg!(target_os = "macos") && cfg.secret_backend != Backend::Keychain) =>
+                || !keychain::supported(cfg.secret_backend) =>
         {
             return Err(permanent(format!("the agent's secret is unreadable ({e})")))
         }
@@ -1543,6 +1597,14 @@ pub mod autostart {
         std::fs::create_dir_all(x.parent().unwrap_or(Path::new(".")))?;
         std::fs::write(&x, xdg_desktop(&cfg.name, &exe))?;
         Ok("xdg_autostart".into())
+    }
+
+    /// Registered through xdg autostart only: nothing restarts a stopped
+    /// service but us.
+    pub fn xdg_only(name: &str) -> bool {
+        xdg_path(name).is_some_and(|p| p.exists())
+            && !unit_path(name).is_some_and(|p| p.exists())
+            && !plist_path(name).is_some_and(|p| p.exists())
     }
 
     /// Stop and remove whatever was registered; true if anything was.

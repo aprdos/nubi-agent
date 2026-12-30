@@ -93,6 +93,16 @@ pub fn preferred() -> Backend {
     }
 }
 
+/// Whether this OS can read `backend` at all: the file everywhere (macOS
+/// only under tests), the Keychain on macOS, Secret Service on Linux.
+pub fn supported(backend: Backend) -> bool {
+    match backend {
+        Backend::File => !cfg!(target_os = "macos") || forced_dir().is_some(),
+        Backend::Keychain => cfg!(target_os = "macos"),
+        Backend::SecretService => cfg!(target_os = "linux"),
+    }
+}
+
 /// No secret is stored for this agent at all: a restart cannot help
 /// (unlike a keychain that is locked or a Secret Service not up yet).
 #[derive(Debug)]
