@@ -445,6 +445,13 @@ fn main() -> anyhow::Result<()> {
     // threaded (K-LOCALAGENT durian L14): set_var with other threads running
     // is unsound.
     let argv: Vec<std::ffi::OsString> = std::env::args_os().collect();
+    // K-LOCALAGENT: `nubi-git` of a T2 run (round 4 M1/M2). No runtime.
+    if argv
+        .get(1)
+        .is_some_and(|a| a == nubi_agent::local::gitwrap::SUBCOMMAND)
+    {
+        std::process::exit(nubi_agent::local::gitwrap::main(&argv[2..]));
+    }
     if argv.get(1).is_some_and(|a| a == "service") {
         nubi_agent::local::service::before_runtime(&argv[1..]);
     }

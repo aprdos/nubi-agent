@@ -356,15 +356,41 @@ impl LocalAgent {
         eprintln!(
             "[nubi-agent] {room}: tier {tier} (owner-private: {owner_private}, ceiling {max})"
         );
+        let mut claude = tier::claude_args(
+            tier,
+            &limits.cfg.t2_allow,
+            &limits.cfg.t2_run_code,
+            repo.as_deref(),
+        );
+        // The run's PATH: the signed one whenever the hash checks out now,
+        // even if the keychain was locked at boot and the service took the
+        // login shell's (round 4 L5).
+        let base_path = if limits.integrity_ok {
+            super::service::signed_path(&limits.cfg)
+        } else {
+            std::env::var("PATH").unwrap_or_default()
+        };
+        // T2 in a repo: `nubi-git` first on PATH, from the run's own folder
+        // (round 4 M1/M2).
+        let path = match (tier, repo.as_deref()) {
+            (Tier::T2, Some(repo)) => {
+                let bin = dir.join("bin");
+                create_private_dir(&bin)?;
+                super::gitwrap::install(
+                    &bin,
+                    &std::env::current_exe()?,
+                    repo,
+                    &self.attachments_dir.iter().cloned().collect::<Vec<_>>(),
+                )?;
+                super::gitwrap::path_with(&bin, &base_path)
+            }
+            _ => base_path,
+        };
+        claude.env.push(("PATH".into(), path));
         Ok(TurnGrant {
             policy: RunPolicy {
                 tier,
-                claude: tier::claude_args(
-                    tier,
-                    &limits.cfg.t2_allow,
-                    &limits.cfg.t2_run_code,
-                    repo.as_deref(),
-                ),
+                claude,
                 mcp_config,
                 workdir,
                 add_dirs: self.attachments_dir.iter().cloned().collect(),

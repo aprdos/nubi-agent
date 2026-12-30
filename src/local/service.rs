@@ -300,6 +300,8 @@ async fn install(
 
 fn uninstall(name: &str) -> anyhow::Result<()> {
     check_name(name)?;
+    // Not while an install or `set` is writing (round 4 L8).
+    let _settings = settings_lock(name)?;
     let removed = autostart::unregister(name);
     // Also a run the desktop app started itself (durian L9).
     stop_running(name, false);
@@ -335,9 +337,8 @@ fn store_signed(name: &str, cfg: &mut ServiceConfig, secret: &mut Secret) -> any
     if went != cfg.secret_backend {
         cfg.secret_backend = went;
         secret.settings_hash = cfg.security_hash();
-        if keychain::store(name, secret)? != went {
-            anyhow::bail!("the secret store changed while saving; run the command again");
-        }
+        // Into the same place, no second probe (round 4 L9).
+        keychain::store_to(name, secret, went)?;
     }
     Ok(())
 }
@@ -366,37 +367,43 @@ fn settings_lock(name: &str) -> anyhow::Result<SettingsLock> {
     Ok(SettingsLock(f, path))
 }
 
-/// Windows (P3): an exclusive create, waited for up to 2 min; a lock left
-/// by a crash older than that is taken over.
+/// Windows (P3): the lock file opened with no sharing, so a second opener
+/// fails until the first handle closes, which a crash does too (round 4
+/// L8: no takeover of a lock a live `set` still holds at its prompt).
+/// Waited for up to 2 min.
 #[cfg(not(unix))]
 fn settings_lock(name: &str) -> anyhow::Result<SettingsLock> {
     let path = config::agent_dir(name).join("settings.lock");
     std::fs::create_dir_all(path.parent().unwrap_or(Path::new(".")))?;
     for _ in 0..1200 {
-        match std::fs::OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .open(&path)
-        {
-            Ok(f) => return Ok(SettingsLock(f, path)),
-            Err(_) => std::thread::sleep(std::time::Duration::from_millis(100)),
+        if let Ok(f) = exclusive_open(&path) {
+            return Ok(SettingsLock(f, path));
         }
+        std::thread::sleep(std::time::Duration::from_millis(100));
     }
-    let _ = std::fs::remove_file(&path);
-    Ok(SettingsLock(
-        std::fs::OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .open(&path)?,
-        path,
-    ))
+    anyhow::bail!(
+        "another nubi-agent install, set or uninstall for {name} is still running; try again when it ends"
+    )
 }
 
-#[cfg(not(unix))]
-impl Drop for SettingsLock {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.1);
-    }
+/// Open (creating) `path` with no sharing: held until the handle closes.
+#[cfg(windows)]
+fn exclusive_open(path: &Path) -> std::io::Result<std::fs::File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .share_mode(0)
+        .open(path)
+}
+
+#[cfg(all(not(unix), not(windows)))]
+fn exclusive_open(path: &Path) -> std::io::Result<std::fs::File> {
+    std::fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .open(path)
 }
 
 /// Start `service run --name` in the background, outside this process's
@@ -407,11 +414,7 @@ fn spawn_detached(name: &str) -> anyhow::Result<()> {
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        cmd.process_group(0);
-    }
+    super::proc::new_session(&mut cmd);
     super::proc::no_window(&mut cmd).spawn()?;
     Ok(())
 }
@@ -859,7 +862,9 @@ async fn load_secret(name: &str, backend: Backend) -> anyhow::Result<Secret> {
     loop {
         match keychain::load(name, backend) {
             Ok(s) => return Ok(s),
-            Err(e) if backend == Backend::SecretService && tries < 10 => {
+            // A Secret Service not up yet, or a keychain still locked after
+            // a restart (round 4 L6), is waited for; a missing item is not.
+            Err(e) if backend != Backend::File && !keychain::is_missing(&e) && tries < 10 => {
                 eprintln!(
                     "[nubi-agent] secret not readable yet ({e}); retrying in {}s",
                     wait.as_secs()
@@ -1016,16 +1021,7 @@ pub fn before_runtime(argv: &[std::ffi::OsString]) {
     let trusted = keychain::load(&name, cfg.secret_backend)
         .is_ok_and(|s| s.settings_hash == cfg.security_hash());
     let path = if trusted {
-        let mut path = cfg
-            .harness_path
-            .parent()
-            .map(|p| p.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        if !cfg.path_env.is_empty() {
-            path.push(if cfg!(windows) { ';' } else { ':' });
-            path.push_str(&cfg.path_env);
-        }
-        super::detect::absolute_only(&path)
+        signed_path(&cfg)
     } else {
         super::detect::login_path_blocking().unwrap_or_else(|| "/usr/bin:/bin".into())
     };
@@ -1038,6 +1034,20 @@ pub fn before_runtime(argv: &[std::ffi::OsString]) {
     let _ = PRE_RUN.set(PreRun {
         path_trusted: trusted,
     });
+}
+
+/// The PATH service.json signs: the harness's folder, then `path_env`.
+pub fn signed_path(cfg: &ServiceConfig) -> String {
+    let mut path = cfg
+        .harness_path
+        .parent()
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    if !cfg.path_env.is_empty() {
+        path.push(if cfg!(windows) { ';' } else { ':' });
+        path.push_str(&cfg.path_env);
+    }
+    super::detect::absolute_only(&path)
 }
 
 /// Create `dir` 0700 (and its parents) and check it is ours and private.
@@ -1084,22 +1094,13 @@ fn single_instance(name: &str) -> anyhow::Result<Option<std::fs::File>> {
     Ok((r == 0).then_some(f))
 }
 
-/// Windows (P3): an exclusive create of the lock file; a stale one from a
-/// crash is replaced once its pid is gone.
+/// Windows (P3): the lock file opened with no sharing for the life of the
+/// process: atomic, and released by a crash (round 4 L11).
 #[cfg(not(unix))]
 fn single_instance(name: &str) -> anyhow::Result<Option<std::fs::File>> {
     let path = config::lock_path(name);
     std::fs::create_dir_all(path.parent().unwrap_or(Path::new(".")))?;
-    if running_pid(name).is_some() {
-        return Ok(None);
-    }
-    let _ = std::fs::remove_file(&path);
-    Ok(Some(
-        std::fs::OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .open(&path)?,
-    ))
+    Ok(exclusive_open(&path).ok())
 }
 
 /// An error a restart cannot fix: the service stops with a status instead
@@ -1141,6 +1142,10 @@ async fn run(name: &str) -> anyhow::Result<()> {
         eprintln!("[nubi-agent] {name} is already running here; this one exits");
         return Ok(());
     };
+    // The pid file from the moment the lock is held, so a reinstall finds
+    // a service still waiting for its secret, and gone on every way out
+    // (round 4 L7, L8).
+    let _pid = PidFile::write(name);
     match run_locked(name).await {
         // Stopped by a reinstall: exit non-zero, so launchd (KeepAlive
         // SuccessfulExit=false) or systemd (on-failure) starts the new
@@ -1183,9 +1188,13 @@ async fn run_locked(name: &str) -> anyhow::Result<()> {
     let path_trusted = PRE_RUN.get().is_some_and(|p| p.path_trusted);
     let secret = match load_secret(name, cfg.secret_backend).await {
         Ok(s) => s,
-        // A missing file, or a backend this OS refuses, is not fixed by
-        // waiting: a locked keychain is (restart).
-        Err(e) if cfg.secret_backend == Backend::File || cfg!(target_os = "macos") => {
+        // A missing secret, or a backend this OS refuses, is not fixed by
+        // waiting: a locked keychain is (restart, round 4 L6).
+        Err(e)
+            if keychain::is_missing(&e)
+                || cfg.secret_backend == Backend::File
+                || (cfg!(target_os = "macos") && cfg.secret_backend != Backend::Keychain) =>
+        {
             return Err(permanent(format!("the agent's secret is unreadable ({e})")))
         }
         Err(e) => return Err(e),
@@ -1202,8 +1211,6 @@ async fn run_locked(name: &str) -> anyhow::Result<()> {
             cfg.harness_path.display()
         )));
     }
-    let _ = std::fs::write(pid_path(name), std::process::id().to_string());
-
     let nubi = match crate::nubi::NubiClient::connect(&secret.url, &secret.token).await {
         Ok(n) => n,
         Err(e) if is_token_refusal(&e) => return Err(permanent(e.to_string())),
@@ -1296,8 +1303,29 @@ async fn run_locked(name: &str) -> anyhow::Result<()> {
     // Every harness run ends with the service (durian M6): launchd does not
     // kill the runs' own process groups.
     crate::harness::kill_all_runs();
-    let _ = std::fs::remove_file(pid_path(name));
     r
+}
+
+/// This process's pid in the pid file while it runs.
+struct PidFile(PathBuf);
+
+impl PidFile {
+    fn write(name: &str) -> PidFile {
+        let path = pid_path(name);
+        let _ = std::fs::write(&path, std::process::id().to_string());
+        PidFile(path)
+    }
+}
+
+impl Drop for PidFile {
+    fn drop(&mut self) {
+        // Only our own: a newer run may have written its pid since.
+        if std::fs::read_to_string(&self.0)
+            .is_ok_and(|p| p.trim() == std::process::id().to_string())
+        {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
 }
 
 /// Ctrl-C or SIGTERM (launchctl bootout, systemctl stop, uninstall).

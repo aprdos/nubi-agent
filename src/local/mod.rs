@@ -4,6 +4,7 @@
 
 pub mod config;
 pub mod detect;
+pub mod gitwrap;
 pub mod keychain;
 pub mod osauth;
 pub mod policy;

@@ -107,9 +107,21 @@ pub fn dot_git_spellings() -> Vec<String> {
 /// `.git` *file* (a `gitdir:` pointer to a planted repo), in every case
 /// spelling (round 3 H1).
 pub fn protected_paths() -> Vec<String> {
+    let mut names = dot_git_spellings();
+    if cfg!(windows) {
+        // Names Windows resolves to `.git` too (round 4 L3): the 8.3 short
+        // name, a trailing dot or space, and the NTFS stream syntax.
+        for g in dot_git_spellings() {
+            let bare = &g[1..];
+            names.push(format!("{bare}~1"));
+            names.push(format!("{g}."));
+            names.push(format!("{g} "));
+            names.push(format!("{g}::$INDEX_ALLOCATION"));
+        }
+    }
     let mut out = Vec::new();
     for tool in ["Edit", "Write"] {
-        for g in dot_git_spellings() {
+        for g in &names {
             out.push(format!("{tool}(**/{g})"));
             out.push(format!("{tool}(**/{g}/**)"));
         }
@@ -117,48 +129,10 @@ pub fn protected_paths() -> Vec<String> {
     out
 }
 
-/// Git settings forced on every T2 run, above any repo config: no
-/// fsmonitor or hooks (`git status` runs `post-index-change`, Git for
-/// Windows runs `#!` hooks: L1), no external diff, no attributes file
-/// outside the repo, no pager. `GIT_CONFIG_NOSYSTEM` drops /etc/gitconfig.
-pub const T2_GIT_CONFIG: &[(&str, &str)] = &[
-    ("core.fsmonitor", "false"),
-    ("core.hooksPath", "/dev/null"),
-    ("core.pager", "cat"),
-    ("core.attributesFile", "/dev/null"),
-    ("diff.external", ""),
-];
-
-/// The env of a T2 run. With a repo (`<workdir>/.git` a real folder), git
-/// is pinned to it: `GIT_DIR`, `GIT_WORK_TREE` and the ceiling, so a
-/// planted `.git` file or a folder above never decides which repo (and
-/// which config) git reads (round 3 H1).
-pub fn t2_git_env(repo: Option<&Path>) -> Vec<(String, String)> {
-    let mut env: Vec<(String, String)> = vec![
-        ("GIT_CONFIG_NOSYSTEM".into(), "1".into()),
-        ("GIT_CONFIG_COUNT".into(), T2_GIT_CONFIG.len().to_string()),
-        ("GIT_PAGER".into(), "cat".into()),
-        ("PAGER".into(), "cat".into()),
-    ];
-    for (i, (k, v)) in T2_GIT_CONFIG.iter().enumerate() {
-        env.push((format!("GIT_CONFIG_KEY_{i}"), k.to_string()));
-        env.push((format!("GIT_CONFIG_VALUE_{i}"), v.to_string()));
-    }
-    if let Some(wd) = repo {
-        env.push((
-            "GIT_DIR".into(),
-            wd.join(".git").to_string_lossy().into_owned(),
-        ));
-        env.push(("GIT_WORK_TREE".into(), wd.to_string_lossy().into_owned()));
-        if let Some(parent) = wd.parent() {
-            env.push((
-                "GIT_CEILING_DIRECTORIES".into(),
-                parent.to_string_lossy().into_owned(),
-            ));
-        }
-    }
-    env
-}
+/// Raw git is never a T2 command (round 4 L1): Claude Code auto-allows its
+/// own read-only git (`git show`, `git log -p`, `git blame`), which runs
+/// textconv and filter drivers. T2 reaches git through `nubi-git` only.
+pub const RAW_GIT_DENY: &str = "Bash(git:*)";
 
 /// `<workdir>` when `<workdir>/.git` is a real folder (not a file, not a
 /// symlink): only then do the T2 git rules apply (round 3 H1). A subfolder
@@ -188,6 +162,9 @@ pub struct ClaudeTierArgs {
     pub allowed: Vec<String>,
     pub disallowed: Vec<String>,
     pub env: Vec<(String, String)>,
+    /// Appended to the system prompt: the exact commands this turn may run
+    /// (round 4 L2), so the model does not guess at forms that are refused.
+    pub note: Option<String>,
 }
 
 /// Claude Code 2.1.322 flags for `tier`.
@@ -203,9 +180,11 @@ pub struct ClaudeTierArgs {
 ///   `acceptEdits`: headless tests showed it lets `echo x > f` through Bash
 ///   at T2 without the allowlist.
 /// - `auto` (classifier) is never used.
-/// - T2: `t2_allow` are exact commands, used only when `repo` is set (see
-///   [`git_repo_root`]); `t2_run_code` are the owner's opt-in patterns that
-///   run code from the folder (`npm test:*`).
+/// - T2: `t2_allow` are exact git commands, run as `nubi-git ...` (see
+///   [`super::gitwrap`]) and only when `repo` is set (see
+///   [`git_repo_root`]); raw `git` is denied. `t2_run_code` are the owner's
+///   opt-in patterns that run code from the folder (`npm test:*`); they get
+///   no git pin (round 4 M1).
 pub fn claude_args(
     tier: Tier,
     t2_allow: &[String],
@@ -237,29 +216,34 @@ pub fn claude_args(
             args: locked("Read,Grep,Glob,Edit,Write"),
             allowed: strs(&["Edit", "Write"]),
             disallowed: protected_paths(),
-            env: Vec::new(),
+            ..Default::default()
         },
         Tier::T2 => {
             let mut allowed = strs(&["Edit", "Write"]);
-            if repo.is_some() {
-                allowed.extend(
-                    t2_allow
-                        .iter()
-                        .filter(|p| is_safe_t2_command(p))
-                        .map(|p| format!("Bash({})", p.trim())),
-                );
-            }
-            allowed.extend(
-                t2_run_code
+            let git: Vec<String> = if repo.is_some() {
+                t2_allow
                     .iter()
-                    .filter(|p| is_safe_run_code_pattern(p))
-                    .map(|p| format!("Bash({})", p.trim())),
-            );
+                    .filter(|p| is_safe_t2_command(p))
+                    .filter_map(|p| p.trim().strip_prefix("git "))
+                    .map(|rest| format!("{} {rest}", super::gitwrap::WRAPPER))
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            let code: Vec<String> = t2_run_code
+                .iter()
+                .filter(|p| is_safe_run_code_pattern(p))
+                .map(|p| p.trim().to_string())
+                .collect();
+            allowed.extend(git.iter().chain(&code).map(|c| format!("Bash({c})")));
+            let mut disallowed = protected_paths();
+            disallowed.push(RAW_GIT_DENY.into());
             ClaudeTierArgs {
                 args: locked("Read,Grep,Glob,Edit,Write,Bash"),
                 allowed,
-                disallowed: protected_paths(),
-                env: t2_git_env(repo),
+                disallowed,
+                env: Vec::new(),
+                note: Some(t2_note(&git, &code, repo.is_some())),
             }
         }
         Tier::T3 => ClaudeTierArgs {
@@ -282,6 +266,37 @@ pub fn claude_args(
             .push(("CLAUDE_CODE_DISABLE_CLAUDE_MDS".into(), "1".into()));
     }
     out
+}
+
+/// What a T2 turn is told about its shell (round 4 L2).
+fn t2_note(git: &[String], code: &[String], repo: bool) -> String {
+    let list = |v: &[String]| {
+        v.iter()
+            .map(|c| format!("`{c}`"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let mut s = String::from("Shell commands on this computer: only these run, each exactly as written, alone (no `;`, `&&`, pipes or redirects): ");
+    if git.is_empty() {
+        s.push_str(if repo {
+            "no git command. "
+        } else {
+            "no git command (the work folder is not the root of a git repository). "
+        });
+    } else {
+        s.push_str(&format!(
+            "{}. Use `nubi-git`, never `git`: plain `git` is refused. ",
+            list(git)
+        ));
+    }
+    if !code.is_empty() {
+        s.push_str(&format!(
+            "Commands the owner allowed that run code from the folder (`:*` means any arguments): {}. ",
+            list(code)
+        ));
+    }
+    s.push_str("Read-only commands like `cat`, `ls` or `grep` on files inside the work folder may also work. Anything else is refused; say what you needed instead of retrying.");
+    s
 }
 
 /// The only settings a local run gets on the command line.
@@ -343,8 +358,12 @@ pub fn is_safe_t2_command(p: &str) -> bool {
 pub fn is_safe_run_code_pattern(p: &str) -> bool {
     let p = p.trim();
     let head = p.strip_suffix(":*").unwrap_or(p);
+    let first = head.split_whitespace().next().unwrap_or("");
     fits_one_rule(p)
         && !head.is_empty()
+        // git is `nubi-git` only, never run-code (round 4 L1)
+        && first != "git"
+        && first != super::gitwrap::WRAPPER
         && !head.contains(['*', ':', ';', '&', '|', '>', '<', '$', '`'])
         && head.split_whitespace().next().is_some()
 }
@@ -450,8 +469,8 @@ mod tests {
             [
                 "Edit",
                 "Write",
-                "Bash(git status)",
-                "Bash(git log --no-ext-diff --no-textconv -p)"
+                "Bash(nubi-git status)",
+                "Bash(nubi-git log --no-ext-diff --no-textconv -p)"
             ]
         );
         assert!(claude_args(Tier::T1, &pats, &[], repo())
@@ -466,43 +485,34 @@ mod tests {
     }
 
     /// round 3 H1: no repo at the work folder's root, no git at all.
+    /// round 4 M1: the pin lives in `nubi-git`, never in the run's env, so
+    /// run-code commands get no `GIT_*` of ours.
     #[test]
-    fn git_rules_only_in_a_real_repo_and_git_is_pinned_to_it() {
+    fn git_rules_only_in_a_real_repo_through_nubi_git_and_no_git_env() {
         let none = claude_args(Tier::T2, &allow(), &[], None);
         assert_eq!(none.allowed, ["Edit", "Write"]);
-        assert!(!none.env.iter().any(|(k, _)| k == "GIT_DIR"));
-        let a = claude_args(Tier::T2, &allow(), &[], repo());
-        assert_eq!(a.allowed.len(), 2 + DEFAULT_T2_ALLOW.len());
-        let env = |k: &str| {
-            a.env
-                .iter()
-                .find(|(x, _)| x == k)
-                .map(|(_, v)| v.clone())
-                .unwrap_or_default()
-        };
-        assert_eq!(env("GIT_DIR"), "/home/u/proj/.git");
-        assert_eq!(env("GIT_WORK_TREE"), "/home/u/proj");
-        assert_eq!(env("GIT_CEILING_DIRECTORIES"), "/home/u");
-        assert_eq!(env("GIT_CONFIG_NOSYSTEM"), "1");
-        let forced: Vec<(String, String)> = (0..env("GIT_CONFIG_COUNT").parse().unwrap())
-            .map(|i| {
-                (
-                    env(&format!("GIT_CONFIG_KEY_{i}")),
-                    env(&format!("GIT_CONFIG_VALUE_{i}")),
-                )
-            })
-            .collect();
-        for want in [
-            ("core.hooksPath", "/dev/null"),
-            ("diff.external", ""),
-            ("core.attributesFile", "/dev/null"),
-            ("core.fsmonitor", "false"),
-        ] {
-            assert!(
-                forced.contains(&(want.0.to_string(), want.1.to_string())),
-                "{want:?}"
-            );
+        assert!(none
+            .note
+            .as_deref()
+            .unwrap()
+            .contains("not the root of a git repository"));
+        let code = vec!["npm test:*".to_string()];
+        let a = claude_args(Tier::T2, &allow(), &code, repo());
+        assert_eq!(a.allowed.len(), 2 + DEFAULT_T2_ALLOW.len() + 1);
+        for p in DEFAULT_T2_ALLOW {
+            let rule = format!("Bash(nubi-git {})", p.strip_prefix("git ").unwrap());
+            assert!(a.allowed.contains(&rule), "{rule}");
         }
+        assert!(!a.allowed.iter().any(|r| r.starts_with("Bash(git")));
+        assert!(a.disallowed.contains(&RAW_GIT_DENY.to_string()));
+        for t in [Tier::Chat, Tier::T0, Tier::T1, Tier::T2, Tier::T3] {
+            let env = claude_args(t, &allow(), &code, repo()).env;
+            assert!(!env.iter().any(|(k, _)| k.starts_with("GIT_")), "{t}");
+        }
+        // L2: the model is told the exact commands.
+        let note = a.note.unwrap();
+        assert!(note.contains("`nubi-git status`") && note.contains("`npm test:*`"));
+        assert!(note.contains("plain `git` is refused"));
     }
 
     #[test]
@@ -525,10 +535,20 @@ mod tests {
 
     #[test]
     fn running_code_is_a_separate_opt_in() {
-        let code = vec!["npm test:*".to_string(), "*".to_string(), ":*".to_string()];
+        let code = vec![
+            "npm test:*".to_string(),
+            "*".to_string(),
+            ":*".to_string(),
+            "git commit:*".to_string(),
+            "nubi-git log:*".to_string(),
+        ];
         let a = claude_args(Tier::T2, &allow(), &code, repo());
         assert!(a.allowed.contains(&"Bash(npm test:*)".to_string()));
         assert!(!a.allowed.iter().any(|x| x == "Bash(*)" || x == "Bash(:*)"));
+        assert!(!a
+            .allowed
+            .iter()
+            .any(|x| x.ends_with(":*)") && x.contains("git")));
         assert!(claude_args(Tier::T1, &allow(), &code, repo())
             .allowed
             .iter()
@@ -550,12 +570,10 @@ mod tests {
             ] {
                 assert!(a.disallowed.contains(&rule.to_string()), "{rule}");
             }
-            assert_eq!(a.disallowed.len(), 32);
+            let per_tool = if cfg!(windows) { 8 * 5 } else { 8 };
+            let raw_git = usize::from(t == Tier::T2);
+            assert_eq!(a.disallowed.len(), 2 * 2 * per_tool + raw_git);
         }
-        let t2 = claude_args(Tier::T2, &allow(), &[], repo());
-        assert!(t2
-            .env
-            .contains(&("GIT_CONFIG_KEY_0".to_string(), "core.fsmonitor".to_string())));
     }
 
     #[test]

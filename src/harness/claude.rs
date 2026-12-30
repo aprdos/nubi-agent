@@ -166,7 +166,17 @@ impl Claude {
         }
         // Appended, not replacing: Claude Code's own prompt carries its tool
         // guidance for Bash/Edit/Read, which the agent uses as much as nubi.
-        inv.arg("--append-system-prompt").arg(system_prompt);
+        match settings
+            .local_run
+            .as_ref()
+            .and_then(|l| l.claude.note.as_deref())
+        {
+            // A local agent's tier: the exact commands it may run (K-LOCALAGENT round 4 L2)
+            Some(note) => inv
+                .arg("--append-system-prompt")
+                .arg(format!("{system_prompt}\n\n{note}")),
+            None => inv.arg("--append-system-prompt").arg(system_prompt),
+        };
         match session {
             Some(s) if s.resume => {
                 inv.arg("--resume").arg(&s.id);
@@ -411,6 +421,12 @@ impl Harness for Claude {
         send_scope: Option<&Path>,
         room: Option<&str>,
     ) -> Option<Invocation> {
+        // A local agent never runs live (its service sets live_sessions
+        // off): a live session's own `--settings` (the send guard's hooks)
+        // would meet the tier's `disableAllHooks` (K-LOCALAGENT round 4 L10).
+        if settings.local_run.is_some() {
+            return None;
+        }
         let mut inv = Invocation::default();
         let mcp_config = match room {
             Some(room) if settings.mcp.is_some() => {
@@ -1308,5 +1324,43 @@ mod tests {
             .find(|a| a.starts_with("--allowedTools="))
             .unwrap();
         assert_eq!(allowed, "--allowedTools=mcp__nubi");
+    }
+
+    /// K-LOCALAGENT round 4 L10, L2: a local run is never live (its tier's
+    /// `disableAllHooks` would meet the send guard's hook settings), and its
+    /// tier note reaches the system prompt.
+    #[test]
+    fn a_local_run_is_never_live_and_carries_its_tier_note() {
+        use crate::local::policy::RunPolicy;
+        use crate::local::tier::{claude_args, Tier};
+        let dir = tempfile::tempdir().unwrap();
+        let mut claude = claude_args(Tier::T2, &["git status".into()], &[], Some(dir.path()));
+        claude.note = Some("NOTE-91".into());
+        let settings = Settings {
+            local_run: Some(RunPolicy {
+                tier: Tier::T2,
+                claude,
+                mcp_config: dir.path().join("mcp.json"),
+                workdir: dir.path().to_path_buf(),
+                add_dirs: Vec::new(),
+                plugin_dir: None,
+            }),
+            ..test_settings(dir.path().to_path_buf())
+        };
+        assert!(Claude
+            .live_invocation(&settings, "SYS", None, None, Some("wa1"))
+            .is_none());
+        let inv = Claude.invocation(&settings, "SYS", "hi", None);
+        let i = inv
+            .args
+            .iter()
+            .position(|a| a == "--append-system-prompt")
+            .unwrap();
+        assert_eq!(inv.args[i + 1], "SYS\n\nNOTE-91");
+        assert_eq!(
+            inv.args.iter().filter(|a| *a == "--settings").count(),
+            1,
+            "only the no-hooks settings"
+        );
     }
 }
