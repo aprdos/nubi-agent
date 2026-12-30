@@ -374,15 +374,33 @@ impl LocalAgent {
         // (round 4 M1/M2).
         let path = match (tier, repo.as_deref()) {
             (Tier::T2, Some(repo)) => {
-                let bin = dir.join("bin");
-                create_private_dir(&bin)?;
-                super::gitwrap::install(
-                    &bin,
-                    &std::env::current_exe()?,
-                    repo,
-                    &self.attachments_dir.iter().cloned().collect::<Vec<_>>(),
-                )?;
-                super::gitwrap::path_with(&bin, &base_path)
+                let attachments: Vec<PathBuf> = self.attachments_dir.iter().cloned().collect();
+                let mut writable = attachments.clone();
+                writable.push(repo.to_path_buf());
+                writable.push(self.runs_dir.clone());
+                // git by absolute path from the signed PATH, never from a
+                // folder the run can write (round 5 L5).
+                match super::gitwrap::find_git(&base_path, &writable) {
+                    Some(git) => {
+                        let bin = dir.join("bin");
+                        create_private_dir(&bin)?;
+                        super::gitwrap::install(
+                            &bin,
+                            &super::gitwrap::self_exe()?,
+                            &git,
+                            repo,
+                            &attachments,
+                        )?;
+                        super::gitwrap::path_with(&bin, &base_path)
+                    }
+                    None => {
+                        eprintln!(
+                            "[nubi-agent] no git on the signed PATH outside the work folder; \
+                             T2 runs without git"
+                        );
+                        base_path
+                    }
+                }
             }
             _ => base_path,
         };

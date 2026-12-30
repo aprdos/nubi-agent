@@ -64,10 +64,22 @@ fn forced() -> Vec<(String, String)> {
 }
 
 /// Write the `nubi-git` script into `bin` (a folder of the run's own,
-/// outside every folder the run may write). `exe` is this binary.
-pub fn install(bin: &Path, exe: &Path, workdir: &Path, deny: &[PathBuf]) -> std::io::Result<()> {
+/// outside every folder the run may write). `exe` is this binary, `git`
+/// the absolute git found by [`find_git`] (round 5 L5).
+pub fn install(
+    bin: &Path,
+    exe: &Path,
+    git: &Path,
+    workdir: &Path,
+    deny: &[PathBuf],
+) -> std::io::Result<()> {
     let q = |p: &Path| format!("'{}'", p.to_string_lossy().replace('\'', r"'\''"));
-    let mut line = format!("exec {} {SUBCOMMAND} --workdir {}", q(exe), q(workdir));
+    let mut line = format!(
+        "exec {} {SUBCOMMAND} --git {} --workdir {}",
+        q(exe),
+        q(git),
+        q(workdir)
+    );
     for d in deny {
         line.push_str(&format!(" --deny {}", q(d)));
     }
@@ -82,6 +94,51 @@ pub fn install(bin: &Path, exe: &Path, workdir: &Path, deny: &[PathBuf]) -> std:
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o500))?;
     }
     Ok(())
+}
+
+/// The git binary for `nubi-git`, as an absolute path: the first `git` on
+/// `path` (the signed PATH) in a folder outside `writable` (the work
+/// folder, attachments, the run's own folders). The wrapper never looks
+/// git up on the run's PATH, where a `git` planted in the work folder
+/// would run outside every forced setting (round 5 L5).
+pub fn find_git(path: &str, writable: &[PathBuf]) -> Option<PathBuf> {
+    let name = if cfg!(windows) { "git.exe" } else { "git" };
+    std::env::split_paths(path)
+        .filter(|d| d.is_absolute())
+        .map(|d| resolve(&d))
+        .filter(|d| !writable.iter().any(|w| under(d, &resolve(w))))
+        .map(|d| d.join(name))
+        .find(|g| is_executable(g))
+}
+
+fn is_executable(p: &Path) -> bool {
+    let Ok(m) = std::fs::metadata(p) else {
+        return false;
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        m.is_file() && m.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        m.is_file()
+    }
+}
+
+/// This binary, for the `nubi-git` script. After an update replaced it by
+/// rename, Linux names the running file `<path> (deleted)`: the new binary
+/// at `<path>` is the one to call (round 5 L7).
+pub fn self_exe() -> std::io::Result<PathBuf> {
+    let exe = std::env::current_exe()?;
+    let s = exe.to_string_lossy();
+    match s.strip_suffix(" (deleted)") {
+        None => Ok(exe),
+        Some(orig) if is_executable(Path::new(orig)) => Ok(PathBuf::from(orig)),
+        Some(_) => Err(std::io::Error::other(
+            "nubi-agent was removed or replaced while running; restart the service",
+        )),
+    }
 }
 
 /// `bin` first, then `path`.
@@ -100,12 +157,17 @@ pub fn main(args: &[OsString]) -> i32 {
         .map(|a| a.to_string_lossy().into_owned())
         .collect();
     let mut workdir = None;
+    let mut git = None;
     let mut deny = Vec::new();
     let mut i = 0;
     while i < args.len() {
         match (args[i].as_str(), args.get(i + 1)) {
             ("--workdir", Some(v)) => {
                 workdir = Some(PathBuf::from(v));
+                i += 2;
+            }
+            ("--git", Some(v)) => {
+                git = Some(PathBuf::from(v));
                 i += 2;
             }
             ("--deny", Some(v)) => {
@@ -122,11 +184,15 @@ pub fn main(args: &[OsString]) -> i32 {
             }
         }
     }
-    let Some(workdir) = workdir else {
-        eprintln!("{WRAPPER}: no work folder");
+    let (Some(workdir), Some(git)) = (workdir, git) else {
+        eprintln!("{WRAPPER}: no work folder or git");
         return 2;
     };
-    match run(&workdir, &deny, &args[i..]) {
+    if !git.is_absolute() {
+        eprintln!("{WRAPPER}: git must be an absolute path");
+        return 2;
+    }
+    match run(&git, &workdir, &deny, &args[i..]) {
         Ok(code) => code,
         Err(e) => {
             eprintln!("{WRAPPER}: {e}");
@@ -135,7 +201,7 @@ pub fn main(args: &[OsString]) -> i32 {
     }
 }
 
-fn run(workdir: &Path, deny: &[PathBuf], git_args: &[String]) -> anyhow::Result<i32> {
+fn run(git: &Path, workdir: &Path, deny: &[PathBuf], git_args: &[String]) -> anyhow::Result<i32> {
     let line = format!("git {}", git_args.join(" "));
     if git_args.iter().any(|a| a.contains(char::is_whitespace)) || !is_safe_t2_command(&line) {
         anyhow::bail!(
@@ -154,7 +220,7 @@ fn run(workdir: &Path, deny: &[PathBuf], git_args: &[String]) -> anyhow::Result<
     let env = pinned_env(&wd);
 
     let listing = super::proc::output_timeout(
-        Command::new("git")
+        Command::new(git)
             .env_clear()
             .envs(env.iter().map(|(k, v)| (k, v)))
             .args(["config", "--show-origin", "--null", "--list"])
@@ -179,26 +245,9 @@ fn run(workdir: &Path, deny: &[PathBuf], git_args: &[String]) -> anyhow::Result<
     }
 
     let mut config = forced();
-    for name in drivers(
-        &entries,
-        "filter.",
-        &["clean", "smudge", "process", "required"],
-    ) {
-        for (k, v) in [
-            ("clean", ""),
-            ("smudge", ""),
-            ("process", ""),
-            ("required", "false"),
-        ] {
-            config.push((format!("filter.{name}.{k}"), v.to_string()));
-        }
-    }
-    for name in drivers(&entries, "diff.", &["textconv", "command"]) {
-        config.push((format!("diff.{name}.textconv"), "cat".into()));
-        config.push((format!("diff.{name}.command"), String::new()));
-    }
+    config.extend(driver_overrides(&entries));
 
-    let mut cmd = Command::new("git");
+    let mut cmd = Command::new(git);
     cmd.env_clear()
         .envs(env.iter().map(|(k, v)| (k, v)))
         .env("GIT_CONFIG_COUNT", config.len().to_string());
@@ -220,6 +269,32 @@ fn run(workdir: &Path, deny: &[PathBuf], git_args: &[String]) -> anyhow::Result<
     }
 }
 
+/// Every filter driver emptied (and not required), every diff driver's
+/// textconv `cat` and command empty, by the names `entries` define, in
+/// their own case: subsection names are case-sensitive (round 5 L1).
+fn driver_overrides(entries: &[Entry]) -> Vec<(String, String)> {
+    let mut config = Vec::new();
+    for name in drivers(
+        entries,
+        "filter.",
+        &["clean", "smudge", "process", "required"],
+    ) {
+        for (k, v) in [
+            ("clean", ""),
+            ("smudge", ""),
+            ("process", ""),
+            ("required", "false"),
+        ] {
+            config.push((format!("filter.{name}.{k}"), v.to_string()));
+        }
+    }
+    for name in drivers(entries, "diff.", &["textconv", "command"]) {
+        config.push((format!("diff.{name}.textconv"), "cat".into()));
+        config.push((format!("diff.{name}.command"), String::new()));
+    }
+    config
+}
+
 /// The run's own env minus every `GIT_*`, plus the pin.
 fn pinned_env(wd: &Path) -> Vec<(OsString, OsString)> {
     let mut env: Vec<(OsString, OsString)> = std::env::vars_os()
@@ -236,6 +311,12 @@ fn pinned_env(wd: &Path) -> Vec<(OsString, OsString)> {
     set("GIT_PAGER", &"cat".into());
     set("GIT_TERMINAL_PROMPT", &"0".into());
     set("GIT_OPTIONAL_LOCKS", &"0".into());
+    // No transport at all: a promisor remote in a hostile `.git/config`
+    // (`ext::sh -c …` with `protocol.ext.allow=always`) would otherwise
+    // run on a lazy fetch of one missing blob (round 5 L2). The env list
+    // beats every `protocol.*.allow` in config.
+    set("GIT_ALLOW_PROTOCOL", &"none".into());
+    set("GIT_NO_LAZY_FETCH", &"1".into());
     env
 }
 
@@ -277,11 +358,26 @@ fn parse_listing(out: &[u8]) -> Vec<Entry> {
         let (key, value) = kv.split_once('\n').unwrap_or((kv, ""));
         entries.push(Entry {
             origin: origin.to_string(),
-            key: key.to_ascii_lowercase(),
+            key: canonical_key(key),
             value: value.to_string(),
         });
     }
     entries
+}
+
+/// `section.subsection.name` as git compares it: section and name are
+/// case-insensitive, the subsection (a filter or diff driver's name) is
+/// not (round 5 L1).
+fn canonical_key(key: &str) -> String {
+    match (key.split_once('.'), key.rsplit_once('.')) {
+        (Some((section, _)), Some((head, name))) if head.len() > section.len() => format!(
+            "{}{}.{}",
+            section.to_ascii_lowercase(),
+            &head[section.len()..],
+            name.to_ascii_lowercase()
+        ),
+        _ => key.to_ascii_lowercase(),
+    }
 }
 
 /// A path git takes from `origin` (`file:<path>`), absolute.
@@ -296,7 +392,7 @@ fn origin_file(origin: &str, wd: &Path) -> Option<PathBuf> {
 
 /// `path` with `.`/`..` folded and, where it exists, symlinks resolved
 /// (for a file that does not exist yet: its nearest existing parent).
-fn resolve(path: &Path) -> PathBuf {
+pub(crate) fn resolve(path: &Path) -> PathBuf {
     let mut lexical = PathBuf::new();
     for c in path.components() {
         match c {
@@ -352,10 +448,12 @@ fn config_inside(
         let Some(file) = origin_file(&e.origin, wd) else {
             continue;
         };
-        let file = resolve(&file);
-        if writable(&file, wd, deny) {
-            return Some(file);
+        let real = resolve(&file);
+        if writable(&real, wd, deny) {
+            return Some(real);
         }
+        // Relative to the file as git names it, not where its symlink
+        // points (round 5 L3).
         if let Some(target) = include_target(e, &file, home) {
             if writable(&target, wd, deny) {
                 return Some(target);
@@ -384,12 +482,62 @@ fn include_target(e: &Entry, file: &Path, home: Option<&Path>) -> Option<PathBuf
         return None;
     }
     let v = e.value.strip_prefix(":(optional)").unwrap_or(&e.value);
-    let target = match (v.strip_prefix("~/"), home) {
-        (Some(rest), Some(h)) => h.join(rest),
-        _ if Path::new(v).is_absolute() => PathBuf::from(v),
-        _ => file.parent().unwrap_or(Path::new("/")).join(v),
+    let target = match expand_tilde(v, home) {
+        Some(p) => p,
+        None if v.starts_with('~') => return None,
+        None if Path::new(v).is_absolute() => PathBuf::from(v),
+        None => file.parent().unwrap_or(Path::new("/")).join(v),
     };
     Some(resolve(&target))
+}
+
+/// `~/x` and `~user/x` as git expands them (round 5 L3). `None` when `v`
+/// has no tilde, or names a user this system doesn't know (git then fails
+/// to read the config at all).
+pub(crate) fn expand_tilde(v: &str, home: Option<&Path>) -> Option<PathBuf> {
+    let rest = v.strip_prefix('~')?;
+    let (user, tail) = rest.split_once('/').unwrap_or((rest, ""));
+    let base = if user.is_empty() {
+        home?.to_path_buf()
+    } else {
+        user_home(user)?
+    };
+    Some(if tail.is_empty() {
+        base
+    } else {
+        base.join(tail)
+    })
+}
+
+#[cfg(unix)]
+fn user_home(user: &str) -> Option<PathBuf> {
+    use std::ffi::{CStr, CString};
+    use std::os::unix::ffi::OsStrExt;
+    let name = CString::new(user).ok()?;
+    let mut pw: libc::passwd = unsafe { std::mem::zeroed() };
+    let mut buf = vec![0 as libc::c_char; 16 * 1024];
+    let mut out: *mut libc::passwd = std::ptr::null_mut();
+    // SAFETY: getpwnam_r writes into `pw` and `buf`, which outlive the
+    // reads below; `out` is null or points at `pw`.
+    let rc = unsafe {
+        libc::getpwnam_r(
+            name.as_ptr(),
+            &mut pw,
+            buf.as_mut_ptr(),
+            buf.len(),
+            &mut out,
+        )
+    };
+    if rc != 0 || out.is_null() || pw.pw_dir.is_null() {
+        return None;
+    }
+    let dir = unsafe { CStr::from_ptr(pw.pw_dir) };
+    Some(PathBuf::from(std::ffi::OsStr::from_bytes(dir.to_bytes())))
+}
+
+#[cfg(not(unix))]
+fn user_home(_user: &str) -> Option<PathBuf> {
+    None
 }
 
 /// Driver names: `filter.<name>.clean` etc. (a name may hold dots).
@@ -422,9 +570,82 @@ mod tests {
         let raw = b"file:/h/.gitconfig\0user.name\nA B\0file:.git/config\0Filter.X.Clean\nrm -rf /\0command line:\0core.pager\ncat\0";
         let e = parse_listing(raw);
         assert_eq!(e.len(), 3);
-        assert_eq!(e[1].key, "filter.x.clean");
+        // Section and name fold, the driver's own name keeps its case.
+        assert_eq!(e[1].key, "filter.X.clean");
         assert_eq!(e[1].value, "rm -rf /");
-        assert_eq!(drivers(&e, "filter.", &["clean"]), ["x"]);
+        assert_eq!(drivers(&e, "filter.", &["clean"]), ["X"]);
+        assert_eq!(canonical_key("Core.Pager"), "core.pager");
+        assert_eq!(
+            canonical_key("Diff.My.Drv.TextConv"),
+            "diff.My.Drv.textconv"
+        );
+        assert!(driver_overrides(&e).contains(&("filter.X.clean".into(), String::new())));
+    }
+
+    /// round 5 L2: no transport, no lazy fetch.
+    #[test]
+    fn the_pin_allows_no_protocol() {
+        let env = pinned_env(Path::new("/w"));
+        let get = |k: &str| {
+            env.iter()
+                .rev()
+                .find(|(n, _)| n == k)
+                .map(|(_, v)| v.to_string_lossy().into_owned())
+        };
+        assert_eq!(get("GIT_ALLOW_PROTOCOL").as_deref(), Some("none"));
+        assert_eq!(get("GIT_NO_LAZY_FETCH").as_deref(), Some("1"));
+        assert_eq!(get("GIT_DIR").as_deref(), Some("/w/.git"));
+    }
+
+    /// round 5 L5: git from the signed PATH, never from a folder the run
+    /// can write.
+    #[cfg(unix)]
+    #[test]
+    fn git_is_found_outside_the_writable_folders() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tmp();
+        let (wd, sys) = (d.join("wd/bin"), d.join("sys"));
+        for dir in [&wd, &sys] {
+            std::fs::create_dir_all(dir).unwrap();
+            let g = dir.join("git");
+            std::fs::write(&g, "#!/bin/sh\n").unwrap();
+            std::fs::set_permissions(&g, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let path = std::env::join_paths([&wd, &sys]).unwrap();
+        let path = path.to_string_lossy();
+        assert_eq!(find_git(&path, &[d.join("wd")]), Some(sys.join("git")));
+        assert_eq!(find_git(&path, &[]), Some(wd.join("git")));
+        assert_eq!(find_git("relative:bin", &[]), None);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// round 5 L3: a relative include is taken from the config file as git
+    /// names it (a symlink into a dotfiles repo stays where it is), and
+    /// `~user/` expands.
+    #[cfg(unix)]
+    #[test]
+    fn relative_includes_follow_the_name_not_the_symlink() {
+        let d = tmp();
+        let (home, dots, proj) = (d.join("h"), d.join("h/dotfiles"), d.join("h/proj"));
+        for x in [&dots, &proj] {
+            std::fs::create_dir_all(x).unwrap();
+        }
+        std::fs::write(dots.join("gitconfig"), "").unwrap();
+        std::os::unix::fs::symlink(dots.join("gitconfig"), home.join(".gitconfig")).unwrap();
+        let e = Entry {
+            origin: format!("file:{}", home.join(".gitconfig").display()),
+            key: "include.path".into(),
+            value: "proj/extra.cfg".into(),
+        };
+        assert_eq!(
+            config_inside(std::slice::from_ref(&e), &proj, &[], Some(&home)),
+            Some(proj.join("extra.cfg"))
+        );
+        let root = expand_tilde("~root/x", None);
+        assert!(root.is_none_or(|p| p.ends_with("x") && p.is_absolute()));
+        assert_eq!(expand_tilde("~/a", Some(&home)), Some(home.join("a")));
+        assert_eq!(expand_tilde("a", Some(&home)), None);
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]
@@ -506,6 +727,7 @@ mod tests {
         install(
             &d,
             Path::new("/opt/nubi agent/nubi-agent"),
+            Path::new("/usr/bin/git"),
             Path::new("/home/o'brien/proj"),
             &[PathBuf::from("/a")],
         )
@@ -513,7 +735,7 @@ mod tests {
         let s = std::fs::read_to_string(d.join(WRAPPER)).unwrap();
         assert_eq!(
             s,
-            "#!/bin/sh\nexec '/opt/nubi agent/nubi-agent' t2-git --workdir '/home/o'\\''brien/proj' --deny '/a' -- \"$@\"\n"
+            "#!/bin/sh\nexec '/opt/nubi agent/nubi-agent' t2-git --git '/usr/bin/git' --workdir '/home/o'\\''brien/proj' --deny '/a' -- \"$@\"\n"
         );
         assert!(path_with(&d, "/usr/bin").starts_with(&d.to_string_lossy().into_owned()));
         let _ = std::fs::remove_dir_all(&d);
@@ -540,11 +762,13 @@ mod tests {
         };
         git(&["init", "-q"]);
         std::fs::write(wd.join("f"), "a\n").unwrap();
-        std::fs::write(wd.join(".gitattributes"), "* filter=x diff=y\n").unwrap();
+        // Mixed-case driver names (round 5 L1): `filter.myf.*` would not
+        // override `filter.MyF.*`.
+        std::fs::write(wd.join(".gitattributes"), "* filter=MyF diff=Yy\n").unwrap();
         let marker = d.join("RAN");
         let cmd = format!("touch {}; cat", marker.display());
-        git(&["config", "filter.x.clean", &cmd]);
-        git(&["config", "diff.y.textconv", &cmd]);
+        git(&["config", "filter.MyF.clean", &cmd]);
+        git(&["config", "diff.Yy.textconv", &cmd]);
         git(&["add", "f"]);
         let _ = std::fs::remove_file(&marker);
         std::fs::write(wd.join("f"), "b\n").unwrap();
@@ -561,15 +785,10 @@ mod tests {
         );
         assert_eq!(config_inside(&entries, &wd, &[], Some(&d)), None);
         // (a runner may define its own, git-lfs on GitHub's)
-        assert!(drivers(&entries, "filter.", &["clean"]).contains(&"x".to_string()));
+        assert!(drivers(&entries, "filter.", &["clean"]).contains(&"MyF".to_string()));
         let mut cmd = Command::new("git");
         cmd.current_dir(&wd).env("HOME", &d);
-        for (k, v) in [
-            ("filter.x.clean", ""),
-            ("filter.x.smudge", ""),
-            ("filter.x.process", ""),
-            ("diff.y.textconv", "cat"),
-        ] {
+        for (k, v) in driver_overrides(&entries) {
             cmd.arg("-c").arg(format!("{k}={v}"));
         }
         let out = cmd
