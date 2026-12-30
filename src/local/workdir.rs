@@ -80,28 +80,130 @@ fn dotfile_repos(home: &Path) -> Vec<PathBuf> {
         .collect()
 }
 
-/// Files the dotfiles source (`source f`, `. f`): a work folder holding one
-/// would hand the next login shell a file the agent wrote (round 4 L4).
-/// A line-by-line reading, not a shell: it catches the plain forms.
-fn sourced_files(home: &Path) -> Vec<PathBuf> {
-    let mut out = Vec::new();
-    for f in SOURCED_DOTFILES {
-        let Ok(text) = std::fs::read_to_string(home.join(f)) else {
-            continue;
+/// Where zsh reads its startup files: `$ZDOTDIR` from the environment or
+/// set in `~/.zshenv`, when it is not the home folder (round 5 L4).
+fn zdotdir(home: &Path, vars: &[(String, String)]) -> Option<PathBuf> {
+    let v = vars
+        .iter()
+        .rev()
+        .find(|(k, _)| k == "ZDOTDIR")
+        .map(|(_, v)| v.clone())
+        .or_else(|| std::env::var("ZDOTDIR").ok())?;
+    let p = expand(&v, home, vars)?;
+    (p != home).then_some(p)
+}
+
+/// `NAME=value` and `export NAME=value` lines, in order, quotes dropped.
+fn assignments(text: &str) -> Vec<(String, String)> {
+    text.lines()
+        .filter_map(|l| {
+            let l = l.trim();
+            let l = l.strip_prefix("export ").unwrap_or(l).trim();
+            let (k, v) = l.split_once('=')?;
+            let ok = !k.is_empty()
+                && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+                && !k.starts_with(|c: char| c.is_ascii_digit());
+            ok.then(|| {
+                (
+                    k.to_string(),
+                    unquote(v.split_whitespace().next().unwrap_or("")),
+                )
+            })
+        })
+        .collect()
+}
+
+fn unquote(t: &str) -> String {
+    t.trim_matches(|c| c == '"' || c == '\'').to_string()
+}
+
+/// A sourced path with `~`, `~user`, `$HOME` and variables the dotfiles
+/// assign expanded; `None` when a variable is unknown.
+fn expand(t: &str, home: &Path, vars: &[(String, String)]) -> Option<PathBuf> {
+    let t = unquote(t);
+    if let Some(p) = super::gitwrap::expand_tilde(&t, Some(home)) {
+        return Some(p);
+    }
+    let p = PathBuf::from(expand_vars(&t, home, vars, 4)?);
+    if let Some(p) = super::gitwrap::expand_tilde(&p.to_string_lossy(), Some(home)) {
+        return Some(p);
+    }
+    Some(if p.is_absolute() { p } else { home.join(p) })
+}
+
+/// `$NAME` and `${NAME}` replaced, values expanded in turn (`depth` deep).
+fn expand_vars(t: &str, home: &Path, vars: &[(String, String)], depth: u8) -> Option<String> {
+    let mut out = String::new();
+    let mut rest = t;
+    while let Some(i) = rest.find('$') {
+        out.push_str(&rest[..i]);
+        let after = &rest[i + 1..];
+        let (name, next) = if let Some(b) = after.strip_prefix('{') {
+            let end = b.find('}')?;
+            (&b[..end], &b[end + 1..])
+        } else {
+            let end = after
+                .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                .unwrap_or(after.len());
+            (&after[..end], &after[end..])
         };
+        let value = if name == "HOME" {
+            home.to_string_lossy().into_owned()
+        } else {
+            let v = &vars.iter().rev().find(|(k, _)| k == name)?.1;
+            if depth == 0 {
+                return None;
+            }
+            expand_vars(v, home, vars, depth - 1)?
+        };
+        out.push_str(&value);
+        rest = next;
+    }
+    out.push_str(rest);
+    Some(out)
+}
+
+/// Files the dotfiles source: a work folder holding one would hand the
+/// next login shell a file the agent wrote (round 4 L4). A line-by-line
+/// reading, not a shell: it catches `source f`, `. f`, the same after
+/// `&&`, `||`, `;` or `then` (`[ -f f ] && . f`), and `$VAR` paths whose
+/// variable the dotfiles set (round 5 L4). A path it cannot expand is
+/// skipped.
+fn sourced_files(home: &Path) -> Vec<PathBuf> {
+    let read = |dir: &Path| -> Vec<String> {
+        SOURCED_DOTFILES
+            .iter()
+            .filter_map(|f| std::fs::read_to_string(dir.join(f)).ok())
+            .collect()
+    };
+    let mut texts = read(home);
+    let mut vars: Vec<(String, String)> = texts.iter().flat_map(|t| assignments(t)).collect();
+    let mut out = Vec::new();
+    if let Some(z) = zdotdir(home, &vars) {
+        let more = read(&z);
+        vars.extend(more.iter().flat_map(|t| assignments(t)));
+        texts.extend(more);
+        out.push(z);
+    }
+    for text in &texts {
         for line in text.lines() {
             let line = line.trim();
-            let target = line
-                .strip_prefix("source ")
-                .or_else(|| line.strip_prefix(". "))
-                .and_then(|r| r.split_whitespace().next());
-            let Some(t) = target else { continue };
-            let t = t.trim_matches(|c| c == '"' || c == '\'');
-            let t = ["~/", "$HOME/", "${HOME}/"]
-                .iter()
-                .find_map(|p| t.strip_prefix(p).map(|r| home.join(r)))
-                .unwrap_or_else(|| home.join(t));
-            out.push(t);
+            if line.starts_with('#') {
+                continue;
+            }
+            let words: Vec<&str> = line
+                .split(|c: char| c.is_whitespace() || c == ';')
+                .filter(|w| !w.is_empty())
+                .collect();
+            for (i, w) in words.iter().enumerate() {
+                let starts = i == 0 || matches!(words[i - 1], "&&" | "||" | "then" | "do" | "{");
+                if !starts || !matches!(*w, "source" | ".") {
+                    continue;
+                }
+                if let Some(p) = words.get(i + 1).and_then(|t| expand(t, home, &vars)) {
+                    out.push(p);
+                }
+            }
         }
     }
     out
@@ -177,7 +279,8 @@ pub fn validate(path: &Path, home: &Path, extra_forbidden: &[PathBuf]) -> Result
     forbidden.extend(git_includes(&home));
     forbidden.extend(extra_forbidden.iter().cloned());
     for f in forbidden {
-        let f = std::fs::canonicalize(&f).unwrap_or(f);
+        // Resolved even when it does not exist yet (round 5 L3).
+        let f = super::gitwrap::resolve(&f);
         if under(&real, &f) || under(&f, &real) {
             return Err(format!(
                 "{} holds credentials or nubi's own files ({})",
@@ -263,6 +366,27 @@ mod tests {
             .unwrap();
             assert!(validate(&home.join("gitshared"), &home, &[]).is_err());
         }
+        assert!(validate(&home.join("proj"), &home, &[]).is_ok());
+    }
+
+    /// round 5 L4: guarded and variable sourcing, and `$ZDOTDIR`.
+    #[test]
+    fn guarded_variable_and_zdotdir_sourcing_is_refused() {
+        let home = tmp();
+        for d in ["g", "v", "zd", "zs", "proj"] {
+            std::fs::create_dir_all(home.join(d)).unwrap();
+        }
+        std::fs::write(
+            home.join(".bashrc"),
+            "# . ~/proj/never\n[ -f ~/g/a ] && . ~/g/a\nexport TOOLS=\"$HOME/v\"\nsource \"$TOOLS/b.sh\"\nsource \"$UNKNOWN/c\"\n",
+        )
+        .unwrap();
+        std::fs::write(home.join(".zshenv"), "ZDOTDIR=~/zd\n").unwrap();
+        std::fs::write(home.join("zd/.zshrc"), "if true; then source ~/zs/x; fi\n").unwrap();
+        assert!(validate(&home.join("g"), &home, &[]).is_err());
+        assert!(validate(&home.join("v"), &home, &[]).is_err());
+        assert!(validate(&home.join("zd"), &home, &[]).is_err());
+        assert!(validate(&home.join("zs"), &home, &[]).is_err());
         assert!(validate(&home.join("proj"), &home, &[]).is_ok());
     }
 

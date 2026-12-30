@@ -109,13 +109,21 @@ pub fn dot_git_spellings() -> Vec<String> {
 pub fn protected_paths() -> Vec<String> {
     let mut names = dot_git_spellings();
     if cfg!(windows) {
-        // Names Windows resolves to `.git` too (round 4 L3): the 8.3 short
-        // name, a trailing dot or space, and the NTFS stream syntax.
+        // Names Windows resolves to `.git` too (round 4 L3, round 5 L4):
+        // the 8.3 short names `GIT~1`..`GIT~9`, trailing dots and spaces
+        // (Windows strips any run of them; up to three covered here), and
+        // the NTFS stream syntax.
         for g in dot_git_spellings() {
             let bare = &g[1..];
-            names.push(format!("{bare}~1"));
-            names.push(format!("{g}."));
-            names.push(format!("{g} "));
+            for n in 1..=9 {
+                names.push(format!("{bare}~{n}"));
+            }
+            for tail in [
+                ".", " ", "..", ". ", " .", "  ", "...", ".. ", ". .", ".  ", " ..", " . ", "  .",
+                "   ",
+            ] {
+                names.push(format!("{g}{tail}"));
+            }
             names.push(format!("{g}::$INDEX_ALLOCATION"));
         }
     }
