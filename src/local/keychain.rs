@@ -93,6 +93,23 @@ pub fn preferred() -> Backend {
     }
 }
 
+/// No secret is stored for this agent at all: a restart cannot help
+/// (unlike a keychain that is locked or a Secret Service not up yet).
+#[derive(Debug)]
+pub struct Missing(pub String);
+
+impl std::fmt::Display for Missing {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Missing {}
+
+pub fn is_missing(e: &anyhow::Error) -> bool {
+    e.downcast_ref::<Missing>().is_some()
+}
+
 /// Store the secret; returns where it went.
 pub fn store(name: &str, secret: &Secret) -> anyhow::Result<Backend> {
     let json = serde_json::to_string(secret)?;
@@ -105,12 +122,43 @@ pub fn store(name: &str, secret: &Secret) -> anyhow::Result<Backend> {
     Ok(Backend::File)
 }
 
+/// Store the secret in exactly `backend`, without probing for another
+/// (round 4 L9): signing again for where the first store went must not
+/// land somewhere else a second time.
+pub fn store_to(name: &str, secret: &Secret, backend: Backend) -> anyhow::Result<()> {
+    let json = serde_json::to_string(secret)?;
+    match backend {
+        Backend::File => crate::harness::write_private(&fallback_path(name), &json)?,
+        #[cfg(target_os = "macos")]
+        Backend::Keychain => {
+            store_native(name, &json)?;
+        }
+        #[cfg(target_os = "linux")]
+        Backend::SecretService => {
+            secret_tool_store(name, &json)?;
+            let _ = std::fs::remove_file(fallback_path(name));
+        }
+        #[allow(unreachable_patterns)]
+        _ => anyhow::bail!("secret backend {} is not available here", backend.as_str()),
+    }
+    Ok(())
+}
+
 #[cfg(target_os = "macos")]
 fn store_native(name: &str, json: &str) -> anyhow::Result<Option<Backend>> {
     // Delete, then add (round 3 M1): an update keeps the existing item's
     // ACL, which may name another program; a new item trusts this binary.
+    // If the add fails, the old item goes back (round 4 L9).
+    let old = security_framework::passwords::get_generic_password(SERVICE, name).ok();
     let _ = security_framework::passwords::delete_generic_password(SERVICE, name);
-    security_framework::passwords::set_generic_password(SERVICE, name, json.as_bytes())?;
+    if let Err(e) =
+        security_framework::passwords::set_generic_password(SERVICE, name, json.as_bytes())
+    {
+        if let Some(old) = old {
+            let _ = security_framework::passwords::set_generic_password(SERVICE, name, &old);
+        }
+        return Err(e.into());
+    }
     let _ = std::fs::remove_file(fallback_path(name));
     Ok(Some(Backend::Keychain))
 }
@@ -146,11 +194,24 @@ pub fn load(name: &str, backend: Backend) -> anyhow::Result<Secret> {
         );
     }
     let raw = match backend {
-        Backend::File => std::fs::read_to_string(fallback_path(name))?,
+        Backend::File => match std::fs::read_to_string(fallback_path(name)) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Err(Missing(format!("no secret file for {name}")).into())
+            }
+            r => r?,
+        },
         #[cfg(target_os = "macos")]
-        Backend::Keychain => String::from_utf8(
-            security_framework::passwords::get_generic_password(SERVICE, name)?,
-        )?,
+        Backend::Keychain => {
+            match security_framework::passwords::get_generic_password(SERVICE, name) {
+                Ok(b) => String::from_utf8(b)?,
+                // errSecItemNotFound: nothing to wait for. Anything else (a
+                // keychain still locked after a restart) is retried (round 4 L6).
+                Err(e) if e.code() == -25300 => {
+                    return Err(Missing(format!("no keychain item for {name}")).into())
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
         #[cfg(target_os = "linux")]
         Backend::SecretService => secret_tool_lookup(name)?,
         #[allow(unreachable_patterns)]
