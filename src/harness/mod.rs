@@ -453,6 +453,31 @@ static LIVE_GROUPS: std::sync::Mutex<Vec<u32>> = std::sync::Mutex::new(Vec::new(
 /// killed at once instead of outliving it (K-LOCALAGENT round 3 L9).
 static STOPPING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// Helper children a thread of ours is waiting for (`local::proc`): the
+/// stop sweep never reaps them, nor a run's leader, which tokio waits for
+/// (round 5 L8). Anything else that is our child is an adopted orphan.
+static OWNED_PIDS: std::sync::Mutex<Vec<u32>> = std::sync::Mutex::new(Vec::new());
+
+/// Marks `pid` as waited for by its spawner until dropped.
+pub struct OwnedPid(u32);
+
+impl OwnedPid {
+    pub fn new(pid: u32) -> Self {
+        if let Ok(mut g) = OWNED_PIDS.lock() {
+            g.push(pid);
+        }
+        OwnedPid(pid)
+    }
+}
+
+impl Drop for OwnedPid {
+    fn drop(&mut self) {
+        if let Ok(mut g) = OWNED_PIDS.lock() {
+            g.retain(|x| *x != self.0);
+        }
+    }
+}
+
 /// Kill every run still going (service stop). Unix only.
 ///
 /// Linux: the service is a child subreaper, so a process that left its
@@ -480,10 +505,25 @@ fn sweep_children(limit: std::time::Duration) {
     // SAFETY: getpgrp has no preconditions.
     let own_group = unsafe { libc::getpgrp() };
     loop {
-        // Reap whatever already died, adopted orphans included.
-        // SAFETY: waitpid with a null status pointer is allowed.
-        while unsafe { libc::waitpid(-1, std::ptr::null_mut(), libc::WNOHANG) } > 0 {}
-        let kids = live_children();
+        // Reap adopted orphans that died, one pid at a time: never a child
+        // tokio or a helper thread still waits for (round 5 L8), whose pid
+        // would otherwise be released under its owner.
+        let owned: Vec<u32> = LIVE_GROUPS
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default()
+            .into_iter()
+            .chain(OWNED_PIDS.lock().map(|g| g.clone()).unwrap_or_default())
+            .collect();
+        for pid in children(true) {
+            if !owned.contains(&(pid as u32)) {
+                // SAFETY: waitpid on one pid with a null status pointer.
+                unsafe {
+                    libc::waitpid(pid, std::ptr::null_mut(), libc::WNOHANG);
+                }
+            }
+        }
+        let kids = children(false);
         if kids.is_empty() || std::time::Instant::now() >= deadline {
             return;
         }
@@ -501,9 +541,9 @@ fn sweep_children(limit: std::time::Duration) {
     }
 }
 
-/// This process's children that are not zombies yet.
+/// This process's children: the zombies (`zombies`) or the live ones.
 #[cfg(target_os = "linux")]
-fn live_children() -> Vec<i32> {
+fn children(zombies: bool) -> Vec<i32> {
     let me = std::process::id().to_string();
     let Ok(dir) = std::fs::read_dir("/proc") else {
         return Vec::new();
@@ -522,7 +562,7 @@ fn live_children() -> Vec<i32> {
                 .flatten();
             let state = rest.next();
             let ppid = rest.next();
-            ppid == Some(me.as_str()) && state != Some("Z")
+            ppid == Some(me.as_str()) && (state == Some("Z")) == zombies
         })
         .collect()
 }

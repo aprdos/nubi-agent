@@ -72,6 +72,8 @@ pub fn output_timeout(
         .stderr(Stdio::piped());
     new_session(cmd);
     let mut child = cmd.spawn()?;
+    // Waited for here, so the stop sweep leaves it alone (round 5 L8).
+    let _owned = crate::harness::OwnedPid::new(child.id());
     let kill = |child: &mut std::process::Child| {
         #[cfg(unix)]
         // SAFETY: killpg takes plain integers.

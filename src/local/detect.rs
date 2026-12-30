@@ -42,22 +42,12 @@ pub struct Report {
 }
 
 /// The user's login-shell PATH: what a terminal sees, unlike launchd or a
-/// systemd unit (H3). Falls back to this process's PATH.
+/// systemd unit (H3). Falls back to this process's PATH. The shell runs in
+/// its own session ([`login_path_blocking`]): from a background terminal
+/// job or a pty it would otherwise stop on SIGTTIN (round 5 L9).
 pub async fn login_path() -> (String, &'static str) {
-    #[cfg(unix)]
-    {
-        let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".into());
-        let cmd = tokio::process::Command::new(&shell)
-            .args(["-lic", LOGIN_PATH_SCRIPT])
-            .stdin(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .kill_on_drop(true)
-            .output();
-        if let Ok(Ok(out)) = tokio::time::timeout(PROBE_TIMEOUT, cmd).await {
-            if let Some(p) = parse_login_path(&out.stdout) {
-                return (p, "login_shell");
-            }
-        }
+    if let Ok(Some(p)) = tokio::task::spawn_blocking(login_path_blocking).await {
+        return (p, "login_shell");
     }
     (
         absolute_only(&std::env::var("PATH").unwrap_or_default()),
