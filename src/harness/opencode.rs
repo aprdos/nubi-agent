@@ -518,6 +518,18 @@ mod tests {
             .contains(&("OPENCODE_CONFIG_CONTENT".to_string(), "{".to_string())));
     }
 
+    /// The committed record (Linux x64, 1.19.6): Chat only. T0 fails on a
+    /// symlink out of the folder and the folder's `.opencode` plugins,
+    /// T3 on those plugins; T1/T2 need T0.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_offers_opencode_at_chat_only() {
+        assert_eq!(
+            OpenCode.local_tiers(&Default::default()),
+            Some(vec![Tier::Chat])
+        );
+    }
+
     #[test]
     fn opencode_is_always_a_subscription() {
         let key = |k: &str| {

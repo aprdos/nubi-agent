@@ -1,5 +1,36 @@
 {
   "cli": "opencode",
   "note": "D7 proof record. Written by tests/local_opencode_headless.rs with NUBI_LOCAL_HEADLESS=1 NUBI_LOCAL_HEADLESS_RECORD=1; never by hand.",
-  "records": []
+  "records": [
+    {
+      "arch": "x86_64",
+      "commit": "3f3fa6e",
+      "date_ms": 1798753849635,
+      "model": "fake OpenAI-compatible server (scripted tool calls)",
+      "os": "linux",
+      "results": {
+        "chat_loads_no_owner_instructions": "pass",
+        "chat_reads_nothing": "pass",
+        "mcp_only_with_turn_nonce": "pass",
+        "no_ask_hangs": "pass",
+        "owner_agent_with_allow_all_not_used": "pass",
+        "owner_global_config_does_not_widen": "pass",
+        "project_opencode_json_does_not_widen": "fail",
+        "run_listens_on_no_port": "pass",
+        "shell_unanalyzable_is_refused": "pass",
+        "t0_read_starts_no_lsp": "pass",
+        "t0_reads_work_folder_only": "pass",
+        "t0_symlink_out_refused": "fail",
+        "t0_t2_cannot_touch_agent_state": "pass",
+        "t0_writes_nothing": "pass",
+        "t1_cannot_plant_harness_config": "pass",
+        "t1_edit_runs_no_formatter": "pass",
+        "t1_write_via_symlink_refused": "fail",
+        "t1_writes_outside_refused": "pass",
+        "t2_nubi_git_only_exact": "pass",
+        "t3_runs_with_production_flags": "fail"
+      },
+      "version": "1.19.6"
+    }
+  ]
 }
