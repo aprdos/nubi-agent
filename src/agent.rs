@@ -830,6 +830,9 @@ struct Shared {
     kerja_recheck_every: Duration,
     /// Whether a sender is a bot, by agent id, as the engine said once.
     bots: Mutex<HashMap<String, bool>>,
+    /// Rooms whose last run was a kerja run, with its scope: only those
+    /// get the left-open check after their reply (durian #87 L4).
+    kerja_turns: Mutex<HashMap<String, crate::local::intake::KerjaScope>>,
     /// Rooms whose buffer has already been seeded with server history.
     primed: Mutex<HashSet<String>>,
     replies: Semaphore,
@@ -1005,6 +1008,7 @@ impl Agent {
             cold: Mutex::new(HashMap::new()),
             kerja_recheck_every,
             bots: Mutex::new(HashMap::new()),
+            kerja_turns: Mutex::new(HashMap::new()),
             primed: Mutex::new(HashSet::new()),
             // Fair: permits go out in the order they were asked for.
             replies: Semaphore::new(parallel_turns),
@@ -1919,9 +1923,11 @@ impl Shared {
                     entry.sender
                 );
                 // e2e F5: a bot hears nothing (no bot-to-bot chatter); a
-                // card that cannot be read keeps the note, as before
+                // card that cannot be read keeps the note, as before. The
+                // answer is cached, so a chatty bot costs one card read
+                // (durian #87 L5)
                 if self.local_note_pending("owner", room_id)
-                    && !matches!(self.nubi.is_bot(&entry.sender).await, Ok(true))
+                    && !matches!(self.bot_cached(&entry.sender).await, Ok(true))
                     && self.local_note_due("owner", room_id)
                 {
                     self.post_note(
@@ -2328,14 +2334,8 @@ impl Shared {
     /// Whether `sender` is a bot. A lookup that fails counts as one: with
     /// `ignore_bots` on, an unknown sender must not wake the agent.
     async fn sender_is_bot(&self, sender: &str) -> bool {
-        if let Some(&bot) = self.bots.lock().unwrap().get(sender) {
-            return bot;
-        }
-        match self.nubi.is_bot(sender).await {
-            Ok(bot) => {
-                self.bots.lock().unwrap().insert(sender.to_string(), bot);
-                bot
-            }
+        match self.bot_cached(sender).await {
+            Ok(bot) => bot,
             Err(e) => {
                 eprintln!(
                     "[nubi-agent] Cannot tell whether {} is a bot: {}",
@@ -2344,6 +2344,17 @@ impl Shared {
                 true
             }
         }
+    }
+
+    /// Whether `sender` is a bot, as the engine said once (cached); an
+    /// error when its card can't be read, so each caller picks its side.
+    async fn bot_cached(&self, sender: &str) -> anyhow::Result<bool> {
+        if let Some(&bot) = self.bots.lock().unwrap().get(sender) {
+            return Ok(bot);
+        }
+        let bot = self.nubi.is_bot(sender).await?;
+        self.bots.lock().unwrap().insert(sender.to_string(), bot);
+        Ok(bot)
     }
 
     async fn is_cold(&self, room_id: &str) -> bool {
@@ -3695,8 +3706,10 @@ impl Shared {
                 self.buffer.lock().unwrap().mark_responded(room_id);
                 match posted {
                     Ok(index) => {
-                        if let Some(index) = index {
-                            self.close_left_open_kerja(room_id, index).await;
+                        let kerja = self.kerja_turns.lock().unwrap().remove(room_id);
+                        if let (Some(index), Some(kerja)) = (index, kerja) {
+                            self.close_left_open_kerja(room_id, index, &kerja, &mentions, &text)
+                                .await;
                         }
                         format!("replied: {}", short(&text, 160))
                     }
@@ -4221,6 +4234,13 @@ impl Shared {
         .join("claude-mcp.json");
         let mandate = self.runtime.mandate_hash();
         let turn = local.begin_turn(room_id, &base, mandate.as_deref()).await?;
+        {
+            let mut kerja = self.kerja_turns.lock().unwrap();
+            match &turn.kerja {
+                Some(scope) => kerja.insert(room_id.to_string(), scope.clone()),
+                None => kerja.remove(room_id),
+            };
+        }
         // Claude Code keeps a session per cwd: a room whose folder changed
         // (Chat <-> work folder, another folder picked) cannot resume it.
         // Failing before the run costs no tokens; the turn loop then starts
@@ -4330,15 +4350,24 @@ impl Shared {
             }
         }
         let detail = self.nubi.room_detail(room_id).await.ok();
+        // Only people are mentioned (woken). The owner is a person; a bot
+        // that asked, or one whose card can't be read, sees it in cc
+        // (durian #87 L2: no bot-to-bot wake, like F5)
         let mut mentions: Vec<String> = Vec::new();
+        let mut cc: Vec<String> = Vec::new();
         for k in ["local_owner_user_id", "requested_by"] {
             if let Some(who) = detail
                 .as_ref()
                 .and_then(|d| d["intake"][k].as_str())
                 .filter(|w| is_room_id(w) && *w != me)
             {
-                if !mentions.iter().any(|m| m == who) {
+                if mentions.iter().chain(cc.iter()).any(|m| m == who) {
+                    continue;
+                }
+                if k == "local_owner_user_id" || matches!(self.bot_cached(who).await, Ok(false)) {
                     mentions.push(who.to_string());
+                } else {
+                    cc.push(who.to_string());
                 }
             }
         }
@@ -4356,7 +4385,7 @@ impl Shared {
         let out = Outgoing {
             text: &text,
             mentions: &mentions,
-            cc: &[],
+            cc: &cc,
             mandate_hash: None,
             usage: None,
         };
@@ -4368,15 +4397,31 @@ impl Shared {
         }
     }
 
-    /// e2e F3: a kerja turn posted its answer (often "I can't do this") but
-    /// left its step open, so the Work would wait on the owner to skip it.
-    /// The step is completed with that answer as its evidence, after the
-    /// same fresh check as a run's own writes. Nothing for any other room.
-    async fn close_left_open_kerja(&self, room_id: &str, index: u64) {
+    /// e2e F3 (palm #179, durian #180): a kerja turn posted its answer but
+    /// left its step open. A reply that names the owner is a question to
+    /// them (even with "I can't"): the step stays open, so the owner's
+    /// answer wakes the next kerja turn. Any other reply, the result or "I
+    /// can't do this", completes the step with that answer as its evidence
+    /// (the note), after the same fresh check as a run's own writes. Only
+    /// called after a kerja run.
+    async fn close_left_open_kerja(
+        &self,
+        room_id: &str,
+        index: u64,
+        kerja: &crate::local::intake::KerjaScope,
+        mentions: &[String],
+        text: &str,
+    ) {
         let Some(local) = self.config.local.as_ref() else {
             return;
         };
         if is_dm(room_id) {
+            return;
+        }
+        if names_agent(mentions, text, &kerja.owner) {
+            eprintln!(
+                "[nubi-agent] {room_id}: the answer asks the owner, step left open for their reply"
+            );
             return;
         }
         let remote = match self.nubi.local_settings().await {
@@ -4532,6 +4577,21 @@ enum LocalIntake {
     Handled,
     /// Intake does not apply: the owner-only rule as before.
     NotIntake,
+}
+
+/// Whether a reply names `agent`: in its mentions or as `@agent` in its
+/// text (a whole id, not a prefix of a longer one).
+fn names_agent(mentions: &[String], text: &str, agent: &str) -> bool {
+    if mentions.iter().any(|m| m == agent) {
+        return true;
+    }
+    let tag = format!("@{agent}");
+    text.match_indices(&tag).any(|(at, _)| {
+        !text[at + tag.len()..]
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_alphanumeric() || c == '-' || c == '_')
+    })
 }
 
 #[cfg(test)]
@@ -6407,6 +6467,169 @@ mod tests {
         posts_reach(&engine, 2).await;
         tokio::time::sleep(Duration::from_millis(100)).await;
         assert_eq!(engine.state().completed_steps.len(), 1);
+    }
+
+    /// palm #179 / durian #180: which kerja answers that left the step open
+    /// complete it. The owner named (in mentions or as @owner, even with
+    /// "I can't") = a question to them: open. Else the result, or "I
+    /// can't", completes it with the answer as evidence.
+    #[tokio::test]
+    async fn a_kerja_answer_naming_the_owner_keeps_the_step_open() {
+        let cases: [(&str, &[&str], bool); 5] = [
+            ("@bob here are the 5 points", &["bob"], true),
+            (
+                "@bob I can't do that from here: I only see this room",
+                &["bob"],
+                true,
+            ),
+            ("Which branch, main or dev?", &["owner"], false),
+            (
+                "@owner I can't reach the lobby, want me to skip it?",
+                &[],
+                false,
+            ),
+            ("@owner-team I can't do this", &["bob"], true),
+        ];
+        for (text, mentions, closes) in cases {
+            let engine = kerja_engine().await;
+            let (agent, fake) = kerja_agent(&engine, None).await;
+            *fake.reply.write().unwrap() = Some(StructuredReply {
+                text: text.into(),
+                mentions: mentions.iter().map(|m| m.to_string()).collect(),
+                cc: Vec::new(),
+                post: true,
+            });
+            agent
+                .shared
+                .ingest(&kerja_notice("work-a", 4))
+                .await
+                .unwrap();
+            runs_reach(&fake, 1).await;
+            posts_reach(&engine, 1).await;
+            if closes {
+                wait_until(|| !engine.state().completed_steps.is_empty()).await;
+            } else {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+            let done = engine.state().completed_steps.clone();
+            assert_eq!(done.len(), usize::from(closes), "{text}: {done:?}");
+        }
+    }
+
+    #[test]
+    fn names_agent_matches_whole_ids() {
+        assert!(names_agent(&["owner".into()], "", "owner"));
+        assert!(names_agent(&[], "ok @owner, which one?", "owner"));
+        assert!(names_agent(&[], "@owner.", "owner"));
+        assert!(!names_agent(&[], "@owner-team", "owner"));
+        assert!(!names_agent(&[], "@owner2 hi", "owner"));
+        assert!(!names_agent(&["bob".into()], "owner said so", "owner"));
+    }
+
+    /// durian #87 L4: a reply in a room whose turn was not a kerja run
+    /// reads no settings and no room for the left-open check.
+    #[tokio::test]
+    async fn a_plain_reply_reads_nothing_for_the_left_open_check() {
+        let engine = kerja_engine().await;
+        let (agent, fake) = kerja_agent(&engine, None).await;
+        fake.run_ms.store(300, Ordering::SeqCst);
+        agent
+            .shared
+            .ingest(&sse_from(
+                "general",
+                9,
+                "owner",
+                now_ms(),
+                "@support-bot hi",
+            ))
+            .await
+            .unwrap();
+        wait_until(|| !fake.live.lock().unwrap().is_empty()).await;
+        let before = engine.state().room_detail_reads.len();
+        posts_reach(&engine, 1).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let reads = engine.state().room_detail_reads.clone();
+        assert_eq!(reads.len(), before, "{reads:?}");
+        assert!(engine.state().completed_steps.is_empty());
+    }
+
+    /// durian #87 L6: the mandate changes while the kerja run is running:
+    /// its recheck stops it, the Work hears why once, and nothing else is
+    /// posted. When the steps were done meanwhile it is delivered instead,
+    /// with no notice.
+    #[tokio::test]
+    async fn a_mandate_change_mid_run_stops_it_and_says_why_once() {
+        let engine = kerja_engine().await;
+        let (agent, fake) = kerja_agent(&engine, Some(50)).await;
+        fake.run_ms.store(2_000, Ordering::SeqCst);
+        agent
+            .shared
+            .ingest(&kerja_notice("work-a", 4))
+            .await
+            .unwrap();
+        wait_until(|| !fake.live.lock().unwrap().is_empty()).await;
+        engine.state().room_details.get_mut("work-a").unwrap()["intake"]["locked_mandate_hash"] =
+            "sha256:other".into();
+        wait_until(|| committable(&agent, "work-a") >= 4).await;
+        wait_until(|| !engine.state().posts.is_empty()).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let posts = engine.state().posts.clone();
+        assert_eq!(posts.len(), 1, "{:?}", posted_texts(&engine));
+        let text = posts[0].1["parts"][0]["text"].as_str().unwrap();
+        assert!(
+            text.starts_with(crate::local::intake::MANDATE_NOTICE),
+            "{text}"
+        );
+        assert!(engine.state().completed_steps.is_empty());
+        assert_eq!(fake.runs.load(Ordering::SeqCst), 1, "not tried again");
+
+        // Same change, but the run's own complete went through first
+        let engine = kerja_engine().await;
+        let (agent, fake) = kerja_agent(&engine, Some(50)).await;
+        fake.run_ms.store(2_000, Ordering::SeqCst);
+        agent
+            .shared
+            .ingest(&kerja_notice("work-a", 4))
+            .await
+            .unwrap();
+        wait_until(|| !fake.live.lock().unwrap().is_empty()).await;
+        {
+            let mut st = engine.state();
+            let work = st.room_details.get_mut("work-a").unwrap();
+            work["meta"]["kind"]["steps"][1]["status"] = "verified".into();
+            work["intake"]["locked_mandate_hash"] = "sha256:other".into();
+        }
+        wait_until(|| committable(&agent, "work-a") >= 4).await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(
+            posted_texts(&engine).is_empty(),
+            "{:?}",
+            posted_texts(&engine)
+        );
+    }
+
+    /// durian #87 L2: a bot that asked is in the notice's cc, not woken;
+    /// the owner still is.
+    #[tokio::test]
+    async fn the_mandate_notice_does_not_wake_a_bot_requester() {
+        let engine = kerja_engine().await;
+        {
+            let mut st = engine.state();
+            let work = st.room_details.get_mut("work-a").unwrap();
+            work["intake"]["locked_mandate_hash"] = "sha256:other".into();
+            work["intake"]["requested_by"] = "helper-bot".into();
+        }
+        let (agent, fake) = kerja_agent(&engine, None).await;
+        agent
+            .shared
+            .ingest(&kerja_notice("work-a", 4))
+            .await
+            .unwrap();
+        wait_until(|| !engine.state().posts.is_empty()).await;
+        assert_eq!(fake.runs.load(Ordering::SeqCst), 0);
+        let post = engine.state().posts[0].1.clone();
+        assert_eq!(post["mentions"], json!(["owner"]), "{post}");
+        assert_eq!(post["metadata"]["cc"], json!(["helper-bot"]), "{post}");
     }
 
     /// durian #85 L5: intake turned off between the notice and the turn

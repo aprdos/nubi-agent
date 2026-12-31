@@ -249,7 +249,7 @@ async fn install(
     // e2e F1: an old CLI would install fine and fail on the first request
     super::detect::claude_supported(&harness_path, &path_env)
         .await
-        .map_err(anyhow::Error::msg)?;
+        .map_err(|e| anyhow::anyhow!("{}", e.message()))?;
     let mut cfg = ServiceConfig {
         version: CONFIG_VERSION,
         name: name.to_string(),
@@ -1288,7 +1288,10 @@ async fn run_locked(name: &str) -> anyhow::Result<()> {
     };
     match super::detect::claude_supported(&harness, &path_env).await {
         Ok(v) => eprintln!("[nubi-agent] Claude Code {v} at {}", harness.display()),
-        Err(why) => return Err(permanent(why)),
+        Err(super::detect::ClaudeRefusal::Permanent(why)) => return Err(permanent(why)),
+        // durian #87 L3: a probe that couldn't run is retried by the
+        // service manager; nothing runs before it passes
+        Err(super::detect::ClaudeRefusal::Retry(why)) => return Err(anyhow::anyhow!(why)),
     }
     let nubi = match crate::nubi::NubiClient::connect(&secret.url, &secret.token).await {
         Ok(n) => n,

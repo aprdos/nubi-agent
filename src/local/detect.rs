@@ -231,12 +231,33 @@ pub fn check_claude_version(out: Result<&str, &str>) -> Result<String, String> {
     }
 }
 
+/// Why the service may not start on the installed Claude Code.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ClaudeRefusal {
+    /// Too old, or a version it printed but that can't be read: only its
+    /// owner can fix that, restarting won't.
+    Permanent(String),
+    /// `claude --version` could not run, timed out or failed (a slow boot,
+    /// a PATH not there yet): worth another try by launchd/systemd. Still
+    /// fail closed, nothing runs until the check passes (durian #87 L3).
+    Retry(String),
+}
+
+impl ClaudeRefusal {
+    pub fn message(&self) -> &str {
+        match self {
+            ClaudeRefusal::Permanent(m) | ClaudeRefusal::Retry(m) => m,
+        }
+    }
+}
+
 /// [`check_claude_version`] on the CLI at `bin`.
-pub async fn claude_supported(bin: &Path, path_env: &str) -> Result<String, String> {
+pub async fn claude_supported(bin: &Path, path_env: &str) -> Result<String, ClaudeRefusal> {
+    let retry = |why: &str| ClaudeRefusal::Retry(check_claude_version(Err(why)).unwrap_err());
     match run_probe(bin, &["--version"], path_env).await {
-        Ok((true, out)) => check_claude_version(Ok(&out)),
-        Ok((false, _)) => check_claude_version(Err("`claude --version` failed")),
-        Err(e) => check_claude_version(Err(&e)),
+        Ok((true, out)) => check_claude_version(Ok(&out)).map_err(ClaudeRefusal::Permanent),
+        Ok((false, _)) => Err(retry("`claude --version` failed")),
+        Err(e) => Err(retry(&e)),
     }
 }
 
@@ -364,14 +385,33 @@ mod tests {
         let e = claude_supported(&d.join("claude"), &path)
             .await
             .unwrap_err();
-        assert!(e.contains("too old"), "{e}");
+        assert!(
+            matches!(&e, ClaudeRefusal::Permanent(m) if m.contains("too old")),
+            "{e:?}"
+        );
+        stub(&d, "claude", r#"echo "Claude Code""#);
+        assert!(matches!(
+            claude_supported(&d.join("claude"), &path).await,
+            Err(ClaudeRefusal::Permanent(_))
+        ));
         stub(&d, "claude", r#"echo "2.1.358 (Claude Code)""#);
         assert_eq!(
             claude_supported(&d.join("claude"), &path).await,
             Ok("2.1.358".into())
         );
+        // durian #87 L3: a CLI that fails or can't run is tried again
         stub(&d, "claude", "exit 1");
-        assert!(claude_supported(&d.join("claude"), &path).await.is_err());
+        assert!(matches!(
+            claude_supported(&d.join("claude"), &path).await,
+            Err(ClaudeRefusal::Retry(_))
+        ));
+        let e = claude_supported(&d.join("missing"), &path)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&e, ClaudeRefusal::Retry(m) if m.contains("cannot read the Claude Code version")),
+            "{e:?}"
+        );
     }
 
     fn find<'a>(r: &'a Report, id: &str) -> &'a HarnessReport {
