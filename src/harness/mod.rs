@@ -417,6 +417,13 @@ pub trait Harness: Send + Sync {
     fn auth_mode(&self, _env: &dyn Fn(&str) -> Option<String>) -> crate::local::auth::AuthMode {
         crate::local::auth::AuthMode::Subscription
     }
+
+    /// The shared MCP config `prepare()` writes, whose mandate-hash header a
+    /// local turn copies into its nonce config (palm #93). None: this CLI
+    /// has none, so no local turn runs on it (fail closed).
+    fn local_base_mcp_config(&self, _settings: &Settings) -> Option<PathBuf> {
+        None
+    }
 }
 
 /// A local turn's nubi MCP server: the local proxy and the turn's nonce
@@ -730,6 +737,9 @@ pub(crate) fn write_private(path: &Path, contents: &str) -> anyhow::Result<()> {
 /// Spawns a harness CLI once per message.
 pub struct CliRuntime {
     harness: Box<dyn Harness>,
+    /// The CLI this runtime was built for; None for a bare harness (tests),
+    /// which never runs a local turn.
+    kind: Option<HarnessKind>,
     settings: Settings,
     system_prompt: Option<String>,
     /// Mandate and ad-hoc skills; swapped between turns by the agent.
@@ -757,12 +767,16 @@ const SKILL_DIR_PREFIX: &str = "nubi-";
 
 impl CliRuntime {
     pub fn new(kind: HarnessKind, agent_id: &str) -> Self {
-        Self::with_harness(kind.harness(), agent_id)
+        Self {
+            kind: Some(kind),
+            ..Self::with_harness(kind.harness(), agent_id)
+        }
     }
 
     pub fn with_harness(harness: Box<dyn Harness>, agent_id: &str) -> Self {
         Self {
             harness,
+            kind: None,
             settings: Settings {
                 agent_id: agent_id.to_string(),
                 ..Default::default()
@@ -1785,7 +1799,7 @@ impl AgentRuntime for CliRuntime {
         // K-MULTIHARNESS WS-1: only Claude Code has a proven tier mapping;
         // any other CLI runs a local turn only with its own tier args, which
         // none produces yet (WS-2..WS-4), so it never runs (fail closed).
-        if self.harness.binary() != "claude" {
+        if self.kind != Some(HarnessKind::Claude) {
             anyhow::bail!(
                 "{} has no proven local-agent tier mapping yet",
                 self.harness.binary()
@@ -1969,6 +1983,14 @@ impl AgentRuntime for CliRuntime {
 
     fn principal(&self) -> Option<Principal> {
         self.skills.read().unwrap().principal.clone()
+    }
+
+    fn local_base_mcp_config(&self) -> Option<PathBuf> {
+        // Same gate as run_local: only a runtime built for Claude Code.
+        if self.kind != Some(HarnessKind::Claude) {
+            return None;
+        }
+        self.harness.local_base_mcp_config(&self.settings)
     }
 
     fn mandate_hash(&self) -> Option<String> {
@@ -3479,6 +3501,46 @@ mod tests {
         assert!(sp.contains("You are a colleague, not an assistant.\n\nHow nubi works"));
         assert!(!sp.contains("Mandate"));
         assert_eq!(rt.mandate_hash(), None);
+    }
+
+    #[test]
+    fn only_a_claude_built_runtime_has_a_local_mcp_base() {
+        // Amazon Q #86: the local gate is the runtime's kind, not binary().
+        let claude = CliRuntime::new(HarnessKind::Claude, "bot");
+        assert_eq!(
+            claude.local_base_mcp_config(),
+            Some(claude.settings.state_dir().join("claude-mcp.json"))
+        );
+        assert_eq!(
+            CliRuntime::new(HarnessKind::Codex, "bot").local_base_mcp_config(),
+            None
+        );
+        let bare = CliRuntime::with_harness(Box::new(claude::Claude), "bot");
+        assert_eq!(bare.local_base_mcp_config(), None);
+    }
+
+    #[tokio::test]
+    async fn a_runtime_not_built_for_claude_refuses_a_local_turn() {
+        let policy = crate::local::policy::RunPolicy {
+            tier: crate::local::tier::Tier::Chat,
+            claude: Default::default(),
+            harness_args: None,
+            mcp_config: PathBuf::new(),
+            workdir: PathBuf::new(),
+            add_dirs: vec![],
+            plugin_dir: None,
+        };
+        for rt in [
+            CliRuntime::new(HarnessKind::Codex, "bot"),
+            CliRuntime::with_harness(Box::new(claude::Claude), "bot"),
+        ] {
+            let err = rt.run_local("hi", None, &policy).await.unwrap_err();
+            assert!(
+                err.to_string()
+                    .contains("no proven local-agent tier mapping"),
+                "{err}"
+            );
+        }
     }
 
     #[test]

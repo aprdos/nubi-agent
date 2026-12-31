@@ -287,6 +287,10 @@ impl Claude {
 }
 
 impl Harness for Claude {
+    fn local_base_mcp_config(&self, settings: &Settings) -> Option<PathBuf> {
+        Some(Self::mcp_config_path(settings))
+    }
+
     fn binary(&self) -> &'static str {
         "claude"
     }

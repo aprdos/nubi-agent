@@ -4195,12 +4195,15 @@ impl Shared {
         prompt: &str,
         session: Option<&Session>,
     ) -> anyhow::Result<RunOutput> {
-        let base = crate::harness::Settings {
-            agent_id: self.config.agent_id.clone(),
-            ..Default::default()
-        }
-        .state_dir()
-        .join("claude-mcp.json");
+        // The CLI's own shared MCP config (Claude: claude-mcp.json). A
+        // runtime without one cannot carry the mandate hash: refused.
+        let Some(base) = self.runtime.local_base_mcp_config() else {
+            let why = "this CLI has no local MCP config: turn refused";
+            if self.local_note_due("refused", room_id) {
+                self.post_note(room_id, why).await;
+            }
+            return Err(crate::local::intake::Refused(format!("{room_id}: {why}")).into());
+        };
         let mandate = self.runtime.mandate_hash();
         let turn = match local.begin_turn(room_id, &base, mandate.as_deref()).await {
             Ok(t) => t,
@@ -4540,6 +4543,16 @@ mod tests {
                 prompt.push_str("(resumed)\n");
             }
             prompt
+        }
+        fn local_base_mcp_config(&self) -> Option<std::path::PathBuf> {
+            Some(
+                crate::harness::Settings {
+                    agent_id: ME.into(),
+                    ..Default::default()
+                }
+                .state_dir()
+                .join("claude-mcp.json"),
+            )
         }
         async fn run_local(
             &self,
