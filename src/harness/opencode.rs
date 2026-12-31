@@ -411,10 +411,16 @@ mod tests {
         let v: serde_json::Value = serde_json::from_str(&cfg).unwrap();
         let mut keys: Vec<_> = v.as_object().unwrap().keys().cloned().collect();
         keys.sort();
-        assert_eq!(keys, ["autoupdate", "instructions", "mcp", "provider", "share"]);
+        assert_eq!(
+            keys,
+            ["autoupdate", "instructions", "mcp", "provider", "share"]
+        );
         assert_eq!(v["mcp"]["nubi"]["url"], "http://mcp/x");
         assert_eq!(v["provider"]["nubi"]["options"]["baseURL"], "http://gw/v1");
-        assert!(inv.env.iter().any(|(k, _)| k == "OPENCODE_DISABLE_MODELS_FETCH"));
+        assert!(inv
+            .env
+            .iter()
+            .any(|(k, _)| k == "OPENCODE_DISABLE_MODELS_FETCH"));
         assert!(!inv.env.iter().any(|(k, _)| k == "XDG_CONFIG_HOME"));
     }
 
@@ -426,8 +432,8 @@ mod tests {
         };
         let env = |k: &str| (k == "HOME").then(|| "/home/u".to_string());
         let args = local::tier_args(tier, &ctx, &env);
-        let mcp = local::local_mcp("http://127.0.0.1:7/mcp", "NONCE-1", Some("sha256:ab"), run)
-            .unwrap();
+        let mcp =
+            local::local_mcp("http://127.0.0.1:7/mcp", "NONCE-1", Some("sha256:ab"), run).unwrap();
         Settings {
             agent_id: "oc-local-snap".into(),
             local_run: Some(RunPolicy {
@@ -466,7 +472,10 @@ mod tests {
                 .map(|(_, v)| v.clone())
                 .unwrap();
             assert!(
-                cfg.ends_with(&format!(",\"permission\":{}}}", local::permission_json(&a.rules).unwrap())),
+                cfg.ends_with(&format!(
+                    ",\"permission\":{}}}",
+                    local::permission_json(&a.rules).unwrap()
+                )),
                 "{tier}"
             );
             let v: serde_json::Value = serde_json::from_str(&cfg).unwrap();
@@ -474,9 +483,15 @@ mod tests {
             assert_eq!(v["formatter"], false);
             assert_eq!(
                 v["mcp"]["nubi"]["headers"]["Authorization"],
-                format!("Bearer {{file:{}}}", d.path().join(local::TOKEN_FILE).display())
+                format!(
+                    "Bearer {{file:{}}}",
+                    d.path().join(local::TOKEN_FILE).display()
+                )
             );
-            assert_eq!(v["mcp"]["nubi"]["headers"]["X-Nubi-Mandate-Hash"], "sha256:ab");
+            assert_eq!(
+                v["mcp"]["nubi"]["headers"]["X-Nubi-Mandate-Hash"],
+                "sha256:ab"
+            );
             assert!(!inv.args.iter().any(|x| x.contains("NONCE-1")));
             assert!(!inv.env.iter().any(|(_, x)| x.contains("NONCE-1")));
             for (k, val) in local::ISOLATION_ENV {
@@ -506,8 +521,11 @@ mod tests {
     #[test]
     fn opencode_is_always_a_subscription() {
         let key = |k: &str| {
-            matches!(k, "OPENAI_API_KEY" | "ANTHROPIC_API_KEY" | "OPENCODE_API_KEY")
-                .then(|| "k".to_string())
+            matches!(
+                k,
+                "OPENAI_API_KEY" | "ANTHROPIC_API_KEY" | "OPENCODE_API_KEY"
+            )
+            .then(|| "k".to_string())
         };
         assert_eq!(
             OpenCode.auth_mode(&key),
@@ -530,6 +548,9 @@ mod tests {
         .unwrap();
         let h = home.path().to_string_lossy().into_owned();
         let e = move |k: &str| (k == "HOME").then(|| h.clone());
-        assert_eq!(OpenCode.auth_mode(&e), crate::local::auth::AuthMode::Subscription);
+        assert_eq!(
+            OpenCode.auth_mode(&e),
+            crate::local::auth::AuthMode::Subscription
+        );
     }
 }

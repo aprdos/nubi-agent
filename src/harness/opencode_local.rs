@@ -198,7 +198,6 @@ pub fn worktree_of(workdir: &Path) -> PathBuf {
         })
 }
 
-
 /// `target` relative to `base`, `/`-joined, with `..` where it leaves
 /// `base` (like node's `path.relative`, which OpenCode uses).
 fn relative(base: &Path, target: &Path) -> String {
@@ -404,12 +403,20 @@ pub fn tier_args(
     if tier == Tier::T3 {
         args.push("--auto".into());
     }
+    if tier == Tier::Chat {
+        args.push("--dir".into());
+        args.push(chat_dir(&ctx.run_dir).to_string_lossy().into_owned());
+    }
     let mut e: Vec<(String, String)> = ISOLATION_ENV
         .iter()
         .map(|(k, v)| (k.to_string(), v.to_string()))
         .collect();
     e.extend(BLANKED_ENV.iter().map(|k| (k.to_string(), String::new())));
-    e.extend(OFF_FLAGS.iter().map(|k| (k.to_string(), "false".to_string())));
+    e.extend(
+        OFF_FLAGS
+            .iter()
+            .map(|k| (k.to_string(), "false".to_string())),
+    );
     e.push((
         "OPENCODE_CONFIG_DIR".into(),
         config_dir.to_string_lossy().into_owned(),
@@ -623,6 +630,41 @@ pub fn check_agent(resolved: &str, tier: Tier, rules: &[Rule]) -> Result<(), Str
     Ok(())
 }
 
+/// Where a Chat turn runs (`--dir`): a folder of nubi's own beside the
+/// runs, holding nothing but an empty git repo. OpenCode walks up from
+/// the folder it runs in to the project root loading every `.opencode`
+/// folder and `opencode.json` it meets (plugins included, whatever
+/// `OPENCODE_DISABLE_PROJECT_CONFIG` says), and without a git root above
+/// it that walk reaches HOME and `~/.opencode`. The repo makes the folder
+/// its own project root, so nothing above it loads. Stable across turns,
+/// so OpenCode sessions resume.
+pub fn chat_dir(run_dir: &Path) -> PathBuf {
+    run_dir.parent().unwrap_or(run_dir).join("opencode-chat")
+}
+
+/// The Chat folder, made (or checked) a project root holding nothing else.
+fn chat_root(dir: &Path) -> Result<(), String> {
+    let err = |e: std::io::Error| format!("{}: {e}", dir.display());
+    std::fs::create_dir_all(dir.join(".git/objects")).map_err(err)?;
+    std::fs::create_dir_all(dir.join(".git/refs")).map_err(err)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).map_err(err)?;
+    }
+    let others: Vec<_> = std::fs::read_dir(dir)
+        .map_err(err)?
+        .flatten()
+        .filter(|e| e.file_name() != ".git")
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    if !others.is_empty() {
+        return Err(format!("{} holds {others:?}", dir.display()));
+    }
+    std::fs::write(dir.join(".git/HEAD"), "ref: refs/heads/main\n").map_err(err)?;
+    Ok(())
+}
+
 /// A folder of the run's own, 0700, that must be empty: OpenCode loads
 /// config, plugins, agents and commands from it.
 fn empty_private_dir(dir: &Path) -> Result<(), String> {
@@ -660,6 +702,15 @@ pub fn preflight(
     }
     super::write_private(&a.note_file, policy.claude.note.as_deref().unwrap_or(""))
         .map_err(|e| format!("{}: {e}", a.note_file.display()))?;
+    // Chat runs in its own project root (`--dir`); the checks run there too.
+    let cwd = match a.args.iter().position(|x| x == "--dir") {
+        Some(i) => {
+            let d = PathBuf::from(a.args.get(i + 1).ok_or("--dir without a folder")?);
+            chat_root(&d)?;
+            d
+        }
+        None => policy.workdir.clone(),
+    };
     let sent = inv
         .env
         .iter()
@@ -674,7 +725,7 @@ pub fn preflight(
             .env_clear()
             .envs(env.iter().map(|(k, v)| (k, v)))
             .envs(inv.env.iter().map(|(k, v)| (k, v)))
-            .current_dir(&policy.workdir)
+            .current_dir(&cwd)
             .stdin(std::process::Stdio::null());
         let out =
             crate::local::proc::output_timeout(&mut cmd, None, std::time::Duration::from_secs(90))
@@ -861,8 +912,16 @@ mod tests {
         let r = rules(Tier::T0, &ctx(&wd), TRUNC).unwrap();
         assert!(r.contains(&rule("read", "sub/wd/*", "allow")));
         // /data/att relative to the worktree (the repo) and after `../*`.
-        let up = r.iter().position(|x| *x == rule("read", "../*", "deny")).unwrap();
-        let att = format!("{}/data/att/*", "../".repeat(repo.components().count() - 1).trim_end_matches('/'));
+        let up = r
+            .iter()
+            .position(|x| *x == rule("read", "../*", "deny"))
+            .unwrap();
+        let att = format!(
+            "{}/data/att/*",
+            "../"
+                .repeat(repo.components().count() - 1)
+                .trim_end_matches('/')
+        );
         let at = r.iter().position(|x| *x == rule("read", &att, "allow"));
         assert!(at.is_some_and(|a| a > up), "{att}: {r:?}");
         assert!(r.contains(&rule("external_directory", "/data/att/*", "allow")));
@@ -956,7 +1015,16 @@ mod tests {
         };
         assert_eq!(
             a.args,
-            ["run", "--format", "json", "--pure", "--agent", "build"]
+            [
+                "run",
+                "--format",
+                "json",
+                "--pure",
+                "--agent",
+                "build",
+                "--dir",
+                "/runs/opencode-chat"
+            ]
         );
         let get = |k: &str| a.env.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone());
         assert_eq!(get("XDG_CONFIG_HOME").unwrap(), "/runs/run-1/oc/xdg");
@@ -970,6 +1038,7 @@ mod tests {
             panic!("no args");
         };
         assert_eq!(t3.args.last().unwrap(), "--auto");
+        assert!(!t3.args.contains(&"--dir".to_string()));
         // No HOME, no data folder: cannot name the truncation folder.
         assert!(tier_args(Tier::Chat, &ctx(Path::new("/w")), &|_| None).is_none());
     }
@@ -987,6 +1056,18 @@ mod tests {
             assert!(!BLANKED_ENV.contains(&k), "{k}");
             assert!(!OFF_FLAGS.contains(&k), "{k}");
         }
+    }
+
+    #[test]
+    fn the_chat_folder_is_its_own_project_root_and_holds_nothing_else() {
+        let d = tempfile::tempdir().unwrap();
+        let chat = chat_dir(&d.path().join("run-1"));
+        assert_eq!(chat, d.path().join("opencode-chat"));
+        chat_root(&chat).unwrap();
+        assert!(chat.join(".git/HEAD").is_file());
+        chat_root(&chat).unwrap();
+        std::fs::write(chat.join("AGENTS.md"), "x").unwrap();
+        assert!(chat_root(&chat).is_err());
     }
 
     #[test]

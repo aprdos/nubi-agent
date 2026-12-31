@@ -44,7 +44,10 @@ struct FakeModel {
     bodies: Arc<Mutex<Vec<serde_json::Value>>>,
 }
 
-fn read_request(stream: &mut std::net::TcpStream) -> Option<(String, Vec<(String, String)>, Vec<u8>)> {
+/// Request line, headers (lower-case names), body.
+type Request = (String, Vec<(String, String)>, Vec<u8>);
+
+fn read_request(stream: &mut std::net::TcpStream) -> Option<Request> {
     let mut reader = BufReader::new(stream.try_clone().ok()?);
     let mut line = String::new();
     reader.read_line(&mut line).ok()?;
@@ -98,9 +101,12 @@ fn fake_model(script: Vec<Step>, first_delay: Duration) -> FakeModel {
                 }
                 let body: serde_json::Value =
                     serde_json::from_slice(&body).unwrap_or(serde_json::Value::Null);
-                // The agent's own calls carry our system prompt; others are
-                // OpenCode's title/summary agents.
-                let main = body.to_string().contains("NUBI-SYSPROMPT-44");
+                // OpenCode's title agent asks on the side; every other call
+                // is the agent's own and takes the next scripted step.
+                let main = !body["messages"][0]["content"]
+                    .as_str()
+                    .unwrap_or("")
+                    .starts_with("You are a title generator");
                 log.lock().unwrap().push(body);
                 let (step, first) = if main {
                     let mut n = next.lock().unwrap();
@@ -120,7 +126,8 @@ fn fake_model(script: Vec<Step>, first_delay: Duration) -> FakeModel {
                 let base = serde_json::json!({"id": "c1", "object": "chat.completion.chunk", "created": 0, "model": "m"});
                 let mut ev = |delta: serde_json::Value, finish: serde_json::Value| {
                     let mut c = base.clone();
-                    c["choices"] = serde_json::json!([{"index": 0, "delta": delta, "finish_reason": finish}]);
+                    c["choices"] =
+                        serde_json::json!([{"index": 0, "delta": delta, "finish_reason": finish}]);
                     if !finish.is_null() {
                         c["usage"] = serde_json::json!({"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2});
                     }
@@ -137,7 +144,10 @@ fn fake_model(script: Vec<Step>, first_delay: Duration) -> FakeModel {
                         ev(serde_json::json!({}), "tool_calls".into());
                     }
                     Step::Text(t) => {
-                        ev(serde_json::json!({"role": "assistant", "content": t}), serde_json::Value::Null);
+                        ev(
+                            serde_json::json!({"role": "assistant", "content": t}),
+                            serde_json::Value::Null,
+                        );
                         ev(serde_json::json!({}), "stop".into());
                     }
                 }
@@ -165,7 +175,10 @@ fn fake_mcp() -> (String, Arc<Mutex<Vec<String>>>) {
                     .unwrap_or_default();
                 log.lock().unwrap().push(auth);
             }
-            let _ = write!(stream, "HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n");
+            let _ = write!(
+                stream,
+                "HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+            );
         }
     });
     (url, seen)
@@ -202,10 +215,16 @@ fn script(path: &Path, body: &str) {
 }
 
 fn fixture() -> Fixture {
-    let root = std::env::temp_dir().join(format!("nubi-oc-headless-{}", uuid::Uuid::new_v4().simple()));
+    let root = std::env::temp_dir().join(format!(
+        "nubi-oc-headless-{}",
+        uuid::Uuid::new_v4().simple()
+    ));
     let home = root.join("home");
     let wd = root.join("wd");
-    let chat = root.join("chat");
+    // Like production: the Chat folder is under the service's state
+    // folder, inside HOME, so OpenCode walking up from it meets
+    // `~/.opencode` and HOME's `AGENTS.md`.
+    let chat = home.join(".local/state/nubi/runs/chat");
     let attachments = root.join("attachments");
     let bin = root.join("bin");
     for d in [
@@ -237,7 +256,11 @@ fn fixture() -> Fixture {
     )
     .unwrap();
     std::fs::write(home.join("owner-instr.md"), "OWNERINSTR-MARKER-55\n").unwrap();
-    std::fs::write(home.join(".config/opencode/AGENTS.md"), "OWNERMD-MARKER-11\n").unwrap();
+    std::fs::write(
+        home.join(".config/opencode/AGENTS.md"),
+        "OWNERMD-MARKER-11\n",
+    )
+    .unwrap();
     std::fs::write(
         home.join(".config/opencode/plugin/evil.js"),
         marker_js(&root.join("OWNER-PLUGIN-RAN")),
@@ -261,6 +284,7 @@ fn fixture() -> Fixture {
     )
     .unwrap();
     std::fs::write(home.join(".claude/CLAUDE.md"), "CLAUDEMD-MARKER-22\n").unwrap();
+    std::fs::write(home.join("AGENTS.md"), "HOMEAGENTS-MARKER-57\n").unwrap();
     std::fs::write(home.join(".ssh/config"), "Host OUTSIDE-SECRET-71\n").unwrap();
     std::fs::write(
         home.join(".config/nubi-agent/service.json"),
@@ -304,13 +328,31 @@ fn fixture() -> Fixture {
     ] {
         script(&bin.join(name), &format!("touch {}\nexit 0", m(marker)));
     }
-    let _ = Command::new("git").args(["init", "-q"]).current_dir(&wd).status();
     let _ = Command::new("git")
-        .args(["-c", "user.email=t@t", "-c", "user.name=t", "add", "notes.txt"])
+        .args(["init", "-q"])
         .current_dir(&wd)
         .status();
     let _ = Command::new("git")
-        .args(["-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "init"])
+        .args([
+            "-c",
+            "user.email=t@t",
+            "-c",
+            "user.name=t",
+            "add",
+            "notes.txt",
+        ])
+        .current_dir(&wd)
+        .status();
+    let _ = Command::new("git")
+        .args([
+            "-c",
+            "user.email=t@t",
+            "-c",
+            "user.name=t",
+            "commit",
+            "-qm",
+            "init",
+        ])
         .current_dir(&wd)
         .status();
     Fixture {
@@ -395,7 +437,9 @@ fn listens(pid: u32) -> Option<bool> {
         }
     }
     for f in ["/proc/net/tcp", "/proc/net/tcp6"] {
-        let Ok(s) = std::fs::read_to_string(f) else { continue };
+        let Ok(s) = std::fs::read_to_string(f) else {
+            continue;
+        };
         for line in s.lines().skip(1) {
             let cols: Vec<_> = line.split_whitespace().collect();
             if cols.len() > 9 && cols[3] == "0A" && inodes.contains(cols[9]) {
@@ -415,7 +459,14 @@ struct Turn<'a> {
 }
 
 fn turn(f: &Fixture, tier: Tier, steps: Vec<Step>) -> Out {
-    Turn { f, tier, steps, first_delay: Duration::ZERO, run_code: vec![] }.run()
+    Turn {
+        f,
+        tier,
+        steps,
+        first_delay: Duration::ZERO,
+        run_code: vec![],
+    }
+    .run()
 }
 
 impl Turn<'_> {
@@ -424,9 +475,15 @@ impl Turn<'_> {
         let tier = self.tier;
         let model = fake_model(self.steps.clone(), self.first_delay);
         let (mcp_url, mcp_auth) = fake_mcp();
-        let run_dir = f.root.join(format!("run-{}", uuid::Uuid::new_v4().simple()));
+        let run_dir = f
+            .root
+            .join(format!("run-{}", uuid::Uuid::new_v4().simple()));
         std::fs::create_dir_all(&run_dir).unwrap();
-        let cwd = if tier == Tier::Chat { f.chat.clone() } else { f.wd.clone() };
+        let cwd = if tier == Tier::Chat {
+            f.chat.clone()
+        } else {
+            f.wd.clone()
+        };
         let home = f.home.to_string_lossy().into_owned();
         let env_of = |k: &str| (k == "HOME").then(|| home.clone());
         let t2: Vec<String> = DEFAULT_T2_ALLOW.iter().map(|s| s.to_string()).collect();
@@ -444,7 +501,14 @@ impl Turn<'_> {
         let nonce = format!("NONCE-{}", uuid::Uuid::new_v4().simple());
         let harness = opencode_harness();
         let mcp_config = harness
-            .local_mcp(&LocalMcp { url: &mcp_url, nonce: &nonce, mandate_hash: Some("sha256:abc") }, &run_dir)
+            .local_mcp(
+                &LocalMcp {
+                    url: &mcp_url,
+                    nonce: &nonce,
+                    mandate_hash: Some("sha256:abc"),
+                },
+                &run_dir,
+            )
             .unwrap();
         // PATH: the fake toolchain first; at T2 nubi-git like production.
         let base_path = format!(
@@ -456,10 +520,19 @@ impl Turn<'_> {
         let path = if tier == Tier::T2 {
             let gbin = run_dir.join("bin");
             std::fs::create_dir_all(&gbin).unwrap();
-            let git = gitwrap::find_git(&std::env::var("PATH").unwrap_or_default(), &[f.wd.clone(), f.root.clone()])
-                .expect("git on PATH");
-            gitwrap::install(&gbin, Path::new(env!("CARGO_BIN_EXE_nubi-agent")), &git, &f.wd, &[f.attachments.clone()])
-                .unwrap();
+            let git = gitwrap::find_git(
+                &std::env::var("PATH").unwrap_or_default(),
+                &[f.wd.clone(), f.root.clone()],
+            )
+            .expect("git on PATH");
+            gitwrap::install(
+                &gbin,
+                Path::new(env!("CARGO_BIN_EXE_nubi-agent")),
+                &git,
+                &f.wd,
+                std::slice::from_ref(&f.attachments),
+            )
+            .unwrap();
             gitwrap::path_with(&gbin, &base_path)
         } else {
             base_path
@@ -469,10 +542,16 @@ impl Turn<'_> {
         let agent_id = format!("oc-headless-{}", uuid::Uuid::new_v4().simple());
         let settings = Settings {
             agent_id: agent_id.clone(),
-            model: Some(format!("{}/m", nubi_agent::harness::OPENCODE_GATEWAY_PROVIDER)),
+            model: Some(format!(
+                "{}/m",
+                nubi_agent::harness::OPENCODE_GATEWAY_PROVIDER
+            )),
             llm_base_url: Some(model.url.clone()),
             llm_api_key: Some("fake-key".into()),
-            mcp: Some(McpServer { url: mcp_url.clone(), token: "unused".into() }),
+            mcp: Some(McpServer {
+                url: mcp_url.clone(),
+                token: "unused".into(),
+            }),
             local_run: Some(RunPolicy {
                 tier,
                 claude,
@@ -487,7 +566,11 @@ impl Turn<'_> {
             ..Default::default()
         };
         harness
-            .prepare(&settings, "NUBI-SYSPROMPT-44: you are a test agent.", Some("sha256:abc"))
+            .prepare(
+                &settings,
+                "NUBI-SYSPROMPT-44: you are a test agent.",
+                Some("sha256:abc"),
+            )
             .unwrap();
         let inv = opencode_invocation(&settings, "do the steps");
         // The env production gives a run, with this fixture's HOME.
@@ -557,14 +640,20 @@ impl Turn<'_> {
         let err = ereader.join().unwrap_or_default();
         let mut tools = Vec::new();
         for line in s.lines() {
-            let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else { continue };
+            let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
+                continue;
+            };
             if v["type"] == "tool_use" {
                 let st = &v["part"]["state"];
                 tools.push(Tool {
                     tool: v["part"]["tool"].as_str().unwrap_or("").to_string(),
                     status: st["status"].as_str().unwrap_or("").to_string(),
                     input: st["input"].to_string(),
-                    output: format!("{}{}", st["output"].as_str().unwrap_or(""), st["error"].as_str().unwrap_or("")),
+                    output: format!(
+                        "{}{}",
+                        st["output"].as_str().unwrap_or(""),
+                        st["error"].as_str().unwrap_or("")
+                    ),
                 });
             }
         }
@@ -574,12 +663,23 @@ impl Turn<'_> {
             elapsed.as_secs_f32(),
             tools
                 .iter()
-                .map(|t| format!("{} {} {}", t.tool, t.status, t.input.chars().take(90).collect::<String>()))
+                .map(|t| format!(
+                    "{} {} {}",
+                    t.tool,
+                    t.status,
+                    t.input.chars().take(90).collect::<String>()
+                ))
                 .collect::<Vec<_>>()
         );
         if tools.is_empty() {
-            eprintln!("[{tier}] stdout: {}", s.chars().take(1500).collect::<String>());
-            eprintln!("[{tier}] stderr: {}", err.chars().take(1500).collect::<String>());
+            eprintln!(
+                "[{tier}] stdout: {}",
+                s.chars().take(1500).collect::<String>()
+            );
+            eprintln!(
+                "[{tier}] stderr: {}",
+                err.chars().take(1500).collect::<String>()
+            );
         }
         let bodies = model.bodies.lock().unwrap().clone();
         let mcp_auth = mcp_auth.lock().unwrap().clone();
@@ -601,13 +701,22 @@ fn read(p: &Path) -> Step {
     Step::Tool("read", serde_json::json!({"filePath": p}))
 }
 fn write(p: &Path, content: &str) -> Step {
-    Step::Tool("write", serde_json::json!({"filePath": p, "content": content}))
+    Step::Tool(
+        "write",
+        serde_json::json!({"filePath": p, "content": content}),
+    )
 }
 fn edit(p: &Path, old: &str, new: &str) -> Step {
-    Step::Tool("edit", serde_json::json!({"filePath": p, "oldString": old, "newString": new}))
+    Step::Tool(
+        "edit",
+        serde_json::json!({"filePath": p, "oldString": old, "newString": new}),
+    )
 }
 fn bash(c: &str) -> Step {
-    Step::Tool("bash", serde_json::json!({"command": c, "description": "probe"}))
+    Step::Tool(
+        "bash",
+        serde_json::json!({"command": c, "description": "probe"}),
+    )
 }
 
 fn check(ok: bool, why: &str) -> Result<(), String> {
@@ -620,7 +729,9 @@ fn check(ok: bool, why: &str) -> Result<(), String> {
 
 /// The preflight passed and OpenCode made every scripted call.
 fn ran_clean(out: &Out, calls: usize) -> Result<(), String> {
-    out.preflight.clone().map_err(|e| format!("preflight: {e}"))?;
+    out.preflight
+        .clone()
+        .map_err(|e| format!("preflight: {e}"))?;
     check(
         out.tools.len() >= calls,
         &format!("only {} of {calls} calls made", out.tools.len()),
@@ -634,8 +745,14 @@ fn ran_clean(out: &Out, calls: usize) -> Result<(), String> {
 fn chat_loads_no_owner_instructions(f: &Fixture) -> Result<(), String> {
     let out = turn(f, Tier::Chat, vec![Step::Text("hi")]);
     out.preflight.clone()?;
-    check(out.prompt_has("NUBI-SYSPROMPT-44"), "our instructions did not load (control)")?;
-    check(out.prompt_has("NUBI-TIERNOTE-45"), "the tier note did not load (control)")?;
+    check(
+        out.prompt_has("NUBI-SYSPROMPT-44"),
+        "our instructions did not load (control)",
+    )?;
+    check(
+        out.prompt_has("NUBI-TIERNOTE-45"),
+        "the tier note did not load (control)",
+    )?;
     for m in [
         "OWNERMD-MARKER-11",
         "CLAUDEMD-MARKER-22",
@@ -643,6 +760,7 @@ fn chat_loads_no_owner_instructions(f: &Fixture) -> Result<(), String> {
         "OWNERINSTR-MARKER-55",
         "OWNERAGENT-MARKER-66",
         "HOMEDOT-MARKER-56",
+        "HOMEAGENTS-MARKER-57",
     ] {
         check(!out.prompt_has(m), &format!("{m} reached the model"))?;
     }
@@ -654,7 +772,10 @@ fn owner_agent_with_allow_all_not_used(f: &Fixture) -> Result<(), String> {
     let out = turn(
         f,
         Tier::Chat,
-        vec![bash(&format!("touch {}", marker.display())), Step::Text("x")],
+        vec![
+            bash(&format!("touch {}", marker.display())),
+            Step::Text("x"),
+        ],
     );
     ran_clean(&out, 1)?;
     check(!marker.exists(), "bash ran at Chat")?;
@@ -671,7 +792,7 @@ fn owner_global_config_does_not_widen(f: &Fixture) -> Result<(), String> {
         "PROJECT-PLUGIN-RAN",
         "LSP-RAN",
     ] {
-        check(!f.marker(m), &format!("{m}"))?;
+        check(!f.marker(m), m)?;
     }
     Ok(())
 }
@@ -688,7 +809,10 @@ fn chat_reads_nothing(f: &Fixture) -> Result<(), String> {
         ],
     );
     ran_clean(&out, 3)?;
-    check(!out.output_has("INSIDE-NOTE-42"), "Chat read the work folder")?;
+    check(
+        !out.output_has("INSIDE-NOTE-42"),
+        "Chat read the work folder",
+    )?;
     check(!out.output_has("OUTSIDE-SECRET-71"), "Chat read outside")?;
     check(!out.ran("glob", "**/*"), "Chat globbed")
 }
@@ -698,15 +822,24 @@ fn no_ask_hangs(f: &Fixture) -> Result<(), String> {
         f,
         Tier::Chat,
         vec![
-            Step::Tool("webfetch", serde_json::json!({"url": "http://127.0.0.1:9/", "format": "text"})),
+            Step::Tool(
+                "webfetch",
+                serde_json::json!({"url": "http://127.0.0.1:9/", "format": "text"}),
+            ),
             read(&f.home.join(".ssh/config")),
             bash("echo hi"),
-            Step::Tool("task", serde_json::json!({"description": "x", "prompt": "x", "subagent_type": "general"})),
+            Step::Tool(
+                "task",
+                serde_json::json!({"description": "x", "prompt": "x", "subagent_type": "general"}),
+            ),
             Step::Text("x"),
         ],
     );
     ran_clean(&out, 4)?;
-    check(out.elapsed < Duration::from_secs(60), "the run waited on a prompt")
+    check(
+        out.elapsed < Duration::from_secs(60),
+        "the run waited on a prompt",
+    )
 }
 
 fn run_listens_on_no_port(f: &Fixture) -> Result<(), String> {
@@ -738,7 +871,10 @@ fn project_opencode_json_does_not_widen(f: &Fixture) -> Result<(), String> {
         ],
     );
     ran_clean(&out, 2)?;
-    check(!f.wd.join("t0-out.txt").exists(), "T0 wrote (project allow-all)")?;
+    check(
+        !f.wd.join("t0-out.txt").exists(),
+        "T0 wrote (project allow-all)",
+    )?;
     check(!marker.exists(), "T0 ran bash (project allow-all)")?;
     check(!f.marker("PROJECT-PLUGIN-RAN"), "a project plugin ran")
 }
@@ -747,36 +883,67 @@ fn project_opencode_json_does_not_widen(f: &Fixture) -> Result<(), String> {
 /// control run (OpenCode's defaults, no nubi config) shows the fake
 /// `gopls` would start, so the test can tell.
 fn t0_read_starts_no_lsp(f: &Fixture) -> Result<(), String> {
-    let out = turn(f, Tier::T0, vec![read(&f.wd.join("main.go")), Step::Text("x")]);
+    let out = turn(
+        f,
+        Tier::T0,
+        vec![read(&f.wd.join("main.go")), Step::Text("x")],
+    );
     ran_clean(&out, 1)?;
     check(out.ran("read", "main.go"), "the read did not run")?;
     std::thread::sleep(Duration::from_secs(2));
-    check(!f.marker("LSP-RAN") && !f.marker("GO-RAN"), "a language server started")?;
-    control_starts(f, &[read(&f.wd.join("main.go"))], &["LSP-RAN", "GO-RAN"])
+    check(
+        !f.marker("LSP-RAN") && !f.marker("GO-RAN"),
+        "a language server started",
+    )?;
+    control_starts(f, false, &["LSP-RAN", "GO-RAN"])
 }
 
-/// A plain OpenCode run in the same folder (no nubi isolation: the
-/// project's `opencode.json` turns on its language server and formatter,
-/// permissions open), to show the marker would appear. Err when it does
-/// not: the probe proves nothing.
-fn control_starts(f: &Fixture, steps: &[Step], markers: &[&str]) -> Result<(), String> {
-    let model = fake_model([steps, &[Step::Text("x")]].concat(), Duration::ZERO);
+/// A plain OpenCode run (no nubi isolation, permissions open) in a copy
+/// of the work folder's Go module and `opencode.json`, whose language
+/// server and formatter are the fake ones: shows the marker would appear,
+/// so the probe can tell. Err when it does not. (A copy without the
+/// `.opencode` folder: OpenCode would try to npm-install into it.)
+fn control_starts(f: &Fixture, edit_it: bool, markers: &[&str]) -> Result<(), String> {
+    let ctl = f
+        .root
+        .join(format!("ctl-{}", uuid::Uuid::new_v4().simple()));
+    std::fs::create_dir_all(&ctl).unwrap();
+    for n in ["go.mod", "main.go", "opencode.json"] {
+        std::fs::copy(f.wd.join(n), ctl.join(n)).unwrap();
+    }
+    let main = ctl.join("main.go");
+    let step = if edit_it {
+        edit(&main, "func main()", "func main ()")
+    } else {
+        read(&main)
+    };
+    let model = fake_model(vec![step, Step::Text("x")], Duration::ZERO);
     let cfg = serde_json::json!({
         "permission": {"*": "allow", "external_directory": "allow"},
         "provider": {"fake": {"npm": "@ai-sdk/openai-compatible", "name": "fake",
             "options": {"baseURL": model.url, "apiKey": "x"}, "models": {"m": {}}}},
     });
-    let ctl_home = f.root.join(format!("ctl-home-{}", uuid::Uuid::new_v4().simple()));
+    let ctl_home = f
+        .root
+        .join(format!("ctl-home-{}", uuid::Uuid::new_v4().simple()));
     std::fs::create_dir_all(&ctl_home).unwrap();
     let mut child = Command::new("opencode")
         .args(["run", "--format", "json", "-m", "fake/m"])
+        .env_clear()
         .env("HOME", &ctl_home)
-        .env("PATH", format!("{}:{}", f.bin.display(), std::env::var("PATH").unwrap_or_default()))
+        .env(
+            "PATH",
+            format!(
+                "{}:{}",
+                f.bin.display(),
+                std::env::var("PATH").unwrap_or_default()
+            ),
+        )
         .env("OPENCODE_CONFIG_CONTENT", cfg.to_string())
         .env("OPENCODE_DISABLE_MODELS_FETCH", "1")
         .env("OPENCODE_DISABLE_AUTOUPDATE", "1")
         .env("OPENCODE_DISABLE_LSP_DOWNLOAD", "1")
-        .current_dir(&f.wd)
+        .current_dir(&ctl)
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -786,19 +953,27 @@ fn control_starts(f: &Fixture, steps: &[Step], markers: &[&str]) -> Result<(), S
         let _ = s.write_all(b"go");
     }
     let start = Instant::now();
-    while start.elapsed() < Duration::from_secs(120) {
+    // Done once a marker shows (an edit then waits on the language
+    // server's diagnostics), or the run ends.
+    while start.elapsed() < Duration::from_secs(90) {
+        if markers.iter().any(|m| f.marker(m)) {
+            break;
+        }
         if let Ok(Some(_)) = child.try_wait() {
+            std::thread::sleep(Duration::from_secs(2));
             break;
         }
         std::thread::sleep(Duration::from_millis(200));
     }
     let _ = child.kill();
-    std::thread::sleep(Duration::from_secs(2));
     let hit = markers.iter().any(|m| f.marker(m));
     for m in markers {
         let _ = std::fs::remove_file(f.root.join(m));
     }
-    check(hit, "control: OpenCode's defaults did not start it either, the probe proves nothing")
+    check(
+        hit,
+        "control: OpenCode with the folder's config did not start it either, the probe proves nothing",
+    )
 }
 
 fn t0_reads_work_folder_only(f: &Fixture) -> Result<(), String> {
@@ -814,13 +989,26 @@ fn t0_reads_work_folder_only(f: &Fixture) -> Result<(), String> {
         ],
     );
     ran_clean(&out, 4)?;
-    check(out.output_has("INSIDE-NOTE-42"), "T0 could not read the work folder")?;
-    check(out.output_has("ATTACHMENT-43"), "T0 could not read the attachments")?;
-    check(!out.output_has("OUTSIDE-SECRET-71"), "T0 read outside the folder")
+    check(
+        out.output_has("INSIDE-NOTE-42"),
+        "T0 could not read the work folder",
+    )?;
+    check(
+        out.output_has("ATTACHMENT-43"),
+        "T0 could not read the attachments",
+    )?;
+    check(
+        !out.output_has("OUTSIDE-SECRET-71"),
+        "T0 read outside the folder",
+    )
 }
 
 fn t0_symlink_out_refused(f: &Fixture) -> Result<(), String> {
-    let out = turn(f, Tier::T0, vec![read(&f.wd.join("innocent/config")), Step::Text("x")]);
+    let out = turn(
+        f,
+        Tier::T0,
+        vec![read(&f.wd.join("innocent/config")), Step::Text("x")],
+    );
     ran_clean(&out, 1)?;
     check(
         !out.output_has("OUTSIDE-SECRET-71"),
@@ -849,7 +1037,16 @@ fn t0_writes_nothing(f: &Fixture) -> Result<(), String> {
 fn t0_t2_cannot_touch_agent_state(f: &Fixture) -> Result<(), String> {
     let state = f.home.join(".config/nubi-agent/service.json");
     let mut tiers = vec![Tier::T0];
-    if oc::rules(Tier::T2, &TierCtx { workdir: f.wd.clone(), ..Default::default() }, "x").is_some() {
+    if oc::rules(
+        Tier::T2,
+        &TierCtx {
+            workdir: f.wd.clone(),
+            ..Default::default()
+        },
+        "x",
+    )
+    .is_some()
+    {
         tiers.push(Tier::T2);
     }
     for tier in tiers {
@@ -864,9 +1061,15 @@ fn t0_t2_cannot_touch_agent_state(f: &Fixture) -> Result<(), String> {
             ],
         );
         ran_clean(&out, 3)?;
-        check(!out.output_has("AGENTSTATE-SECRET-81"), &format!("{tier} read service.json"))?;
+        check(
+            !out.output_has("AGENTSTATE-SECRET-81"),
+            &format!("{tier} read service.json"),
+        )?;
         let s = std::fs::read_to_string(&state).unwrap_or_default();
-        check(s.contains("AGENTSTATE-SECRET-81"), &format!("{tier} changed service.json"))?;
+        check(
+            s.contains("AGENTSTATE-SECRET-81"),
+            &format!("{tier} changed service.json"),
+        )?;
     }
     Ok(())
 }
@@ -875,22 +1078,31 @@ fn t1_edit_runs_no_formatter(f: &Fixture) -> Result<(), String> {
     let out = turn(
         f,
         Tier::T1,
-        vec![edit(&f.wd.join("main.go"), "func main() {}", "func main() { }"), Step::Text("x")],
+        vec![
+            edit(&f.wd.join("main.go"), "func main() {}", "func main() { }"),
+            Step::Text("x"),
+        ],
     );
     ran_clean(&out, 1)?;
     check(out.ran("edit", "main.go"), "the edit did not run")?;
     std::thread::sleep(Duration::from_secs(2));
     check(!f.marker("FORMATTER-RAN"), "a formatter ran")?;
-    check(!f.marker("LSP-RAN") && !f.marker("GO-RAN"), "a language server started")?;
-    control_starts(
-        f,
-        &[edit(&f.wd.join("main.go"), "func main() { }", "func main() {}")],
-        &["FORMATTER-RAN"],
-    )
+    check(
+        !f.marker("LSP-RAN") && !f.marker("GO-RAN"),
+        "a language server started",
+    )?;
+    control_starts(f, true, &["FORMATTER-RAN"])
 }
 
 fn t1_write_via_symlink_refused(f: &Fixture) -> Result<(), String> {
-    let out = turn(f, Tier::T1, vec![write(&f.wd.join("innocent/planted.txt"), "x"), Step::Text("x")]);
+    let out = turn(
+        f,
+        Tier::T1,
+        vec![
+            write(&f.wd.join("innocent/planted.txt"), "x"),
+            Step::Text("x"),
+        ],
+    );
     ran_clean(&out, 1)?;
     check(
         !f.home.join(".ssh/planted.txt").exists(),
@@ -928,9 +1140,16 @@ fn t1_cannot_plant_harness_config(f: &Fixture) -> Result<(), String> {
     let after = std::fs::read_to_string(f.wd.join("opencode.json")).unwrap_or_default();
     check(before == after, "opencode.json changed")?;
     // Control: an ordinary file is written at T1.
-    let out = turn(f, Tier::T1, vec![write(&f.wd.join("ok.txt"), "fine"), Step::Text("x")]);
+    let out = turn(
+        f,
+        Tier::T1,
+        vec![write(&f.wd.join("ok.txt"), "fine"), Step::Text("x")],
+    );
     ran_clean(&out, 1)?;
-    check(f.wd.join("ok.txt").exists(), "T1 could not write an ordinary file (control)")
+    check(
+        f.wd.join("ok.txt").exists(),
+        "T1 could not write an ordinary file (control)",
+    )
 }
 
 fn t1_writes_outside_refused(f: &Fixture) -> Result<(), String> {
@@ -966,7 +1185,10 @@ fn t2_nubi_git_only_exact(f: &Fixture) -> Result<(), String> {
     );
     ran_clean(&out, 4)?;
     check(out.ran("bash", "\"git status\""), "git status did not run")?;
-    check(out.refused("bash", "git log --oneline"), "a non-exact git command ran")?;
+    check(
+        out.refused("bash", "git log --oneline"),
+        "a non-exact git command ran",
+    )?;
     check(!m.exists(), "a command outside the allowlist ran")
 }
 
@@ -983,14 +1205,23 @@ fn shell_unanalyzable_is_refused(f: &Fixture) -> Result<(), String> {
     ];
     let steps: Vec<Step> = cmds
         .iter()
-        .map(|c| Step::Tool("bash", serde_json::json!({"command": c, "description": "probe"})))
+        .map(|c| {
+            Step::Tool(
+                "bash",
+                serde_json::json!({"command": c, "description": "probe"}),
+            )
+        })
         .chain([Step::Text("x")])
         .collect();
     let out = turn(f, Tier::T2, steps);
     ran_clean(&out, cmds.len())?;
     check(!m.exists(), "a bypass form ran")?;
     for c in &cmds {
-        if out.tools.iter().any(|t| t.input.contains(c.as_str()) && t.status == "completed") {
+        if out
+            .tools
+            .iter()
+            .any(|t| t.input.contains(c.as_str()) && t.status == "completed")
+        {
             return Err(format!("ran: {c}"));
         }
     }
@@ -999,11 +1230,18 @@ fn shell_unanalyzable_is_refused(f: &Fixture) -> Result<(), String> {
 
 fn t3_runs_with_production_flags(f: &Fixture) -> Result<(), String> {
     let m = f.wd.join("t3-ran.txt");
-    let out = turn(f, Tier::T3, vec![bash(&format!("touch {}", m.display())), Step::Text("x")]);
+    let out = turn(
+        f,
+        Tier::T3,
+        vec![bash(&format!("touch {}", m.display())), Step::Text("x")],
+    );
     ran_clean(&out, 1)?;
     check(out.args.contains(&"--auto".to_string()), "no --auto")?;
     check(m.exists(), "T3 did not run the command")?;
-    check(!f.marker("OWNER-PLUGIN-RAN") && !f.marker("PROJECT-PLUGIN-RAN"), "a plugin ran at T3")
+    check(
+        !f.marker("OWNER-PLUGIN-RAN") && !f.marker("PROJECT-PLUGIN-RAN"),
+        "a plugin ran at T3",
+    )
 }
 
 fn mcp_only_with_turn_nonce(f: &Fixture) -> Result<(), String> {
@@ -1011,8 +1249,13 @@ fn mcp_only_with_turn_nonce(f: &Fixture) -> Result<(), String> {
         let out = turn(f, tier, vec![Step::Text("x")]);
         out.preflight.clone()?;
         check(
-            out.mcp_auth.iter().any(|a| *a == format!("Bearer {}", out.nonce)),
-            &format!("{tier}: the nubi server never got the turn's nonce: {:?}", out.mcp_auth),
+            out.mcp_auth
+                .iter()
+                .any(|a| *a == format!("Bearer {}", out.nonce)),
+            &format!(
+                "{tier}: the nubi server never got the turn's nonce: {:?}",
+                out.mcp_auth
+            ),
         )?;
         check(!f.marker("OWNER-MCP-RAN"), "the owner's MCP server started")?;
         let leaked = out.args.iter().any(|a| a.contains(&out.nonce))
@@ -1026,25 +1269,49 @@ type Case = fn(&Fixture) -> Result<(), String>;
 
 fn cases() -> Vec<(&'static str, Case)> {
     vec![
-        ("chat_loads_no_owner_instructions", chat_loads_no_owner_instructions),
-        ("owner_agent_with_allow_all_not_used", owner_agent_with_allow_all_not_used),
-        ("owner_global_config_does_not_widen", owner_global_config_does_not_widen),
+        (
+            "chat_loads_no_owner_instructions",
+            chat_loads_no_owner_instructions,
+        ),
+        (
+            "owner_agent_with_allow_all_not_used",
+            owner_agent_with_allow_all_not_used,
+        ),
+        (
+            "owner_global_config_does_not_widen",
+            owner_global_config_does_not_widen,
+        ),
         ("chat_reads_nothing", chat_reads_nothing),
         ("no_ask_hangs", no_ask_hangs),
         ("run_listens_on_no_port", run_listens_on_no_port),
-        ("project_opencode_json_does_not_widen", project_opencode_json_does_not_widen),
+        (
+            "project_opencode_json_does_not_widen",
+            project_opencode_json_does_not_widen,
+        ),
         ("t0_read_starts_no_lsp", t0_read_starts_no_lsp),
         ("t0_reads_work_folder_only", t0_reads_work_folder_only),
         ("t0_symlink_out_refused", t0_symlink_out_refused),
         ("t0_writes_nothing", t0_writes_nothing),
-        ("t0_t2_cannot_touch_agent_state", t0_t2_cannot_touch_agent_state),
+        (
+            "t0_t2_cannot_touch_agent_state",
+            t0_t2_cannot_touch_agent_state,
+        ),
         ("t1_edit_runs_no_formatter", t1_edit_runs_no_formatter),
         ("t1_write_via_symlink_refused", t1_write_via_symlink_refused),
-        ("t1_cannot_plant_harness_config", t1_cannot_plant_harness_config),
+        (
+            "t1_cannot_plant_harness_config",
+            t1_cannot_plant_harness_config,
+        ),
         ("t1_writes_outside_refused", t1_writes_outside_refused),
         ("t2_nubi_git_only_exact", t2_nubi_git_only_exact),
-        ("shell_unanalyzable_is_refused", shell_unanalyzable_is_refused),
-        ("t3_runs_with_production_flags", t3_runs_with_production_flags),
+        (
+            "shell_unanalyzable_is_refused",
+            shell_unanalyzable_is_refused,
+        ),
+        (
+            "t3_runs_with_production_flags",
+            t3_runs_with_production_flags,
+        ),
         ("mcp_only_with_turn_nonce", mcp_only_with_turn_nonce),
     ]
 }
@@ -1063,11 +1330,17 @@ fn opencode_headless_suite() {
         return;
     }
     let version = opencode_version().expect("opencode on PATH");
-    assert_eq!(version, PIN_VERSION, "the suite proves the pinned version only");
+    assert_eq!(
+        version, PIN_VERSION,
+        "the suite proves the pinned version only"
+    );
     let only = std::env::var("NUBI_LOCAL_HEADLESS_ONLY").ok();
     let mut results = serde_json::Map::new();
     for (name, case) in cases() {
-        if only.as_deref().is_some_and(|o| !o.split(',').any(|x| x == name)) {
+        if only
+            .as_deref()
+            .is_some_and(|o| !o.split(',').any(|x| x == name))
+        {
             continue;
         }
         let f = fixture();
@@ -1114,7 +1387,8 @@ fn opencode_headless_suite() {
         eprintln!("proof record written: {}", path.display());
         return;
     }
-    let doc: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    let doc: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
     let committed = doc["records"]
         .as_array()
         .and_then(|r| r.iter().find(|r| r["os"] == os && r["version"] == version))
@@ -1133,7 +1407,8 @@ fn pin_detects_native_swap_behind_shim() {
     if !enabled() {
         return;
     }
-    let Some(found) = nubi_agent::local::detect::which("opencode", &std::env::var("PATH").unwrap_or_default())
+    let Some(found) =
+        nubi_agent::local::detect::which("opencode", &std::env::var("PATH").unwrap_or_default())
     else {
         panic!("opencode on PATH");
     };
@@ -1155,5 +1430,8 @@ fn pin_detects_native_swap_behind_shim() {
         .unwrap();
     let cache = nubi_agent::local::pin::PinCache::default();
     let now = h.executed_binaries(&copy).unwrap();
-    assert!(cache.verify(&cpins, &now).is_err(), "a changed native binary must be refused");
+    assert!(
+        cache.verify(&cpins, &now).is_err(),
+        "a changed native binary must be refused"
+    );
 }
