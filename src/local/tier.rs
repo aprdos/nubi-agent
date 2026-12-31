@@ -484,13 +484,20 @@ pub struct TierCtx {
     /// The local MCP proxy URL (no token).
     pub proxy_mcp: String,
     pub run_dir: std::path::PathBuf,
+    /// T2 in a repo: what `nubi-git` executes (the nubi-agent binary and
+    /// git), for CLIs whose sandbox must be told to let them be read
+    /// (Codex). Empty otherwise.
+    pub exec_read: Vec<std::path::PathBuf>,
 }
 
-/// Codex tier args (WS-2). No mapping yet: never produced.
+/// Codex tier args (WS-2, [`super::codex::codex_args`]): flags and `-c`
+/// overrides after `codex exec`, env for the run, and a note appended to
+/// the developer instructions.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CodexTierArgs {
     pub args: Vec<String>,
     pub env: Vec<(String, String)>,
+    pub note: Option<String>,
 }
 
 /// OpenCode tier args (WS-3). No mapping yet: never produced.

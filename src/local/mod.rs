@@ -3,6 +3,7 @@
 //! run` (or `detect`) is called.
 
 pub mod auth;
+pub mod codex;
 pub mod config;
 pub mod detect;
 pub mod gitwrap;
@@ -14,6 +15,7 @@ pub mod osauth;
 pub mod pin;
 pub mod policy;
 pub mod proc;
+pub mod proof;
 pub mod proxy;
 pub mod service;
 pub mod tier;

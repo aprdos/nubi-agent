@@ -51,7 +51,7 @@ pub fn child_env(harness: &dyn Harness, pass_env: &[String]) -> impl Fn(&str) ->
 pub fn claude_inherited_env(pass_env: &[String]) -> Vec<(OsString, OsString)> {
     inherited_env(std::env::vars_os(), &claude::Claude, pass_env)
 }
-mod codex;
+pub(crate) mod codex;
 mod copilot;
 mod cursor;
 mod gemini;
@@ -401,6 +401,22 @@ pub trait Harness: Send + Sync {
     /// The CLI's own login status command (argv after the binary), e.g.
     /// `["auth", "status"]`. None: `detect` checks a credential file.
     fn login_probe(&self) -> Option<&'static [&'static str]> {
+        None
+    }
+
+    /// What [`Self::login_probe`] said: `ok` is its exit status, `out` its
+    /// stdout. Default: a JSON `loggedIn`, else the exit status.
+    fn login_state(&self, ok: bool, out: &str) -> Option<bool> {
+        serde_json::from_str::<serde_json::Value>(out.trim())
+            .ok()
+            .and_then(|v| v["loggedIn"].as_bool())
+            .or(Some(ok))
+    }
+
+    /// A command (argv after the binary) that prints `nubi-sandbox-ok` only
+    /// when the CLI's OS sandbox works here (`LocalProbe::sandbox_ok`).
+    /// None: the CLI has no sandbox to check.
+    fn sandbox_probe(&self) -> Option<&'static [&'static str]> {
         None
     }
 
@@ -799,6 +815,17 @@ impl CliRuntime {
             kind: Some(kind),
             ..Self::with_harness(kind.harness(), agent_id)
         }
+    }
+
+    /// Whether this runtime may run a local turn: built for a CLI (not a
+    /// bare harness) that has a proven tier mapping in this build.
+    fn runs_local(&self) -> bool {
+        self.kind.is_some_and(|k| {
+            k == HarnessKind::Claude
+                || k.harness()
+                    .local_tiers(&crate::local::tier::LocalProbe::default())
+                    .is_some()
+        })
     }
 
     pub fn with_harness(harness: Box<dyn Harness>, agent_id: &str) -> Self {
@@ -1870,14 +1897,17 @@ impl AgentRuntime for CliRuntime {
         session: Option<&Session>,
         policy: &crate::local::policy::RunPolicy,
     ) -> anyhow::Result<RunOutput> {
-        // K-MULTIHARNESS WS-1: only Claude Code has a proven tier mapping;
-        // any other CLI runs a local turn only with its own tier args, which
-        // none produces yet (WS-2..WS-4), so it never runs (fail closed).
-        if self.kind != Some(HarnessKind::Claude) {
+        // K-MULTIHARNESS: only a runtime built for a CLI with a proven
+        // tier mapping, and (other than Claude Code) only with that CLI's
+        // own tier args in the policy (fail closed).
+        if !self.runs_local() {
             anyhow::bail!(
                 "{} has no proven local-agent tier mapping yet",
                 self.harness.binary()
             );
+        }
+        if self.kind != Some(HarnessKind::Claude) && policy.harness_args.is_none() {
+            anyhow::bail!("{} got no tier args for this turn", self.harness.binary());
         }
         let mut settings = self.settings.clone();
         settings.skip_permissions = false;
@@ -2060,8 +2090,8 @@ impl AgentRuntime for CliRuntime {
     }
 
     fn local_base_mcp_config(&self) -> Option<PathBuf> {
-        // Same gate as run_local: only a runtime built for Claude Code.
-        if self.kind != Some(HarnessKind::Claude) {
+        // Same gate as run_local.
+        if !self.runs_local() {
             return None;
         }
         self.harness.local_base_mcp_config(&self.settings)
@@ -3585,8 +3615,17 @@ mod tests {
             claude.local_base_mcp_config(),
             Some(claude.settings.state_dir().join("claude-mcp.json"))
         );
+        // Codex: only once its proof record proves a mapping (D7)
+        let codex_proven = codex::Codex
+            .local_tiers(&crate::local::tier::LocalProbe::default())
+            .is_some();
+        let codex = CliRuntime::new(HarnessKind::Codex, "bot");
         assert_eq!(
-            CliRuntime::new(HarnessKind::Codex, "bot").local_base_mcp_config(),
+            codex.local_base_mcp_config(),
+            codex_proven.then(|| codex.settings.state_dir().join("codex-mcp.json"))
+        );
+        assert_eq!(
+            CliRuntime::new(HarnessKind::Gemini, "bot").local_base_mcp_config(),
             None
         );
         let bare = CliRuntime::with_harness(Box::new(claude::Claude), "bot");
@@ -3607,7 +3646,7 @@ mod tests {
             program: None,
         };
         for rt in [
-            CliRuntime::new(HarnessKind::Codex, "bot"),
+            CliRuntime::new(HarnessKind::Gemini, "bot"),
             CliRuntime::with_harness(Box::new(claude::Claude), "bot"),
         ] {
             let err = rt.run_local("hi", None, &policy).await.unwrap_err();
@@ -3617,6 +3656,17 @@ mod tests {
                 "{err}"
             );
         }
+        // Codex: refused without a proven mapping, and with one, refused
+        // still when the turn carries no Codex tier args
+        let err = CliRuntime::new(HarnessKind::Codex, "bot")
+            .run_local("hi", None, &policy)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("no proven local-agent tier mapping") || err.contains("no tier args"),
+            "{err}"
+        );
     }
 
     #[test]

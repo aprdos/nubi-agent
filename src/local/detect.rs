@@ -31,6 +31,13 @@ pub struct HarnessReport {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
     pub tiers: Vec<Tier>,
+    /// The CLI's OS sandbox works on this computer (Codex); null when the
+    /// CLI has none or it was not checked.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sandbox_ok: Option<bool>,
+    /// The CLI's model-free self-test (D3/N2) passed; null when not run.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub self_test_ok: Option<bool>,
     /// G1: `subscription` (only the owner may trigger it) or `api_key`,
     /// never from a credential file. A **hint** only (durian rv-ws1 L7):
     /// told from the env of whatever ran `detect` (the desktop), filtered
@@ -228,6 +235,8 @@ async fn probe(kind: HarnessKind, path_env: &str, home: Option<&Path>) -> Harnes
         login_check: None,
         error: None,
         tiers: Vec::new(),
+        sandbox_ok: None,
+        self_test_ok: None,
         auth_mode: harness.auth_mode(&crate::harness::child_env(harness.as_ref(), &[])),
     };
     let Some(path) = which(harness.binary(), path_env) else {
@@ -242,10 +251,7 @@ async fn probe(kind: HarnessKind, path_env: &str, home: Option<&Path>) -> Harnes
         r.login_check = Some(format!("{} {}", harness.binary(), argv.join(" ")));
         match run_probe(&path, argv, path_env).await {
             Ok((ok, out)) => {
-                r.logged_in = serde_json::from_str::<serde_json::Value>(out.trim())
-                    .ok()
-                    .and_then(|v| v["loggedIn"].as_bool())
-                    .or(Some(ok));
+                r.logged_in = harness.login_state(ok, &out);
             }
             Err(e) => {
                 r.error.get_or_insert(e);
@@ -259,7 +265,11 @@ async fn probe(kind: HarnessKind, path_env: &str, home: Option<&Path>) -> Harnes
                 r.login_check = Some("keychain item present".into());
             }
         }
-    } else if let Some(home) = home {
+    }
+    // No status command, or one whose answer could not be read (Codex
+    // exits 0 either way): whether the CLI's login file exists, never
+    // what is in it (D11).
+    if let (None, Some(home)) = (r.logged_in, home) {
         let files = credential_files(kind);
         if !files.is_empty() {
             let present = files.iter().any(|f| home.join(f).exists());
@@ -272,9 +282,30 @@ async fn probe(kind: HarnessKind, path_env: &str, home: Option<&Path>) -> Harnes
         }
     }
     if selectable {
+        if let Some(argv) = harness.sandbox_probe() {
+            r.sandbox_ok = Some(
+                run_probe(&path, argv, path_env)
+                    .await
+                    .is_ok_and(|(ok, out)| ok && out.contains("nubi-sandbox-ok")),
+            );
+        }
+        if kind != HarnessKind::Claude {
+            // The model-free self-test (D3/N2); Claude Code's version gate
+            // stays as it was until WS-1b.
+            let bin = path.clone();
+            r.self_test_ok = tokio::task::spawn_blocking(move || {
+                kind.harness()
+                    .self_test(&bin, &super::tier::TierCtx::default())
+                    .is_ok()
+            })
+            .await
+            .ok();
+        }
         let probe = super::tier::LocalProbe {
             version: r.version.clone(),
             logged_in: r.logged_in,
+            sandbox_ok: r.sandbox_ok,
+            self_test_ok: r.self_test_ok,
             ..Default::default()
         };
         r.tiers = harness.local_tiers(&probe).unwrap_or_default();

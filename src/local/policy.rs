@@ -632,6 +632,33 @@ impl LocalAgent {
         } else {
             &limits.cfg.t2_run_code
         };
+        // The run's PATH: the signed one whenever the hash checks out now,
+        // even if the keychain was locked at boot and the service took the
+        // login shell's (round 4 L5).
+        let base_path = if limits.integrity_ok {
+            super::service::signed_path(&limits.cfg)
+        } else {
+            std::env::var("PATH").unwrap_or_default()
+        };
+        // T2 in a repo: git by absolute path from the signed PATH, never
+        // from a folder the run can write (round 5 L5).
+        let t2_git = match (tier, repo.as_deref()) {
+            (Tier::T2, Some(repo)) => {
+                let mut writable: Vec<PathBuf> = self.attachments_dir.iter().cloned().collect();
+                writable.push(repo.to_path_buf());
+                writable.push(self.runs_dir.clone());
+                super::gitwrap::find_git(&base_path, &writable)
+            }
+            _ => None,
+        };
+        let exec_read = match &t2_git {
+            Some(git) => {
+                let mut v = vec![git.clone()];
+                v.extend(super::gitwrap::self_exe().ok());
+                v
+            }
+            None => Vec::new(),
+        };
         let ctx = tier::TierCtx {
             workdir: workdir.clone(),
             attachments: self.attachments_dir.iter().cloned().collect(),
@@ -641,8 +668,9 @@ impl LocalAgent {
             kerja: kerja.is_some(),
             proxy_mcp: proxy_url.clone(),
             run_dir: dir.clone(),
+            exec_read,
         };
-        let (mut claude, harness_args) = match harness.tier_args(tier, &ctx) {
+        let (mut claude, mut harness_args) = match harness.tier_args(tier, &ctx) {
             Some(tier::TierArgs::Claude(c)) => (c, None),
             Some(other) => (ClaudeTierArgs::default(), Some(other)),
             None => {
@@ -664,49 +692,39 @@ impl LocalAgent {
                 None => note,
             });
         }
-        // The run's PATH: the signed one whenever the hash checks out now,
-        // even if the keychain was locked at boot and the service took the
-        // login shell's (round 4 L5).
-        let base_path = if limits.integrity_ok {
-            super::service::signed_path(&limits.cfg)
-        } else {
-            std::env::var("PATH").unwrap_or_default()
-        };
         // T2 in a repo: `nubi-git` first on PATH, from the run's own folder
         // (round 4 M1/M2).
         let path = match (tier, repo.as_deref()) {
-            (Tier::T2, Some(repo)) => {
-                let attachments: Vec<PathBuf> = self.attachments_dir.iter().cloned().collect();
-                let mut writable = attachments.clone();
-                writable.push(repo.to_path_buf());
-                writable.push(self.runs_dir.clone());
-                // git by absolute path from the signed PATH, never from a
-                // folder the run can write (round 5 L5).
-                match super::gitwrap::find_git(&base_path, &writable) {
-                    Some(git) => {
-                        let bin = dir.join("bin");
-                        create_private_dir(&bin)?;
-                        super::gitwrap::install(
-                            &bin,
-                            &super::gitwrap::self_exe()?,
-                            &git,
-                            repo,
-                            &attachments,
-                        )?;
-                        super::gitwrap::path_with(&bin, &base_path)
-                    }
-                    None => {
-                        eprintln!(
-                            "[nubi-agent] no git on the signed PATH outside the work folder; \
-                             T2 runs without git"
-                        );
-                        base_path
-                    }
+            (Tier::T2, Some(repo)) => match &t2_git {
+                Some(git) => {
+                    let attachments: Vec<PathBuf> = self.attachments_dir.iter().cloned().collect();
+                    let bin = dir.join("bin");
+                    create_private_dir(&bin)?;
+                    super::gitwrap::install(
+                        &bin,
+                        &super::gitwrap::self_exe()?,
+                        git,
+                        repo,
+                        &attachments,
+                    )?;
+                    super::gitwrap::path_with(&bin, &base_path)
                 }
-            }
+                None => {
+                    eprintln!(
+                        "[nubi-agent] no git on the signed PATH outside the work folder; \
+                         T2 runs without git"
+                    );
+                    base_path
+                }
+            },
             _ => base_path,
         };
-        claude.env.push(("PATH".into(), path));
+        match harness_args.as_mut() {
+            Some(tier::TierArgs::Codex(a)) => a.env.push(("PATH".into(), path)),
+            Some(tier::TierArgs::OpenCode(a)) => a.env.push(("PATH".into(), path)),
+            Some(tier::TierArgs::Agy(a)) => a.env.push(("PATH".into(), path)),
+            Some(tier::TierArgs::Claude(_)) | None => claude.env.push(("PATH".into(), path)),
+        }
         Ok(TurnGrant {
             policy: RunPolicy {
                 tier,
