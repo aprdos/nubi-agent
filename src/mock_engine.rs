@@ -74,6 +74,8 @@ pub struct MockState {
     pub local_settings: Option<Value>,
     /// `GET .../local-settings` answers 500 (settings unreadable).
     pub local_settings_fail: bool,
+    /// How many times `GET .../local-settings` was asked.
+    pub local_settings_requests: usize,
     /// `GET /rooms/{room}` bodies by room id; unknown rooms 404.
     pub room_details: HashMap<String, Value>,
     /// Every `POST /rooms` body, in order.
@@ -230,7 +232,8 @@ async fn room_detail(State(s): Shared, Path((_space, room)): Path<(String, Strin
 }
 
 async fn local_settings(State(s): Shared) -> Response {
-    let s = s.lock().unwrap();
+    let mut s = s.lock().unwrap();
+    s.local_settings_requests += 1;
     if s.local_settings_fail {
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     }
