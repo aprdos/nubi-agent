@@ -50,6 +50,9 @@ pub struct TurnGrant {
     /// A kerja run's fresh check (durian #85 L3): the runner stops the run
     /// as soon as it fails.
     pub recheck: Option<super::intake::Recheck>,
+    /// rv-ws2 round 2 L5: the folder capped the turn below its tier; one
+    /// line for the room (once an hour), so the owner knows why.
+    pub capped_note: Option<String>,
     _grant: GrantGuard,
     dir: PathBuf,
 }
@@ -600,9 +603,22 @@ impl LocalAgent {
         // What only this folder, now, can tell (rv-ws2 M5/M6: Codex on
         // Linux, a protected name below the glob scan depth or a
         // case-insensitive volume).
-        let capped = self.harness.harness().cap_tier(tier, &workdir);
+        // A folder walk of up to 200k entries and a probe file: off the
+        // async runtime (rv-ws2 round 2 L5). A failed task runs at T0 at most.
+        let kind = self.harness;
+        let (want, wd) = (tier, workdir.clone());
+        let capped = tokio::task::spawn_blocking(move || kind.harness().cap_tier(want, &wd))
+            .await
+            .unwrap_or(want.min(Tier::T0));
+        let mut capped_note = None;
         if capped < tier {
             eprintln!("[nubi-agent] {room}: the CLI can't hold {tier} in this folder: running at {capped}");
+            capped_note = Some(format!(
+                "Running at {capped}, not {tier}: {} can't keep this folder's protected files \
+(.git and agent configs) read-only here, e.g. one sits deeper than it checks or the volume \
+ignores case.",
+                self.harness.harness().binary()
+            ));
             tier = capped;
         }
         let repo = tier::git_repo_root(&workdir).map(Path::to_path_buf);
@@ -762,6 +778,7 @@ impl LocalAgent {
             },
             owner_private,
             recheck,
+            capped_note,
             _grant: grant,
             dir,
         })

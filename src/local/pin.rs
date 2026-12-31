@@ -220,7 +220,17 @@ fn stamp(p: &Path) -> Option<Stamp> {
 /// matched, keyed by its [`Stamp`]: a turn hashes a file again only when
 /// its size, mtime or ctime moved (unix; elsewhere every turn).
 #[derive(Debug, Default)]
-pub struct PinCache(Mutex<HashMap<PathBuf, Stamp>>);
+pub struct PinCache(Mutex<HashMap<PathBuf, Stamp>>, Mutex<Option<Failed>>);
+
+/// A failed self-test, kept for [`FAILED_TTL`] (rv-ws2 round 2 L1): the
+/// pinned files' stamps it ran on, when, and why.
+#[derive(Debug)]
+struct Failed(Vec<Option<Stamp>>, std::time::Instant, String);
+
+/// How long a failed self-test answers for the same files without running
+/// again, so queued turns don't each wait out five probe runs. A cached
+/// failure only ever refuses.
+pub const FAILED_TTL: std::time::Duration = std::time::Duration::from_secs(120);
 
 impl PinCache {
     /// Ok when `current` (this turn's [`executed_binaries`]) is exactly the
@@ -285,7 +295,18 @@ impl PinCache {
             }
         }
         if rehashed {
-            self_test()?;
+            let stamps: Vec<Option<Stamp>> = pins.iter().map(|p| stamp(&p.realpath)).collect();
+            let mut failed = self.1.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(Failed(s, at, why)) = failed.as_ref() {
+                if *s == stamps && at.elapsed() < FAILED_TTL {
+                    return Err(why.clone());
+                }
+            }
+            if let Err(why) = self_test() {
+                *failed = Some(Failed(stamps, std::time::Instant::now(), why.clone()));
+                return Err(why);
+            }
+            *failed = None;
         }
         cache.extend(fresh);
         Ok(())
@@ -437,8 +458,24 @@ mod tests {
             });
             assert_eq!(r, Err("self-test failed".to_string()));
         }
-        assert_eq!(runs, 3, "every turn runs the self-test again");
+        // rv-ws2 round 2 L1: the failure answers for the same files for a
+        // while, without five probe runs per queued turn
+        assert_eq!(runs, 1, "a failed verdict is cached");
         assert!(cache.0.lock().unwrap().is_empty(), "no stamp kept");
+        // Past the TTL the self-test runs again, and a failure still holds
+        let expire = |c: &PinCache| {
+            let mut f = c.1.lock().unwrap();
+            let f = f.as_mut().unwrap();
+            f.1 = f.1.checked_sub(FAILED_TTL).unwrap();
+        };
+        expire(&cache);
+        let mut again = 0;
+        let r = cache.check(&pins, &paths, || {
+            again += 1;
+            Err("still failing".into())
+        });
+        assert_eq!((again, r), (1, Err("still failing".to_string())));
+        expire(&cache);
         // Once it passes, the stamp is kept and the next turn skips it
         cache.check(&pins, &paths, || Ok(())).unwrap();
         cache

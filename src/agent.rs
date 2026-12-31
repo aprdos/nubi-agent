@@ -4220,6 +4220,11 @@ impl Shared {
                 None => return Err(e),
             },
         };
+        if let Some(note) = turn.capped_note.as_deref() {
+            if self.local_note_due("capped", room_id) {
+                self.post_note(room_id, note).await;
+            }
+        }
         // G1 at turn start (the backstop: a resume turn skips the message
         // gate, and the owner's own mention in a member's Work lands here
         // too): a member's Work never runs on the owner's subscription, and

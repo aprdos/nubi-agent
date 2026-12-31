@@ -1505,12 +1505,18 @@ pub fn local_harness(
             h.binary()
         ));
     }
-    if cfg.harness_pin.is_none() {
+    let Some(pin) = cfg.harness_pin.as_ref() else {
         return Err(format!(
             "{} has no pinned binary: set it up again from the desktop",
             h.binary()
         ));
-    }
+    };
+    // rv-ws2 round 2 L4: the pinned files are checked before anything of
+    // the install runs (version, sandbox, self-test).
+    let now = h.executed_binaries(&cfg.harness_path)?;
+    super::pin::PinCache::default()
+        .verify(pin, &now)
+        .map_err(|e| format!("{}: {e}; confirm it again on the desktop", h.binary()))?;
     // The tiers this install proves: its version, native binary, sandbox
     // and self-test, probed now (rv-ws2 L4: an unknown version gets none).
     let Some(tiers) = h.local_tiers(&h.local_probe(&cfg.harness_path)) else {

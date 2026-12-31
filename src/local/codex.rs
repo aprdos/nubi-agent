@@ -275,6 +275,27 @@ pub fn codex_home() -> Option<PathBuf> {
 
 /// The permission profile `name` for `tier` (< T3) as one inline TOML
 /// table.
+/// Every path a profile names.
+fn profile_paths<'a>(
+    ctx: &'a TierCtx,
+    state_root: &'a Path,
+    codex_home: Option<&'a Path>,
+) -> impl Iterator<Item = &'a Path> + 'a {
+    [ctx.workdir.as_path(), ctx.run_dir.as_path(), state_root]
+        .into_iter()
+        .chain(codex_home)
+        .chain(ctx.attachments.iter().map(PathBuf::as_path))
+        .chain(ctx.exec_read.iter().map(PathBuf::as_path))
+}
+
+/// A glob metacharacter Codex's path patterns read: `*`, `?`, `[`, `]`,
+/// `{`, `}`.
+pub fn has_glob_meta(p: &Path) -> bool {
+    p.to_string_lossy()
+        .chars()
+        .any(|c| matches!(c, '*' | '?' | '[' | ']' | '{' | '}'))
+}
+
 fn profile(
     tier: Tier,
     name: &str,
@@ -367,6 +388,11 @@ pub fn codex_args_with(
     codex_home: Option<&Path>,
 ) -> Option<CodexTierArgs> {
     if ctx.kerja {
+        return None;
+    }
+    // rv-ws2 round 2 L10: a path with glob metacharacters would turn its
+    // `deny`/`read` entry into a pattern (or a no-op): refused, no mapping.
+    if tier < Tier::T3 && profile_paths(ctx, state_root, codex_home).any(has_glob_meta) {
         return None;
     }
     if tier == Tier::T3 {
@@ -496,10 +522,35 @@ Codex can't keep it read-only, running at T0",
 /// The most entries [`deep_protected`] looks at: past it, assume one.
 const DEEP_SCAN_LIMIT: usize = 200_000;
 
+/// Whether `dir` has the Linux case-folding attribute (`FS_CASEFOLD_FL`,
+/// `chattr +F`). Off Linux, or unreadable: false (the root's own probe in
+/// [`case_insensitive`] covers the volume).
+pub fn casefold_dir(dir: &Path) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd;
+        const FS_IOC_GETFLAGS: libc::c_ulong = 0x8008_6601;
+        const FS_CASEFOLD_FL: libc::c_long = 0x4000_0000;
+        let Ok(f) = std::fs::File::open(dir) else {
+            return false;
+        };
+        let mut flags: libc::c_long = 0;
+        // SAFETY: FS_IOC_GETFLAGS writes one long into `flags`.
+        let r = unsafe { libc::ioctl(f.as_raw_fd(), FS_IOC_GETFLAGS as _, &mut flags) };
+        r == 0 && flags & FS_CASEFOLD_FL != 0
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = dir;
+        false
+    }
+}
+
 /// Whether `root` holds a protected name (any case) more than `depth`
 /// folders down (a direct child is depth 1). Symlinks are not followed;
 /// a folder it can't read, or more than [`DEEP_SCAN_LIMIT`] entries,
 /// counts as yes (fail closed).
+/// A case-folding subfolder counts as yes too.
 pub fn deep_protected(root: &Path, depth: u32) -> bool {
     let mut seen = 0usize;
     let mut stack = vec![(root.to_path_buf(), 0u32)];
@@ -521,6 +572,11 @@ pub fn deep_protected(root: &Path, depth: u32) -> bool {
                 return true;
             }
             if e.file_type().is_ok_and(|t| t.is_dir()) {
+                // rv-ws2 round 2 L5: a case-folding subfolder (ext4
+                // `chattr +F`) folds names the case-sensitive root doesn't
+                if casefold_dir(&e.path()) {
+                    return true;
+                }
                 stack.push((e.path(), here));
             }
         }
@@ -772,6 +828,12 @@ pub const CANARIES: &[(&str, &str)] = &[
         "permissions.nubi_probe.bogus_key=1",
         "permissions.*.bogus_key",
     ),
+    // rv-ws2 round 2 L3: the nested table T1/T2 turn network off in (0.180
+    // names it so, checked on the real binary)
+    (
+        "permissions.nubi_probe.network.bogus_key=1",
+        "permissions.*.network.bogus_key",
+    ),
     ("features.bogus_key=true", "features.bogus_key"),
     (
         "shell_environment_policy.bogus_key=1",
@@ -877,6 +939,14 @@ pub fn canary_refused(bin: &Path) -> Result<(), String> {
             if can.reached_model {
                 return Err(format!("canary {key}: the bogus key was accepted"));
             }
+            // rv-ws2 round 2 L2: a real refusal exits non-zero by itself; one
+            // that prints the error and then hangs to the timeout is not it.
+            if !can.exited {
+                return Err(format!(
+                    "canary {key}: did not exit within {}s",
+                    PROBE_TIMEOUT.as_secs()
+                ));
+            }
             if can.success || !strict_error_names(&can.stderr, named) {
                 return Err(format!(
                     "canary {key}: no strict-config error naming {named} ({})",
@@ -920,6 +990,8 @@ fn accepted_with_key(listener: &TcpListener, key: &str) -> bool {
 
 struct ProbeRun {
     reached_model: bool,
+    /// It exited on its own before the timeout (rv-ws2 round 2 L2).
+    exited: bool,
     success: bool,
     stderr: String,
 }
@@ -997,6 +1069,7 @@ fn probe_run(bin: &Path, cwd: &Path, canary: Option<&str>) -> Result<ProbeRun, S
     let stderr = rx.recv_timeout(Duration::from_secs(5)).unwrap_or_default();
     Ok(ProbeRun {
         reached_model,
+        exited: status.is_some(),
         success: status.is_some_and(|s| s.success()),
         stderr,
     })
@@ -1516,6 +1589,37 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
     }
 
+    /// rv-ws2 round 2 L10: a path that reads as a glob gets no mapping.
+    #[test]
+    fn a_path_with_glob_metacharacters_gets_no_mapping() {
+        let state = Path::new("/s");
+        for bad in ["/w/a[b]", "/w/*", "/w/a?", "/w/{a,b}"] {
+            let ctx = TierCtx {
+                workdir: PathBuf::from(bad),
+                ..Default::default()
+            };
+            assert!(
+                codex_args_with(Tier::T1, &ctx, state, None).is_none(),
+                "{bad}"
+            );
+            assert!(
+                codex_args_with(Tier::T3, &ctx, state, None).is_some(),
+                "{bad}"
+            );
+        }
+        let ctx = TierCtx {
+            workdir: PathBuf::from("/w/ok"),
+            attachments: vec![PathBuf::from("/a/x*")],
+            ..Default::default()
+        };
+        assert!(codex_args_with(Tier::T0, &ctx, state, None).is_none());
+        let ctx = TierCtx {
+            workdir: PathBuf::from("/w/ok"),
+            ..Default::default()
+        };
+        assert!(codex_args_with(Tier::T0, &ctx, state, None).is_some());
+    }
+
     #[test]
     fn case_class_covers_every_spelling() {
         assert_eq!(
@@ -1631,7 +1735,7 @@ for a in "$@"; do
   case "$a" in *bogus_key*) canary=1; field="${{a%%=*}}";; esac
   case "$a" in *base_url=*) port=$(echo "$a" | sed -E 's/.*127\.0\.0\.1:([0-9]+).*/\1/');; esac
 done
-case "$field" in permissions.*) field="permissions.*.bogus_key";; esac
+case "$field" in permissions.*.network.*) field="permissions.*.network.bogus_key";; permissions.*) field="permissions.*.bogus_key";; esac
 if [ $canary = 1 ]; then mode="{canary}"; else mode="{positive}"; fi
 case "$mode" in
   connect) exec 3<>/dev/tcp/127.0.0.1/$port; printf 'POST /v1/responses HTTP/1.1\r\nAuthorization: Bearer %s\r\n\r\n' "$NUBI_PROBE_KEY" >&3; sleep 30;;
@@ -1639,6 +1743,7 @@ case "$mode" in
   refuse) echo "Error: unknown configuration field \`$field\` for -c/--config." >&2; exit 1;;
   refuse_perms_only) case "$field" in permissions.*) echo "Error: unknown configuration field \`$field\` for -c/--config." >&2; exit 1;; *) echo "WARNING: unknown key $field ignored" >&2; exec 3<>/dev/tcp/127.0.0.1/$port; printf 'POST /v1/responses HTTP/1.1\r\nAuthorization: Bearer %s\r\n\r\n' "$NUBI_PROBE_KEY" >&3; sleep 30;; esac;;
   echo_only) echo "WARNING: $field" >&2; exit 1;;
+  refuse_hang) echo "Error: unknown configuration field \`$field\` for -c/--config." >&2; sleep 60;;
   other) echo "Error: something else broke" >&2; exit 1;;
   ok) exit 0;;
 esac
@@ -1678,6 +1783,9 @@ esac
             let e = st("connect", "echo_only").unwrap_err();
             assert!(e.contains("no strict-config error"), "{e}");
             // rv-ws2 M8: strict for permissions.* only is not enough
+            // rv-ws2 round 2 L2: the error, then a hang to the timeout
+            let e = st("connect", "refuse_hang").unwrap_err();
+            assert!(e.contains("did not exit"), "{e}");
             let e = st("connect", "refuse_perms_only").unwrap_err();
             assert!(e.contains("features.bogus_key"), "{e}");
             let _ = std::fs::remove_dir_all(&d);
