@@ -38,10 +38,11 @@ pub fn claude_invocation(settings: &Settings, prompt: &str) -> Invocation {
 /// CLI gets rather than from what the service happens to have (A3: a key
 /// that is not passed on proves nothing).
 pub fn child_env(harness: &dyn Harness, pass_env: &[String]) -> impl Fn(&str) -> Option<String> {
-    let kept: std::collections::HashMap<String, String> = inherited_env(std::env::vars_os(), harness, pass_env)
-        .into_iter()
-        .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
-        .collect();
+    let kept: std::collections::HashMap<String, String> =
+        inherited_env(std::env::vars_os(), harness, pass_env)
+            .into_iter()
+            .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
+            .collect();
     move |k| kept.get(k).cloned()
 }
 
@@ -4150,6 +4151,259 @@ mod tests {
         let rt = CliRuntime::with_harness(Box::new(StreamingScript(script)), "bot");
         let out = rt.run("hi", None).await.unwrap();
         assert_eq!((out.text.as_str(), out.num_turns), ("hi", Some(1)));
+    }
+
+    /// StreamingScript that also carries Claude Code's key-source tripwire.
+    struct KeyedScript(String);
+
+    impl Harness for KeyedScript {
+        fn binary(&self) -> &'static str {
+            "sh"
+        }
+        fn install_hint(&self) -> &'static str {
+            ""
+        }
+        fn memory_file(&self) -> &'static str {
+            "MEMORY.md"
+        }
+        fn invocation(&self, _: &Settings, _: &str, _: &str, _: Option<&Session>) -> Invocation {
+            let mut inv = Invocation::default();
+            inv.arg("-c").arg(self.0.clone());
+            inv
+        }
+        fn parse_output(&self, stdout: &str) -> anyhow::Result<Parsed> {
+            claude::Claude.parse_output(stdout)
+        }
+        fn watch(&self) -> Option<Box<dyn OutputWatch>> {
+            claude::Claude.watch()
+        }
+        fn api_key_tripwire(&self) -> Option<Box<dyn ApiKeyTripwire>> {
+            claude::Claude.api_key_tripwire()
+        }
+    }
+
+    /// A member's Work run: `require_api_key`, in a temp work folder.
+    fn keyed_settings(dir: &Path, require: bool) -> Settings {
+        Settings {
+            local_run: Some(crate::local::policy::RunPolicy {
+                tier: Tier::T1,
+                claude: Default::default(),
+                harness_args: None,
+                mcp_config: dir.join("mcp.json"),
+                workdir: dir.to_path_buf(),
+                add_dirs: vec![],
+                plugin_dir: None,
+                require_api_key: require,
+                program: None,
+            }),
+            ..Default::default()
+        }
+    }
+
+    /// Prints `init` (a JSON line or nothing), then after a pause writes a
+    /// marker file and finishes with a reply: the marker says whether
+    /// anything after init got to run.
+    fn keyed_script(init: &str, marker: &Path) -> String {
+        format!(
+            "{init} sleep 0.3; touch '{}'; echo '{}'; echo '{}'",
+            marker.display(),
+            stream::text("m1", "hi"),
+            r#"{"type":"result","subtype":"success","is_error":false,"num_turns":1,"result":"hi","session_id":"s-1"}"#
+        )
+    }
+
+    fn init_line(source: Option<&str>) -> String {
+        let mut e = serde_json::json!({"type": "system", "subtype": "init", "session_id": "s-1"});
+        if let Some(s) = source {
+            e["apiKeySource"] = s.into();
+        }
+        format!("echo '{e}';")
+    }
+
+    #[tokio::test]
+    async fn a_members_work_run_on_an_api_key_goes_on() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("ran");
+        let rt = CliRuntime::with_harness(
+            Box::new(KeyedScript(keyed_script(
+                &init_line(Some("ANTHROPIC_API_KEY")),
+                &marker,
+            ))),
+            "bot",
+        );
+        let out = rt
+            .run_in("hi", None, &keyed_settings(dir.path(), true))
+            .await
+            .unwrap();
+        assert_eq!(out.text, "hi");
+        assert!(marker.exists());
+    }
+
+    /// A3 tripwire: a subscription login (`none`), another source, a
+    /// missing field, an event before init, or no init at all: killed
+    /// before anything after init runs, ApiKeyNotProven.
+    #[tokio::test]
+    async fn a_members_work_run_without_the_key_is_killed_at_init() {
+        let assistant = format!("echo '{}';", stream::text("m0", "early"));
+        for init in [
+            init_line(Some("none")),
+            init_line(Some("apiKeyHelper")),
+            init_line(Some("/login managed key")),
+            init_line(None),
+            assistant,
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let marker = dir.path().join("ran");
+            let rt = CliRuntime::with_harness(
+                Box::new(KeyedScript(keyed_script(&init, &marker))),
+                "bot",
+            );
+            let err = rt
+                .run_in("hi", None, &keyed_settings(dir.path(), true))
+                .await
+                .unwrap_err();
+            assert!(
+                err.downcast_ref::<crate::local::auth::ApiKeyNotProven>()
+                    .is_some(),
+                "{init}: {err}"
+            );
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            assert!(!marker.exists(), "{init}: killed before going on");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_members_work_run_that_never_shows_init_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let rt = CliRuntime::with_harness(Box::new(KeyedScript("true".into())), "bot");
+        let err = rt
+            .run_in("hi", None, &keyed_settings(dir.path(), true))
+            .await
+            .unwrap_err();
+        assert!(
+            err.downcast_ref::<crate::local::auth::ApiKeyNotProven>()
+                .is_some(),
+            "{err}"
+        );
+    }
+
+    /// A CLI with no tripwire is never started for a member's Work; the
+    /// owner's turn (no proof needed) is untouched.
+    #[tokio::test]
+    async fn a_cli_that_cannot_show_its_key_is_not_started_for_a_members_work() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("ran");
+        let script: &'static str =
+            Box::leak(format!("touch '{}'; echo hi", marker.display()).into_boxed_str());
+        let rt = CliRuntime::with_harness(Box::new(Script(script)), "bot");
+        let err = rt
+            .run_in("hi", None, &keyed_settings(dir.path(), true))
+            .await
+            .unwrap_err();
+        assert!(
+            err.downcast_ref::<crate::local::auth::ApiKeyNotProven>()
+                .is_some(),
+            "{err}"
+        );
+        assert!(!marker.exists(), "never spawned");
+        let out = rt
+            .run_in("hi", None, &keyed_settings(dir.path(), false))
+            .await
+            .unwrap();
+        assert_eq!(out.text, "hi");
+        assert!(marker.exists());
+    }
+
+    /// An owner's turn on a subscription is not watched for a key.
+    #[tokio::test]
+    async fn an_owner_run_needs_no_key_proof() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("ran");
+        let rt = CliRuntime::with_harness(
+            Box::new(KeyedScript(keyed_script(&init_line(Some("none")), &marker))),
+            "bot",
+        );
+        let out = rt
+            .run_in("hi", None, &keyed_settings(dir.path(), false))
+            .await
+            .unwrap();
+        assert_eq!(out.text, "hi");
+    }
+
+    /// durian rv-ws1 L3: a local run spawns `program` (the signed path),
+    /// not the binary's name from PATH.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_local_run_spawns_the_signed_program() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let prog = dir.path().join("pinned-cli");
+        std::fs::write(&prog, "#!/bin/sh\necho pinned\n").unwrap();
+        std::fs::set_permissions(&prog, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let rt = CliRuntime::with_harness(Box::new(Script("echo by-name")), "bot");
+        let mut settings = keyed_settings(dir.path(), false);
+        settings.local_run.as_mut().unwrap().program = Some(prog);
+        // `-c 'echo by-name'` goes to the pinned script, which ignores it
+        let out = rt.run_in("hi", None, &settings).await.unwrap();
+        assert_eq!(out.text, "pinned");
+    }
+
+    /// durian rv-ws1 M1 (a): what decides Claude's auth mode and what the
+    /// child gets cannot drift. `inherited_env` keeps the key and the OAuth
+    /// token for Claude (the `ANTHROPIC_`/`CLAUDE_` prefixes), drops them
+    /// for a CLI without those prefixes, and `child_env` decides from
+    /// exactly that filtered set.
+    #[test]
+    fn inherited_env_passes_claudes_key_and_token_exactly_as_decided() {
+        let vars = || {
+            [
+                ("ANTHROPIC_API_KEY", "k"),
+                ("CLAUDE_CODE_OAUTH_TOKEN", "t"),
+                ("PATH", "/bin"),
+                ("NUBI_TOKEN", "secret"),
+            ]
+            .into_iter()
+            .map(|(k, v)| (OsString::from(k), OsString::from(v)))
+        };
+        let kept = inherited_env(vars(), &claude::Claude, &[]);
+        let names: Vec<_> = kept.iter().map(|(k, _)| k.to_str().unwrap()).collect();
+        assert!(names.contains(&"ANTHROPIC_API_KEY"), "{names:?}");
+        assert!(names.contains(&"CLAUDE_CODE_OAUTH_TOKEN"), "{names:?}");
+        assert!(!names.contains(&"NUBI_TOKEN"), "{names:?}");
+        let lookup = |k: &str| {
+            kept.iter()
+                .find(|(n, _)| n == k)
+                .map(|(_, v)| v.to_string_lossy().into_owned())
+        };
+        // Both reach the child, so the token wins and it is a subscription
+        assert_eq!(
+            crate::local::auth::claude_auth_mode(&lookup),
+            crate::local::auth::AuthMode::Subscription
+        );
+        // A CLI that would not pass the key on is never told it has one
+        let other = inherited_env(vars(), &Script("true"), &[]);
+        assert!(other
+            .iter()
+            .all(|(k, _)| k != "ANTHROPIC_API_KEY" && k != "CLAUDE_CODE_OAUTH_TOKEN"));
+    }
+
+    /// doc xxd0 v6 A3: a key in the service's env that the CLI would not
+    /// get proves nothing.
+    #[test]
+    fn parent_env_api_key_not_passed_is_subscription() {
+        let vars = [("ANTHROPIC_API_KEY", "k")]
+            .into_iter()
+            .map(|(k, v)| (OsString::from(k), OsString::from(v)));
+        let kept = inherited_env(vars, &Script("true"), &[]);
+        let lookup = |k: &str| {
+            kept.iter()
+                .find(|(n, _)| n == k)
+                .map(|(_, v)| v.to_string_lossy().into_owned())
+        };
+        assert_eq!(
+            crate::local::auth::claude_auth_mode(&lookup),
+            crate::local::auth::AuthMode::Subscription
+        );
     }
 
     #[tokio::test]

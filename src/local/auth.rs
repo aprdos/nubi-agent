@@ -114,6 +114,47 @@ mod tests {
         );
     }
 
+    #[test]
+    fn oauth_token_env_beats_api_key_is_subscription() {
+        assert_eq!(
+            claude_auth_mode(&env(&[
+                ("ANTHROPIC_API_KEY", "k"),
+                ("CLAUDE_CODE_OAUTH_TOKEN", "t")
+            ])),
+            AuthMode::Subscription
+        );
+    }
+
+    /// doc xxd0 v6 A3: an `apiKeyHelper` in the owner's settings is never
+    /// counted (local tiers run with `--restricted` / `--setting-sources
+    /// ""`, so it may never load), and nothing reads the file to find out.
+    #[test]
+    fn apikeyhelper_in_unloaded_settings_is_subscription() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(home.path().join(".claude")).unwrap();
+        std::fs::write(
+            home.path().join(".claude/settings.json"),
+            r#"{"apiKeyHelper": "echo sk-ant-xyz"}"#,
+        )
+        .unwrap();
+        let h = home.path().to_string_lossy().into_owned();
+        let e = move |k: &str| (k == "HOME").then(|| h.clone());
+        assert_eq!(claude_auth_mode(&e), AuthMode::Subscription);
+    }
+
+    /// Anything not proven, in any CLI: subscription.
+    #[test]
+    fn unknown_auth_is_subscription() {
+        assert_eq!(AuthMode::default(), AuthMode::Subscription);
+        let junk = env(&[("ANTHROPIC_AUTH_TOKEN", "x"), ("OPENAI_API_KEY", "k")]);
+        for kind in HarnessKind::value_variants() {
+            if *kind != HarnessKind::Claude {
+                assert_eq!(kind.harness().auth_mode(&junk), AuthMode::Subscription);
+            }
+        }
+        assert_eq!(claude_auth_mode(&junk), AuthMode::Subscription);
+    }
+
     /// Every harness, Claude included: with nothing that proves a key, a
     /// member's turn is refused and the owner's runs.
     #[test]

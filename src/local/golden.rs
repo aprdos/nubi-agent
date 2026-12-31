@@ -114,15 +114,38 @@ async fn claude_local_invocation_is_byte_identical_for_every_tier() {
     let exe = std::env::current_exe().unwrap();
 
     let mut got = serde_json::Map::new();
-    for (label, tier, room) in [
-        ("Chat", "T3", "general"),
-        ("T0", "T0", "dmroom"),
-        ("T1", "T1", "dmroom"),
-        ("T2", "T2", "dmroom"),
-        ("T3", "T3", "dmroom"),
+    engine.state().room_details.insert(
+        "work-a".into(),
+        super::intake::test_work("work-a", "a", "o"),
+    );
+    let owner = |tier: &str| json!({"owner_user_id": "o", "tier": tier});
+    // A member's approved Work (K-LOCALCOLLAB): its own tier, no run-code
+    // even at T2 (durian rv-ws1 L5)
+    let kerja = |work_tier: &str| {
+        json!({"owner_user_id": "o", "tier": "T3", "work_tier": work_tier,
+               "intake_enabled": true, "intake_available": true, "intake_effective": true})
+    };
+    for (label, remote, room, mandate) in [
+        ("Chat", owner("T3"), "general", None),
+        ("T0", owner("T0"), "dmroom", None),
+        ("T1", owner("T1"), "dmroom", None),
+        ("T2", owner("T2"), "dmroom", None),
+        ("T3", owner("T3"), "dmroom", None),
+        (
+            "Kerja T1",
+            kerja("T1"),
+            "work-a",
+            Some(super::intake::TEST_MANDATE),
+        ),
+        (
+            "Kerja T2",
+            kerja("T2"),
+            "work-a",
+            Some(super::intake::TEST_MANDATE),
+        ),
     ] {
-        engine.state().local_settings = Some(json!({"owner_user_id": "o", "tier": tier}));
-        let turn = local.begin_turn(room, &base, None).await.unwrap();
+        engine.state().local_settings = Some(remote);
+        let turn = local.begin_turn(room, &base, mandate).await.unwrap();
         let mcp = std::fs::read_to_string(&turn.policy.mcp_config).unwrap();
         let nonce = serde_json::from_str::<Value>(&mcp).unwrap()["mcpServers"]["nubi"]["headers"]
             ["Authorization"]

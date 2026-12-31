@@ -32,7 +32,11 @@ pub struct HarnessReport {
     pub error: Option<String>,
     pub tiers: Vec<Tier>,
     /// G1: `subscription` (only the owner may trigger it) or `api_key`,
-    /// told from this process's environment, never from a credential file.
+    /// never from a credential file. A **hint** only (durian rv-ws1 L7):
+    /// told from the env of whatever ran `detect` (the desktop), filtered
+    /// the way a run's is. The service decides for itself at start from its
+    /// own env (logged as "CLI auth ... (G1)"), and a member's Work run
+    /// must still show the key on the real invocation; only that counts.
     pub auth_mode: super::auth::AuthMode,
 }
 
@@ -224,7 +228,7 @@ async fn probe(kind: HarnessKind, path_env: &str, home: Option<&Path>) -> Harnes
         login_check: None,
         error: None,
         tiers: Vec::new(),
-        auth_mode: harness.auth_mode(&super::auth::process_env),
+        auth_mode: harness.auth_mode(&crate::harness::child_env(harness.as_ref(), &[])),
     };
     let Some(path) = which(harness.binary(), path_env) else {
         return r;

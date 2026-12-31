@@ -921,6 +921,29 @@ mod tests {
         let _ = config::state_root();
     }
 
+    /// doc xxd0 v6 L4: the G1 gate is decided outside the invocation. The
+    /// same turn with and without the key proof armed, and with either
+    /// auth mode (which no longer reaches the policy at all), gives the
+    /// same Claude argv and env byte for byte.
+    fn d10_gate_does_not_change_argv_env(policy: &RunPolicy) {
+        let inv = |require: bool| {
+            let mut p = policy.clone();
+            p.require_api_key = require;
+            let settings = crate::harness::Settings {
+                agent_id: "a".into(),
+                local_run: Some(p),
+                ..Default::default()
+            };
+            crate::harness::HarnessKind::Claude
+                .harness()
+                .invocation(&settings, "SYS", "hi", None)
+        };
+        let (on, off) = (inv(true), inv(false));
+        assert_eq!(on.args, off.args);
+        assert_eq!(on.env, off.env);
+        assert_eq!(on.stdin, off.stdin);
+    }
+
     /// K-LOCALCOLLAB: a turn in an approved intake Work runs at its Work
     /// tier capped at T2 without run-code, whatever nubi and the laptop
     /// allow (doc ypky M2); a changed Work, a thread of one, or intake off
@@ -1001,6 +1024,14 @@ mod tests {
             turn.recheck.is_some(),
             "a kerja run is checked again while it runs"
         );
+        // G1/A3: a member's Work run must show its API key itself, from the
+        // signed CLI path; the flag never reaches argv or env (L4).
+        assert!(turn.policy.require_api_key);
+        assert_eq!(
+            turn.policy.program.as_deref(),
+            Some(Path::new("/usr/bin/claude"))
+        );
+        d10_gate_does_not_change_argv_env(&turn.policy);
         drop(turn);
         use super::super::intake::{is_refused, TEST_MANDATE};
         let refused = |r: anyhow::Result<TurnGrant>| r.err().is_some_and(|e| is_refused(&e));
@@ -1161,7 +1192,7 @@ mod tests {
             harness_pin: None,
         };
         cfg.harness_pin = Some(super::super::pin::pin(std::slice::from_ref(&bin)).unwrap());
-        let agent = |cfg: ServiceConfig, sub: &str| {
+        let agent_with = |cfg: ServiceConfig, sub: &str, integrity_ok: bool| {
             let (url, dir) = (engine.url.clone(), dir.clone());
             let sub = sub.to_string();
             async move {
@@ -1172,7 +1203,7 @@ mod tests {
                     cfg,
                     "a".into(),
                     "o".into(),
-                    true,
+                    integrity_ok,
                     proxy,
                     NubiClient::new(&url, "t", "s", "a"),
                     dir.join(sub),
@@ -1182,6 +1213,7 @@ mod tests {
                 .without_reload()
             }
         };
+        let agent = |cfg: ServiceConfig, sub: &str| agent_with(cfg, sub, true);
         let base = dir.join("base.json");
         let refused = |r: &anyhow::Result<TurnGrant>| {
             r.as_ref()
@@ -1206,6 +1238,34 @@ mod tests {
         codex.harness = "codex".into();
         let local = agent(codex, "runs3").await;
         assert!(refused(&local.begin_turn("general", &base, None).await).is_some());
+        // durian rv-ws1 L3: a pin from a file that failed its hash check is
+        // never trusted. Another CLI does not run even with a matching pin;
+        // Claude Code runs as before a pin existed, by name (no program).
+        write_bin("v1");
+        let mut codex_pinned = cfg.clone();
+        codex_pinned.harness = "codex".into();
+        let local = agent_with(codex_pinned, "runs4", false).await;
+        assert!(refused(&local.begin_turn("general", &base, None).await).is_some());
+        let mut swapped = cfg.clone();
+        swapped.harness_pin = Some(super::super::pin::pin(std::slice::from_ref(&bin)).unwrap());
+        write_bin("v3 swapped again");
+        let local = agent_with(swapped, "runs5", false).await;
+        let turn = local.begin_turn("general", &base, None).await.unwrap();
+        assert_eq!(turn.policy.tier, Tier::Chat);
+        assert_eq!(turn.policy.program, None, "unsigned path never spawned");
+        drop(turn);
+        // With the hash checking out, the signed path is what runs
+        write_bin("v1");
+        let mut signed = cfg.clone();
+        signed.harness_pin = Some(super::super::pin::pin(std::slice::from_ref(&bin)).unwrap());
+        let local = agent(signed, "runs6").await;
+        let turn = local.begin_turn("general", &base, None).await.unwrap();
+        assert_eq!(turn.policy.program.as_deref(), Some(bin.as_path()));
+        assert!(
+            !turn.policy.require_api_key,
+            "the owner's turn needs no proof"
+        );
+        drop(turn);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
