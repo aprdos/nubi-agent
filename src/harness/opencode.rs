@@ -75,8 +75,9 @@ impl OpenCode {
         for (k, v) in &a.env {
             inv.env(k, v);
         }
-        // The signed PATH (and nubi-git at T2) the turn builder chose.
-        for (k, v) in &local.claude.env {
+        // The signed PATH (and nubi-git at T2) the turn builder chose:
+        // nothing else from Claude Code's tier args.
+        for (k, v) in local.claude.env.iter().filter(|(k, _)| k == "PATH") {
             inv.env(k, v);
         }
         inv.env(

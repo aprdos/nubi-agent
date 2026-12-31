@@ -494,10 +494,10 @@ pub fn config_content(
     let base = base.to_string();
     let perm = permission_json(rules)?;
     // `{...}` + `,"permission":{...}` before the closing brace.
-    Ok(format!(
-        "{},\"permission\":{perm}}}",
-        &base[..base.len() - 1]
-    ))
+    let open = base
+        .strip_suffix('}')
+        .ok_or("the base config is not a JSON object")?;
+    Ok(format!("{open},\"permission\":{perm}}}"))
 }
 
 /// Top-level keys the resolved config may have: ours, OpenCode's own
