@@ -4309,7 +4309,6 @@ impl Shared {
             ))
             .into());
         }
-        let turn = local.begin_turn(room_id, &base, mandate.as_deref()).await?;
         {
             let mut kerja = self.kerja_turns.lock().unwrap();
             match &turn.kerja {
@@ -6577,6 +6576,32 @@ mod tests {
         assert_eq!(
             posted_texts(&engine),
             vec![crate::local::auth::SUBSCRIPTION_NOTE.to_string()]
+        );
+    }
+
+    /// durian #149: one local turn starts one grant. `begin_turn` reads
+    /// the local settings once per call, so a turn that ran it twice (the
+    /// second grant skipping G1 and TurnRefused) shows two reads.
+    #[tokio::test]
+    async fn one_local_turn_begins_one_grant() {
+        let engine = kerja_engine().await;
+        let local = local_policy(&engine).await;
+        let config = AgentConfig {
+            local: Some(local.clone()),
+            ..intake_config()
+        };
+        let (agent, fake) = agent(&engine, config).await;
+        let before = engine.state().local_settings_requests;
+        agent
+            .shared
+            .local_run(&local, "general", "go", None)
+            .await
+            .unwrap();
+        assert_eq!(fake.runs.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            engine.state().local_settings_requests - before,
+            1,
+            "begin_turn runs once per turn"
         );
     }
 
