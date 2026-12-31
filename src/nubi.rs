@@ -400,6 +400,16 @@ impl NubiClient {
     /// (after `Retry-After` when given); any other refusal is a [`Refused`].
     #[tracing::instrument(name = "agent.nubi.request", skip_all, fields(method = "POST", room = %room_id))]
     pub async fn send(&self, room_id: &str, msg: &SendMessage) -> anyhow::Result<()> {
+        self.send_indexed(room_id, msg).await.map(|_| ())
+    }
+
+    /// [`NubiClient::send`], with the index the engine gave the message
+    /// (None when its answer did not say).
+    pub async fn send_indexed(
+        &self,
+        room_id: &str,
+        msg: &SendMessage,
+    ) -> anyhow::Result<Option<u64>> {
         let url = format!(
             "{}/v1/spaces/{}/rooms/{}/messages",
             self.base_url, self.space, room_id
@@ -425,7 +435,12 @@ impl NubiClient {
                             &status.as_u16().to_string(),
                             "send",
                         );
-                        return Ok(());
+                        let index = resp
+                            .json::<Value>()
+                            .await
+                            .ok()
+                            .and_then(|v| v["global_index"].as_u64());
+                        return Ok(index);
                     }
                     last_status = Some(status.as_u16());
                     wait = retry_after(&resp);
@@ -623,6 +638,30 @@ impl NubiClient {
 
     /// A room as `GET /v1/spaces/{space}/rooms/{room}` returns it, fresh
     /// (K-LOCALCOLLAB reads `meta`, `team_id` and `intake` from it).
+    /// Complete `step` of the Work `room_id` with one of this agent's own
+    /// messages there as the evidence.
+    pub async fn complete_step(&self, room_id: &str, step: &str, index: u64) -> anyhow::Result<()> {
+        if !crate::agent::is_room_id(room_id) || !crate::agent::is_room_id(step) {
+            anyhow::bail!("Refusing a malformed room or step id");
+        }
+        let resp = self
+            .client
+            .post(format!(
+                "{}/v1/spaces/{}/rooms/{}/steps/{}/complete",
+                self.base_url, self.space, room_id, step
+            ))
+            .header("Authorization", format!("Bearer {}", self.token))
+            .json(&serde_json::json!({"evidence": [{"room_id": room_id, "index": index}]}))
+            .send()
+            .await?;
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let body = resp.text().await.unwrap_or_default();
+            anyhow::bail!("completing {step} refused: {status} - {}", short(&body));
+        }
+        Ok(())
+    }
+
     pub async fn room_detail(&self, room_id: &str) -> anyhow::Result<Value> {
         if !crate::agent::is_room_id(room_id) {
             anyhow::bail!("Refusing to look up malformed room id {:?}", short(room_id));

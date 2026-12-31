@@ -176,24 +176,88 @@ fn credential_files(kind: HarnessKind) -> &'static [&'static str] {
     }
 }
 
-/// The tiers a Claude Code version supports: all four from the version the
-/// mapping was tested on (2.1.322, `--restricted` and `dontAsk`); none
-/// for an older or unreadable version (Chat only until it passes the
+/// The oldest Claude Code the local agent runs with: the version the tier
+/// mapping was tested on, the first with `--restricted` and `dontAsk`.
+pub const MIN_CLAUDE: (u64, u64, u64) = (2, 1, 322);
+
+/// `2.1.358` -> `(2, 1, 358)`; a missing patch reads as 0.
+fn parse_version(v: &str) -> Option<(u64, u64, u64)> {
+    let mut it = v.split('.').map(|p| {
+        p.chars()
+            .take_while(|c| c.is_ascii_digit())
+            .collect::<String>()
+            .parse::<u64>()
+            .ok()
+    });
+    Some((it.next()??, it.next()??, it.next().flatten().unwrap_or(0)))
+}
+
+/// The tiers a Claude Code version supports: all four from [`MIN_CLAUDE`];
+/// none for an older or unreadable version (Chat only until it passes the
 /// headless acceptance).
 pub fn claude_tiers(version: Option<&str>) -> Vec<Tier> {
-    let parse = |v: &str| -> Option<(u64, u64, u64)> {
-        let mut it = v.split('.').map(|p| {
-            p.chars()
-                .take_while(|c| c.is_ascii_digit())
-                .collect::<String>()
-                .parse::<u64>()
-                .ok()
-        });
-        Some((it.next()??, it.next()??, it.next().flatten().unwrap_or(0)))
-    };
-    match version.and_then(parse) {
-        Some(v) if v >= (2, 1, 322) => vec![Tier::T0, Tier::T1, Tier::T2, Tier::T3],
+    match version.and_then(parse_version) {
+        Some(v) if v >= MIN_CLAUDE => vec![Tier::T0, Tier::T1, Tier::T2, Tier::T3],
         _ => Vec::new(),
+    }
+}
+
+/// The service refuses to start on a Claude Code it cannot drive (e2e F1):
+/// every run passes `--restricted`, which an older CLI rejects only once a
+/// request is already being worked on. `out` is what `claude --version`
+/// printed; `Err` is the message to stop with. An unreadable version is
+/// refused too (fail closed).
+pub fn check_claude_version(out: Result<&str, &str>) -> Result<String, String> {
+    let (a, b, c) = MIN_CLAUDE;
+    let update =
+        "update it (npm i -g @anthropic-ai/claude-code@latest) and start the service again";
+    let out = out.map_err(|e| {
+        format!("cannot read the Claude Code version ({e}); nubi-agent needs {a}.{b}.{c} or newer: {update}")
+    })?;
+    let Some(v) = version_of(out) else {
+        return Err(format!(
+            "cannot read the Claude Code version from {:?}; nubi-agent needs {a}.{b}.{c} or newer: {update}",
+            out.trim().chars().take(80).collect::<String>()
+        ));
+    };
+    match parse_version(&v) {
+        Some(n) if n >= MIN_CLAUDE => Ok(v),
+        Some(_) => Err(format!(
+            "Claude Code {v} is too old: nubi-agent needs {a}.{b}.{c} or newer; {update}"
+        )),
+        None => Err(format!(
+            "cannot read the Claude Code version {v:?}; nubi-agent needs {a}.{b}.{c} or newer: {update}"
+        )),
+    }
+}
+
+/// Why the service may not start on the installed Claude Code.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ClaudeRefusal {
+    /// Too old, or a version it printed but that can't be read: only its
+    /// owner can fix that, restarting won't.
+    Permanent(String),
+    /// `claude --version` could not run, timed out or failed (a slow boot,
+    /// a PATH not there yet): worth another try by launchd/systemd. Still
+    /// fail closed, nothing runs until the check passes (durian #87 L3).
+    Retry(String),
+}
+
+impl ClaudeRefusal {
+    pub fn message(&self) -> &str {
+        match self {
+            ClaudeRefusal::Permanent(m) | ClaudeRefusal::Retry(m) => m,
+        }
+    }
+}
+
+/// [`check_claude_version`] on the CLI at `bin`.
+pub async fn claude_supported(bin: &Path, path_env: &str) -> Result<String, ClaudeRefusal> {
+    let retry = |why: &str| ClaudeRefusal::Retry(check_claude_version(Err(why)).unwrap_err());
+    match run_probe(bin, &["--version"], path_env).await {
+        Ok((true, out)) => check_claude_version(Ok(&out)).map_err(ClaudeRefusal::Permanent),
+        Ok((false, _)) => Err(retry("`claude --version` failed")),
+        Err(e) => Err(retry(&e)),
     }
 }
 
@@ -292,6 +356,62 @@ mod tests {
         let d = std::env::temp_dir().join(format!("nubi-detect-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&d).unwrap();
         d
+    }
+
+    #[test]
+    fn an_old_or_unreadable_claude_is_refused() {
+        assert_eq!(
+            check_claude_version(Ok("2.1.358 (Claude Code)\n")),
+            Ok("2.1.358".into())
+        );
+        assert_eq!(check_claude_version(Ok("2.1.322")), Ok("2.1.322".into()));
+        assert!(check_claude_version(Ok("3.0")).is_ok());
+        let old = check_claude_version(Ok("2.1.137 (Claude Code)")).unwrap_err();
+        assert!(
+            old.contains("2.1.137 is too old") && old.contains("2.1.322"),
+            "{old}"
+        );
+        for bad in [Ok("Claude Code"), Ok(""), Err("cannot run: no such file")] {
+            let e = check_claude_version(bad).unwrap_err();
+            assert!(e.contains("cannot read the Claude Code version"), "{e}");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_probe_checks_the_installed_cli() {
+        let d = tmp();
+        stub(&d, "claude", r#"echo "2.1.137 (Claude Code)""#);
+        let path = d.to_string_lossy().into_owned();
+        let e = claude_supported(&d.join("claude"), &path)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&e, ClaudeRefusal::Permanent(m) if m.contains("too old")),
+            "{e:?}"
+        );
+        stub(&d, "claude", r#"echo "Claude Code""#);
+        assert!(matches!(
+            claude_supported(&d.join("claude"), &path).await,
+            Err(ClaudeRefusal::Permanent(_))
+        ));
+        stub(&d, "claude", r#"echo "2.1.358 (Claude Code)""#);
+        assert_eq!(
+            claude_supported(&d.join("claude"), &path).await,
+            Ok("2.1.358".into())
+        );
+        // durian #87 L3: a CLI that fails or can't run is tried again
+        stub(&d, "claude", "exit 1");
+        assert!(matches!(
+            claude_supported(&d.join("claude"), &path).await,
+            Err(ClaudeRefusal::Retry(_))
+        ));
+        let e = claude_supported(&d.join("missing"), &path)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&e, ClaudeRefusal::Retry(m) if m.contains("cannot read the Claude Code version")),
+            "{e:?}"
+        );
     }
 
     fn find<'a>(r: &'a Report, id: &str) -> &'a HarnessReport {
