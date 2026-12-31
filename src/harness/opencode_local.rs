@@ -79,18 +79,31 @@ pub const ISOLATION_ENV: &[(&str, &str)] = &[
     ("OPENCODE_EXPERIMENTAL_DISABLE_FILEWATCHER", "1"),
 ];
 
-/// OpenCode's own variables (every `OPENCODE_*` name in the 1.19.6 binary)
-/// that could load more config, turn on tools or reach the run from
-/// outside: emptied, since the harness passes `OPENCODE_*` through from
-/// the service's env. An empty value is unset to OpenCode.
+/// OpenCode's own variables that load more config or open the run to
+/// other processes: emptied, since the harness passes `OPENCODE_*` through
+/// from the service's env. Only names it tests for truthiness (`if
+/// (Flag.X)`) are here: an empty `OPENCODE_TEST_HOME` makes the folder
+/// the run starts in "home" and loads its `.opencode` plugins, and an empty
+/// `OPENCODE_CLIENT` is a client id, so those are left alone (the first is
+/// set to an empty folder of the run's own instead, see [`tier_args`]) (whatever
+/// they change in the config, the preflight sees). Boolean flags are in
+/// [`OFF_FLAGS`] (an empty one fails their schema).
 pub const BLANKED_ENV: &[&str] = &[
-    "OPENCODE_ACP_PROFILE",
-    "OPENCODE_AUTO_SHARE",
-    "OPENCODE_CLIENT",
     "OPENCODE_CONFIG",
-    "OPENCODE_CONSOLE_TOKEN",
-    "OPENCODE_DIRECT_TRACE",
-    "OPENCODE_EDITOR_SSE_PORT",
+    "OPENCODE_PERMISSION",
+    "OPENCODE_PLUGIN_META_FILE",
+    "OPENCODE_SERVER_PASSWORD",
+    "OPENCODE_SERVER_USERNAME",
+    "OPENCODE_MODELS_PATH",
+    "OPENCODE_MODELS_URL",
+    "OPENCODE_TUI_CONFIG",
+    "OPENCODE_GIT_BASH_PATH",
+];
+
+/// OpenCode's boolean flags that turn on tools, sharing or experiments:
+/// set to `false` (empty fails their schema).
+pub const OFF_FLAGS: &[&str] = &[
+    "OPENCODE_AUTO_SHARE",
     "OPENCODE_ENABLE_EXA",
     "OPENCODE_ENABLE_EXPERIMENTAL_MODELS",
     "OPENCODE_ENABLE_PARALLEL",
@@ -100,7 +113,6 @@ pub const BLANKED_ENV: &[&str] = &[
     "OPENCODE_EXPERIMENTAL_CODE_MODE",
     "OPENCODE_EXPERIMENTAL_EVENT_SYSTEM",
     "OPENCODE_EXPERIMENTAL_EXA",
-    "OPENCODE_EXPERIMENTAL_FILEWATCHER",
     "OPENCODE_EXPERIMENTAL_ICON_DISCOVERY",
     "OPENCODE_EXPERIMENTAL_LSP_TOOL",
     "OPENCODE_EXPERIMENTAL_LSP_TY",
@@ -111,22 +123,6 @@ pub const BLANKED_ENV: &[&str] = &[
     "OPENCODE_EXPERIMENTAL_REFERENCES",
     "OPENCODE_EXPERIMENTAL_WEBSOCKETS",
     "OPENCODE_EXPERIMENTAL_WORKSPACES",
-    "OPENCODE_FAKE_VCS",
-    "OPENCODE_GIT_BASH_PATH",
-    "OPENCODE_MODELS_PATH",
-    "OPENCODE_MODELS_URL",
-    "OPENCODE_PERMISSION",
-    "OPENCODE_PHOTON_WASM_PATH",
-    "OPENCODE_PLUGIN_META_FILE",
-    "OPENCODE_REPO_CLONE_GITHUB_BASE_URL",
-    "OPENCODE_ROUTE",
-    "OPENCODE_SERVER_PASSWORD",
-    "OPENCODE_SERVER_USERNAME",
-    "OPENCODE_TEST_HOME",
-    "OPENCODE_TEST_MANAGED_CONFIG_DIR",
-    "OPENCODE_TUI_CONFIG",
-    "OPENCODE_WEBSEARCH_PROVIDER",
-    "OPENCODE_WORKSPACE_ID",
 ];
 
 /// Where OpenCode would find the native binary behind an npm shim, in the
@@ -202,30 +198,36 @@ pub fn worktree_of(workdir: &Path) -> PathBuf {
         })
 }
 
-/// `p` without its root or prefix, `/`-joined (`/tmp/a` -> `tmp/a`).
-fn rootless(p: &Path) -> String {
-    p.components()
-        .filter_map(|c| match c {
-            Component::Normal(s) => Some(s.to_string_lossy().into_owned()),
-            _ => None,
-        })
-        .collect::<Vec<_>>()
-        .join("/")
+
+/// `target` relative to `base`, `/`-joined, with `..` where it leaves
+/// `base` (like node's `path.relative`, which OpenCode uses).
+fn relative(base: &Path, target: &Path) -> String {
+    let b: Vec<_> = base.components().collect();
+    let t: Vec<_> = target.components().collect();
+    let common = b.iter().zip(t.iter()).take_while(|(x, y)| x == y).count();
+    let mut parts: Vec<String> = vec!["..".to_string(); b.len() - common];
+    parts.extend(t[common..].iter().filter_map(|c| match c {
+        Component::Normal(s) => Some(s.to_string_lossy().into_owned()),
+        _ => None,
+    }));
+    parts.join("/")
 }
 
-/// The pattern for everything under `workdir`, relative to its worktree:
-/// `*` at the worktree itself, else `<rel>/*`.
-fn under_workdir(workdir: &Path) -> String {
-    let root = worktree_of(workdir);
-    let rel = workdir
-        .strip_prefix(&root)
-        .map(rootless)
-        .unwrap_or_else(|_| rootless(workdir));
+/// The pattern for everything under `dir`, as OpenCode names a path for a
+/// run in `workdir`: relative to its worktree, `*` at the worktree itself.
+/// A bare `*` would also match `../...` (paths outside the worktree that
+/// `external_directory` let through): the rules deny `../*` after it.
+fn under(workdir: &Path, dir: &Path) -> String {
+    let rel = relative(&worktree_of(workdir), dir);
     if rel.is_empty() {
         "*".into()
     } else {
         format!("{rel}/*")
     }
+}
+
+fn under_workdir(workdir: &Path) -> String {
+    under(workdir, workdir)
 }
 
 /// Whether file names on this OS's default filesystem ignore case while
@@ -251,10 +253,12 @@ pub fn rules(tier: Tier, ctx: &TierCtx, truncation: &str) -> Option<Vec<Rule>> {
     let attachments: Vec<String> = ctx
         .attachments
         .iter()
-        .map(|a| format!("*{}/*", rootless(a)))
+        .map(|a| under(&ctx.workdir, a))
         .collect();
     if tier >= Tier::T0 {
         r.push(rule("read", &wd, "allow"));
+        // Nothing outside the worktree through a bare `*`.
+        r.push(rule("read", "../*", "deny"));
         for a in &attachments {
             r.push(rule("read", a, "allow"));
         }
@@ -264,6 +268,7 @@ pub fn rules(tier: Tier, ctx: &TierCtx, truncation: &str) -> Option<Vec<Rule>> {
     }
     if tier >= Tier::T1 {
         r.push(rule("edit", &wd, "allow"));
+        r.push(rule("edit", "../*", "deny"));
         // Never git's own files or any harness's config, at any depth (D6,
         // H3); Windows matches case-insensitively, Linux file names are
         // case-sensitive, macOS is refused above.
@@ -386,6 +391,11 @@ pub fn tier_args(
     let oc = ctx.run_dir.join("oc");
     let config_dir = oc.join("dir");
     let xdg = oc.join("xdg");
+    // `~/.opencode` is a config folder too (plugins, agents, config),
+    // whatever XDG_CONFIG_HOME says; OpenCode finds it through its "home",
+    // which only this variable moves. The data folder (logins, sessions)
+    // does not follow it.
+    let home = oc.join("home");
     let note_file = oc.join("note.md");
     let mut args: Vec<String> = ["run", "--format", "json", "--pure", "--agent", AGENT]
         .iter()
@@ -399,16 +409,21 @@ pub fn tier_args(
         .map(|(k, v)| (k.to_string(), v.to_string()))
         .collect();
     e.extend(BLANKED_ENV.iter().map(|k| (k.to_string(), String::new())));
+    e.extend(OFF_FLAGS.iter().map(|k| (k.to_string(), "false".to_string())));
     e.push((
         "OPENCODE_CONFIG_DIR".into(),
         config_dir.to_string_lossy().into_owned(),
     ));
     e.push(("XDG_CONFIG_HOME".into(), xdg.to_string_lossy().into_owned()));
+    e.push((
+        "OPENCODE_TEST_HOME".into(),
+        home.to_string_lossy().into_owned(),
+    ));
     Some(TierArgs::OpenCode(OpenCodeTierArgs {
         args,
         env: e,
         rules,
-        config_dirs: vec![config_dir, xdg],
+        config_dirs: vec![config_dir, xdg, home],
         note_file,
     }))
 }
@@ -517,7 +532,8 @@ pub fn check_resolved_config(resolved: &str, sent: &str) -> Result<(), String> {
     let obj = got.as_object().ok_or("debug config printed no object")?;
     for k in obj.keys() {
         if !RESOLVED_KEYS.contains(&k.as_str()) {
-            return Err(format!("resolved config has {k:?} from elsewhere"));
+            let v: String = obj[k].to_string().chars().take(160).collect();
+            return Err(format!("resolved config has {k:?} from elsewhere: {v}"));
         }
     }
     let empty_obj = serde_json::json!({});
@@ -670,27 +686,20 @@ pub fn preflight(
                 String::from_utf8_lossy(&out.stderr)
                     .lines()
                     .chain(String::from_utf8_lossy(&out.stdout).lines())
-                    .find(|l| !l.trim().is_empty())
-                    .unwrap_or("")
+                    .filter(|l| !l.trim().is_empty())
+                    .collect::<Vec<_>>()
+                    .join(" | ")
                     .chars()
-                    .take(200)
+                    .take(400)
                     .collect::<String>()
             ));
         }
         Ok(String::from_utf8_lossy(&out.stdout).into_owned())
     };
-    let (config, agent) = std::thread::scope(|s| {
-        let c = s.spawn(|| debug(&["debug", "config"]));
-        let g = s.spawn(|| debug(&["debug", "agent", AGENT]));
-        (
-            c.join()
-                .unwrap_or_else(|_| Err("debug config panicked".into())),
-            g.join()
-                .unwrap_or_else(|_| Err("debug agent panicked".into())),
-        )
-    });
-    check_resolved_config(&config?, &sent)?;
-    check_agent(&agent?, policy.tier, &a.rules)
+    // One after the other: two OpenCode processes starting together race
+    // on its database.
+    check_resolved_config(&debug(&["debug", "config"])?, &sent)?;
+    check_agent(&debug(&["debug", "agent", AGENT])?, policy.tier, &a.rules)
 }
 
 /// The headless proof record (D7), `tests/headless-proofs/opencode.json`.
@@ -830,6 +839,14 @@ mod tests {
     }
 
     #[test]
+    fn relative_paths_match_node() {
+        assert_eq!(relative(Path::new("/a/b"), Path::new("/a/b")), "");
+        assert_eq!(relative(Path::new("/a/b"), Path::new("/a/b/c/d")), "c/d");
+        assert_eq!(relative(Path::new("/a/b"), Path::new("/a/x")), "../x");
+        assert_eq!(relative(Path::new("/"), Path::new("/tmp/a")), "tmp/a");
+    }
+
+    #[test]
     fn file_patterns_are_relative_to_the_worktree() {
         let d = tempfile::tempdir().unwrap();
         let repo = d.path().join("repo");
@@ -843,7 +860,11 @@ mod tests {
         assert_eq!(under_workdir(nogit), "nonexistent-nubi/wd/*");
         let r = rules(Tier::T0, &ctx(&wd), TRUNC).unwrap();
         assert!(r.contains(&rule("read", "sub/wd/*", "allow")));
-        assert!(r.contains(&rule("read", "*data/att/*", "allow")));
+        // /data/att relative to the worktree (the repo) and after `../*`.
+        let up = r.iter().position(|x| *x == rule("read", "../*", "deny")).unwrap();
+        let att = format!("{}/data/att/*", "../".repeat(repo.components().count() - 1).trim_end_matches('/'));
+        let at = r.iter().position(|x| *x == rule("read", &att, "allow"));
+        assert!(at.is_some_and(|a| a > up), "{att}: {r:?}");
         assert!(r.contains(&rule("external_directory", "/data/att/*", "allow")));
         assert!(!r.iter().any(|(p, _, _)| p == "edit" || p == "bash"));
     }
@@ -862,7 +883,8 @@ mod tests {
                 assert!(i.is_some_and(|i| i > allow), "{pat}");
             }
         }
-        assert!(r.contains(&rule("edit", "*data/att/*", "deny")));
+        assert!(r.contains(&rule("edit", "data/att/*", "deny")));
+        assert!(r.contains(&rule("edit", "../*", "deny")));
         assert!(!r.iter().any(|(p, _, _)| p == "bash"));
     }
 
@@ -942,6 +964,7 @@ mod tests {
         assert_eq!(get("OPENCODE_DISABLE_PROJECT_CONFIG").unwrap(), "1");
         assert_eq!(get("OPENCODE_PERMISSION").unwrap(), "");
         assert_eq!(get("OPENCODE_CONFIG").unwrap(), "");
+        assert_eq!(get("OPENCODE_TEST_HOME").unwrap(), "/runs/run-1/oc/home");
         assert_eq!(a.rules.last().unwrap().1, TRUNC);
         let Some(TierArgs::OpenCode(t3)) = tier_args(Tier::T3, &ctx(Path::new("/w")), &env) else {
             panic!("no args");
@@ -949,6 +972,21 @@ mod tests {
         assert_eq!(t3.args.last().unwrap(), "--auto");
         // No HOME, no data folder: cannot name the truncation folder.
         assert!(tier_args(Tier::Chat, &ctx(Path::new("/w")), &|_| None).is_none());
+    }
+
+    /// Emptied, these change what OpenCode loads (found by the headless
+    /// suite: `OPENCODE_TEST_HOME=""` loaded the folder's `.opencode`
+    /// plugin).
+    #[test]
+    fn variables_whose_empty_value_means_something_are_never_emptied() {
+        for k in [
+            "OPENCODE_TEST_MANAGED_CONFIG_DIR",
+            "OPENCODE_CLIENT",
+            "OPENCODE_FAKE_VCS",
+        ] {
+            assert!(!BLANKED_ENV.contains(&k), "{k}");
+            assert!(!OFF_FLAGS.contains(&k), "{k}");
+        }
     }
 
     #[test]

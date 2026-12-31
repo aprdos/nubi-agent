@@ -378,3 +378,158 @@ impl Harness for OpenCode {
         Ok(parsed)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::local::policy::RunPolicy;
+    use crate::local::tier::TierCtx;
+
+    /// The normal (non-local) run is unchanged by WS-3: same argv, and a
+    /// config without any of the local run's keys (snapshot).
+    #[test]
+    fn a_normal_run_keeps_its_argv_and_config() {
+        let settings = Settings {
+            agent_id: "oc-snap".into(),
+            model: Some("nubi/m".into()),
+            llm_base_url: Some("http://gw/v1".into()),
+            llm_api_key: Some("k".into()),
+            mcp: Some(super::super::McpServer {
+                url: "http://mcp/x".into(),
+                token: "t".into(),
+            }),
+            ..Default::default()
+        };
+        let inv = OpenCode.invocation(&settings, "", "hi", None);
+        assert_eq!(inv.args, ["run", "--format", "json", "--model", "nubi/m"]);
+        let cfg = inv
+            .env
+            .iter()
+            .find(|(k, _)| k == "OPENCODE_CONFIG_CONTENT")
+            .map(|(_, v)| v.clone())
+            .unwrap();
+        let v: serde_json::Value = serde_json::from_str(&cfg).unwrap();
+        let mut keys: Vec<_> = v.as_object().unwrap().keys().cloned().collect();
+        keys.sort();
+        assert_eq!(keys, ["autoupdate", "instructions", "mcp", "provider", "share"]);
+        assert_eq!(v["mcp"]["nubi"]["url"], "http://mcp/x");
+        assert_eq!(v["provider"]["nubi"]["options"]["baseURL"], "http://gw/v1");
+        assert!(inv.env.iter().any(|(k, _)| k == "OPENCODE_DISABLE_MODELS_FETCH"));
+        assert!(!inv.env.iter().any(|(k, _)| k == "XDG_CONFIG_HOME"));
+    }
+
+    fn local_settings(tier: Tier, run: &Path) -> Settings {
+        let ctx = TierCtx {
+            workdir: run.join("wd"),
+            run_dir: run.to_path_buf(),
+            ..Default::default()
+        };
+        let env = |k: &str| (k == "HOME").then(|| "/home/u".to_string());
+        let args = local::tier_args(tier, &ctx, &env);
+        let mcp = local::local_mcp("http://127.0.0.1:7/mcp", "NONCE-1", Some("sha256:ab"), run)
+            .unwrap();
+        Settings {
+            agent_id: "oc-local-snap".into(),
+            local_run: Some(RunPolicy {
+                tier,
+                claude: Default::default(),
+                harness_args: args,
+                mcp_config: mcp,
+                workdir: run.join("wd"),
+                add_dirs: vec![],
+                plugin_dir: None,
+                require_api_key: false,
+                program: None,
+            }),
+            ..Default::default()
+        }
+    }
+
+    /// Every local tier: the tier's argv, the isolation env, our config
+    /// with the rules last; the nonce only in the 0600 token file.
+    #[test]
+    fn a_local_run_carries_the_tier_and_never_the_nonce() {
+        let d = tempfile::tempdir().unwrap();
+        for tier in [Tier::Chat, Tier::T0, Tier::T1, Tier::T2, Tier::T3] {
+            let s = local_settings(tier, d.path());
+            let Some(TierArgs::OpenCode(ref a)) = s.local_run.as_ref().unwrap().harness_args else {
+                assert!(local::case_blind_patterns() && matches!(tier, Tier::T1 | Tier::T2));
+                continue;
+            };
+            let inv = OpenCode.invocation(&s, "", "hi", None);
+            assert_eq!(inv.args[..a.args.len()], a.args[..], "{tier}");
+            assert_eq!(inv.args.contains(&"--auto".to_string()), tier == Tier::T3);
+            let cfg = inv
+                .env
+                .iter()
+                .find(|(k, _)| k == "OPENCODE_CONFIG_CONTENT")
+                .map(|(_, v)| v.clone())
+                .unwrap();
+            assert!(
+                cfg.ends_with(&format!(",\"permission\":{}}}", local::permission_json(&a.rules).unwrap())),
+                "{tier}"
+            );
+            let v: serde_json::Value = serde_json::from_str(&cfg).unwrap();
+            assert_eq!(v["lsp"], false);
+            assert_eq!(v["formatter"], false);
+            assert_eq!(
+                v["mcp"]["nubi"]["headers"]["Authorization"],
+                format!("Bearer {{file:{}}}", d.path().join(local::TOKEN_FILE).display())
+            );
+            assert_eq!(v["mcp"]["nubi"]["headers"]["X-Nubi-Mandate-Hash"], "sha256:ab");
+            assert!(!inv.args.iter().any(|x| x.contains("NONCE-1")));
+            assert!(!inv.env.iter().any(|(_, x)| x.contains("NONCE-1")));
+            for (k, val) in local::ISOLATION_ENV {
+                assert!(inv.env.contains(&(k.to_string(), val.to_string())), "{k}");
+            }
+            assert_eq!(inv.stdin.as_deref(), Some("hi"));
+        }
+        assert_eq!(
+            std::fs::read_to_string(d.path().join(local::TOKEN_FILE)).unwrap(),
+            "NONCE-1"
+        );
+    }
+
+    /// Without its OpenCode tier args a local run gets a config OpenCode
+    /// refuses to parse, never a run without the tier (fail closed).
+    #[test]
+    fn a_local_run_without_its_tier_args_cannot_start() {
+        let d = tempfile::tempdir().unwrap();
+        let mut s = local_settings(Tier::Chat, d.path());
+        s.local_run.as_mut().unwrap().harness_args = None;
+        let inv = OpenCode.invocation(&s, "", "hi", None);
+        assert!(inv
+            .env
+            .contains(&("OPENCODE_CONFIG_CONTENT".to_string(), "{".to_string())));
+    }
+
+    #[test]
+    fn opencode_is_always_a_subscription() {
+        let key = |k: &str| {
+            matches!(k, "OPENAI_API_KEY" | "ANTHROPIC_API_KEY" | "OPENCODE_API_KEY")
+                .then(|| "k".to_string())
+        };
+        assert_eq!(
+            OpenCode.auth_mode(&key),
+            crate::local::auth::AuthMode::Subscription
+        );
+        assert!(OpenCode.api_key_tripwire().is_none());
+    }
+
+    /// doc xxd0 v6 L3: an OpenCode login (`auth.json`) is never read and
+    /// never makes an API key.
+    #[test]
+    fn opencode_auth_json_present_is_subscription() {
+        let home = tempfile::tempdir().unwrap();
+        let data = home.path().join(".local/share/opencode");
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::write(
+            data.join("auth.json"),
+            r#"{"openai":{"type":"api","key":"sk-x"}}"#,
+        )
+        .unwrap();
+        let h = home.path().to_string_lossy().into_owned();
+        let e = move |k: &str| (k == "HOME").then(|| h.clone());
+        assert_eq!(OpenCode.auth_mode(&e), crate::local::auth::AuthMode::Subscription);
+    }
+}
