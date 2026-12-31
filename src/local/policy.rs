@@ -32,6 +32,9 @@ pub struct RunPolicy {
 pub struct TurnGrant {
     pub policy: RunPolicy,
     pub owner_private: bool,
+    /// A kerja run's fresh check (durian #85 L3): the runner stops the run
+    /// as soon as it fails.
+    pub recheck: Option<super::intake::Recheck>,
     _grant: GrantGuard,
     dir: PathBuf,
 }
@@ -234,44 +237,123 @@ impl LocalAgent {
     }
 
     /// K-LOCALCOLLAB: whether this turn works on an approved intake Work.
-    /// `Ok(None)`: intake is off for this agent, or the room (and its
-    /// root) is no intake Work: the normal rules apply. `Err`: the room is
-    /// an intake Work this turn must not run in (closed, changed since the
-    /// owner approved it, someone else's, intake turned off...) or nubi
-    /// could not say: no run (fail-closed, doc ypky P1). Read fresh every
-    /// turn, never cached.
-    async fn kerja_scope(
+    /// `Ok(None)`: the room (and its root) is no intake Work: the normal
+    /// rules apply. `Err` with [`Refused`](super::intake::Refused): the
+    /// room is an intake Work, or a thread of one, this turn must not run
+    /// in, whatever the settings say (durian #85 M2): closed, changed since
+    /// the owner approved it, approved under another mandate, someone
+    /// else's, intake off or its settings unreadable (L5). A plain `Err`:
+    /// nubi could not say (no run, tried again like any failed run). Read
+    /// fresh every turn, never cached. DMs are never Works (L7).
+    pub async fn kerja_scope(
         &self,
         room: &str,
         remote: Option<&crate::nubi::RemoteLocalSettings>,
+        mandate: Option<&str>,
     ) -> anyhow::Result<Option<super::intake::KerjaScope>> {
-        let on = remote.is_some_and(|r| {
-            r.intake_effective == Some(true) && r.owner_user_id.as_deref() == Some(&self.owner)
-        });
-        if !on {
-            return Ok(None);
-        }
-        let root = family_of(room);
-        if root != room {
-            // A thread of an intake Work is never a place to work from
-            let root_room = self.nubi.room_detail(&root).await.map_err(|e| {
-                anyhow::anyhow!("cannot tell whether {root} is an approved Work: {e}")
-            })?;
-            if super::intake::is_intake_work(&root_room) {
-                anyhow::bail!("{room} is a thread of a Work taken from a member: not run");
-            }
-        }
-        let detail =
-            self.nubi.room_detail(room).await.map_err(|e| {
-                anyhow::anyhow!("cannot tell whether {room} is an approved Work: {e}")
-            })?;
-        super::intake::check_work(&detail, &self.agent_id, &self.owner)
-            .map_err(|why| anyhow::anyhow!("{room}: not run, {why}"))
+        kerja_scope_at(
+            &self.nubi,
+            &self.agent_id,
+            &self.owner,
+            room,
+            remote,
+            mandate,
+        )
+        .await
     }
 
+    /// The [`Recheck`](super::intake::Recheck) of a kerja run in `room`:
+    /// settings and the Work read fresh, the same rules as at its start.
+    fn recheck(&self, room: &str, mandate: Option<&str>) -> super::intake::Recheck {
+        use futures::FutureExt;
+        let (nubi, agent, owner) = (self.nubi.clone(), self.agent_id.clone(), self.owner.clone());
+        let (room, mandate) = (room.to_string(), mandate.map(str::to_string));
+        super::intake::Recheck(std::sync::Arc::new(move || {
+            let (nubi, agent, owner) = (nubi.clone(), agent.clone(), owner.clone());
+            let (room, mandate) = (room.clone(), mandate.clone());
+            async move {
+                let remote = nubi
+                    .local_settings()
+                    .await
+                    .map_err(|e| format!("settings unreadable: {e}"))?;
+                match kerja_scope_at(
+                    &nubi,
+                    &agent,
+                    &owner,
+                    &room,
+                    remote.as_ref(),
+                    mandate.as_deref(),
+                )
+                .await
+                {
+                    Ok(Some(_)) => Ok(()),
+                    Ok(None) => Err("no longer an approved Work".into()),
+                    Err(e) => Err(e.to_string()),
+                }
+            }
+            .boxed()
+        }))
+    }
+}
+
+/// [`LocalAgent::kerja_scope`] for `agent` of `owner`.
+async fn kerja_scope_at(
+    nubi: &NubiClient,
+    agent: &str,
+    owner: &str,
+    room: &str,
+    remote: Option<&crate::nubi::RemoteLocalSettings>,
+    mandate: Option<&str>,
+) -> anyhow::Result<Option<super::intake::KerjaScope>> {
+    {
+        use super::intake::{self, Refused};
+        if family_of(room).starts_with("dm.") {
+            return Ok(None);
+        }
+        let root = intake::root_of(room);
+        let detail = nubi
+            .room_detail(&root)
+            .await
+            .map_err(|e| anyhow::anyhow!("cannot tell whether {root} is an approved Work: {e}"))?;
+        if !intake::is_intake_work(&detail) {
+            return Ok(None);
+        }
+        if root != room {
+            // A thread of an intake Work is never a place to work from
+            return Err(
+                Refused(format!("{room} is a thread of a Work taken from a member")).into(),
+            );
+        }
+        let on = remote.is_some_and(|r| {
+            r.intake_effective == Some(true) && r.owner_user_id.as_deref() == Some(owner)
+        });
+        if !on {
+            return Err(Refused(format!(
+                "{room} is a Work taken from a member and intake is off (or unreadable)"
+            ))
+            .into());
+        }
+        let scope = match intake::check_work(&detail, agent, owner) {
+            Ok(Some(scope)) => scope,
+            Ok(None) => return Ok(None),
+            Err(why) => return Err(Refused(format!("{room}: {why}")).into()),
+        };
+        intake::check_mandate(&detail, mandate).map_err(|why| Refused(format!("{room}: {why}")))?;
+        Ok(Some(scope))
+    }
+}
+
+impl LocalAgent {
     /// Work out the turn's tier and write its nonce config.
     /// `base_config` is the harness's shared MCP config (proxy URL, no token).
-    pub async fn begin_turn(&self, room: &str, base_config: &Path) -> anyhow::Result<TurnGrant> {
+    /// `mandate` is the hash of the mandate in the turn's prompt: a Work
+    /// runs only under the one its owner approved (palm #93).
+    pub async fn begin_turn(
+        &self,
+        room: &str,
+        base_config: &Path,
+        mandate: Option<&str>,
+    ) -> anyhow::Result<TurnGrant> {
         let limits = self.limits().await;
         // Unreadable settings in nubi: Chat, not T0 (durian L2).
         let (remote, remote_ok) = match self.nubi.local_settings().await {
@@ -306,14 +388,13 @@ impl LocalAgent {
             }
         }
         // K-LOCALCOLLAB: a turn in an approved intake Work runs at its Work
-        // tier, held to the Work room (doc ypky Alur 5-7, M2, M3). Only
-        // looked at while the engine says intake is on, so P1/P2 turns are
-        // what they were with it off.
-        let kerja = if remote_ok {
-            self.kerja_scope(room, remote.as_ref()).await?
-        } else {
-            None
-        };
+        // tier, held to the Work room (doc ypky Alur 5-7, M2, M3). In an
+        // intake Work nothing else ever runs, whatever the settings say
+        // (durian #85 M2); other rooms are what they were.
+        let kerja = self
+            .kerja_scope(room, remote.as_ref().filter(|_| remote_ok), mandate)
+            .await?;
+        let recheck = kerja.as_ref().map(|_| self.recheck(room, mandate));
         let owner_private =
             kerja.is_none() && max > Tier::Chat && self.is_owner_private(room).await;
         let mut tier = match &kerja {
@@ -375,6 +456,7 @@ impl LocalAgent {
             trigger_room: room.to_string(),
             restricted: !owner_private,
             kerja: kerja.clone(),
+            recheck: recheck.clone(),
         });
         // Built from scratch (durian M3): only the mandate hash is taken
         // from the shared config, and only if it is a plain hex string. No
@@ -422,7 +504,7 @@ impl LocalAgent {
         };
         let mut claude = tier::claude_args(tier, &limits.cfg.t2_allow, run_code, repo.as_deref());
         if let Some(scope) = &kerja {
-            let note = super::intake::kerja_note(&scope.steps);
+            let note = super::intake::kerja_note(scope);
             claude.note = Some(match claude.note.take() {
                 Some(n) => format!("{n}\n\n{note}"),
                 None => note,
@@ -481,6 +563,7 @@ impl LocalAgent {
                 plugin_dir: self.plugin_dir.clone(),
             },
             owner_private,
+            recheck,
             _grant: grant,
             dir,
         })
@@ -741,7 +824,10 @@ mod tests {
         )
         .without_reload();
         let base = dir.join("base.json");
-        let turn = local.begin_turn("work-a", &base).await.unwrap();
+        let turn = local
+            .begin_turn("work-a", &base, Some(super::super::intake::TEST_MANDATE))
+            .await
+            .unwrap();
         assert_eq!(turn.policy.tier, Tier::T2, "nubi asked T3: capped at T2");
         assert!(!turn.owner_private);
         let args = format!("{:?}", turn.policy.claude);
@@ -752,17 +838,68 @@ mod tests {
             .note
             .as_deref()
             .is_some_and(|n| n.contains("approved and locked")));
+        assert!(
+            turn.recheck.is_some(),
+            "a kerja run is checked again while it runs"
+        );
         drop(turn);
-        assert!(local.begin_turn("work-b", &base).await.is_err());
-        assert!(local.begin_turn("thread.work-a.3", &base).await.is_err());
-        // Intake off: the room is just a shared room again (Chat), no Work tier
+        use super::super::intake::{is_refused, TEST_MANDATE};
+        let refused = |r: anyhow::Result<TurnGrant>| r.err().is_some_and(|e| is_refused(&e));
+        assert!(refused(
+            local.begin_turn("work-b", &base, Some(TEST_MANDATE)).await
+        ));
+        assert!(refused(
+            local
+                .begin_turn("thread.work-a.3", &base, Some(TEST_MANDATE))
+                .await
+        ));
+        // palm #93: another mandate than the one approved, or none
+        assert!(refused(
+            local
+                .begin_turn("work-a", &base, Some("sha256:other"))
+                .await
+        ));
+        assert!(refused(local.begin_turn("work-a", &base, None).await));
+        // durian #85 M2: intake off, the Work room is no shared room again:
+        // nothing runs there (the owner's mention included)
+        let off = json!({
+            "owner_user_id": "o", "tier": "T3", "work_tier": "T2",
+            "intake_enabled": false, "intake_available": true, "intake_effective": false,
+        });
+        engine.state().local_settings = Some(off);
+        assert!(refused(
+            local.begin_turn("work-a", &base, Some(TEST_MANDATE)).await
+        ));
+        // L5: settings unreadable at turn start refuse it too
+        engine.state().local_settings = None;
+        engine.state().local_settings_fail = true;
+        assert!(refused(
+            local.begin_turn("work-a", &base, Some(TEST_MANDATE)).await
+        ));
+        engine.state().local_settings_fail = false;
+        // Any other shared room is what it was with intake off (P1): Chat
         engine.state().local_settings = Some(json!({
             "owner_user_id": "o", "tier": "T3", "work_tier": "T2",
             "intake_enabled": false, "intake_available": true, "intake_effective": false,
         }));
-        let turn = local.begin_turn("work-a", &base).await.unwrap();
+        engine.state().room_details.insert(
+            "general".into(),
+            json!({"team_id": "default", "members": [], "meta": {"id": "general", "is_public": true, "kind": {"type": "group"}}}),
+        );
+        let turn = local
+            .begin_turn("general", &base, Some(TEST_MANDATE))
+            .await
+            .unwrap();
         assert_eq!(turn.policy.tier, Tier::Chat);
-        assert!(turn.policy.claude.note.is_none());
+        assert!(turn.policy.claude.note.is_none() && turn.recheck.is_none());
+        drop(turn);
+        // An unreadable room is no refusal: it fails like any run (tried again)
+        let err = local
+            .begin_turn("gone-room", &base, Some(TEST_MANDATE))
+            .await
+            .err()
+            .unwrap();
+        assert!(!is_refused(&err), "{err}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

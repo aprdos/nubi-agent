@@ -339,6 +339,9 @@ pub struct AgentConfig {
     /// Mentions older than this (ms) are not run: the agent says once per
     /// room since when it was offline (K-LOCALAGENT D7).
     pub stale_after_ms: Option<u64>,
+    /// How often a running kerja turn checks its Work again (ms;
+    /// K-LOCALCOLLAB, durian #85 L3). None: every 10 s.
+    pub kerja_recheck_ms: Option<u64>,
     /// When the agent went offline (Unix ms), for that line.
     pub offline_since_ms: Option<u64>,
     /// This computer's clock minus the engine's (ms), so a fast laptop
@@ -390,6 +393,7 @@ impl Default for AgentConfig {
             heartbeat_token: None,
             owner: None,
             stale_after_ms: None,
+            kerja_recheck_ms: None,
             offline_since_ms: None,
             local: None,
             clock_skew_ms: 0,
@@ -806,6 +810,9 @@ struct Shared {
     /// Whether a room had never acked an offset when we first saw it. Decided
     /// once and never revised, so the flusher's own commits can't flip it.
     cold: Mutex<HashMap<String, bool>>,
+    /// How often a running kerja turn checks its Work again (K-LOCALCOLLAB,
+    /// durian #85 L3).
+    kerja_recheck_every: Duration,
     /// Whether a sender is a bot, by agent id, as the engine said once.
     bots: Mutex<HashMap<String, bool>>,
     /// Rooms whose buffer has already been seeded with server history.
@@ -969,6 +976,9 @@ impl Agent {
         if tokio::runtime::Handle::try_current().is_ok() {
             status.start(nubi.clone());
         }
+        let kerja_recheck_every = config
+            .kerja_recheck_ms
+            .map_or(KERJA_RECHECK_EVERY, Duration::from_millis);
         let shared = Shared {
             local_notes: Mutex::new(HashMap::new()),
             config,
@@ -978,6 +988,7 @@ impl Agent {
             dispatch: Mutex::new(Dispatch::default()),
             offsets: Arc::new(Mutex::new(Offsets::default())),
             cold: Mutex::new(HashMap::new()),
+            kerja_recheck_every,
             bots: Mutex::new(HashMap::new()),
             primed: Mutex::new(HashSet::new()),
             // Fair: permits go out in the order they were asked for.
@@ -1215,6 +1226,10 @@ const SSE_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 /// How long a read of the agent's own card (`assistant_of`) is trusted
 /// before the next turn reads it again.
 const PRINCIPAL_TTL: Duration = Duration::from_secs(60);
+
+/// How often a running kerja turn checks its Work again: turning intake
+/// off or stopping the Work ends the run within this long.
+const KERJA_RECHECK_EVERY: Duration = Duration::from_secs(10);
 
 /// Pause between SSE reconnect attempts.
 const SSE_RETRY: Duration = Duration::from_secs(5);
@@ -1773,7 +1788,13 @@ impl Shared {
         // A room we have never acked replays its entire history on connect.
         // Only there do we fall back to "ignore anything older than this process",
         // unless the launcher asked for that cutoff everywhere.
+        // A local agent's `system` notice is let through to its gate, which
+        // reads the Work fresh: a Work approved while the laptop was off
+        // starts when it comes back (K-LOCALCOLLAB, durian #85 L5).
+        let kerja_notice =
+            self.config.owner.is_some() && entry.sender == "system" && !is_dm(&room_id);
         if entry.timestamp_ms < self.start_time_ms
+            && !kerja_notice
             && (self.config.answer_since_all_rooms || self.is_cold(&room_id).await)
         {
             return Ok(());
@@ -1846,14 +1867,22 @@ impl Shared {
     /// only mentions that are not stale. Says so once per room (an hour
     /// apart) instead of running. With intake on (K-LOCALCOLLAB) a
     /// person's request becomes a Work for the owner to review, and the
-    /// engine's notice for an approved Work runs it.
+    /// engine's notice for an approved Work runs it. In a Work taken from
+    /// a member nothing but that notice is let through, and a `system`
+    /// notice never hears the owner-only note (durian #85 M2, L7).
     async fn local_admits(&self, room_id: &str, entry: &LogEntry) -> bool {
         if let Some(owner) = self.config.owner.as_deref() {
             if entry.sender != owner {
                 match self.local_intake(room_id, entry, owner).await {
+                    // The Work's state was read fresh: an old notice runs
+                    // only while its step is in progress (L5), so it is not
+                    // held to the stale rule
                     LocalIntake::Kerja => return true,
                     LocalIntake::Handled => return false,
                     LocalIntake::NotIntake => {}
+                }
+                if entry.sender == "system" {
+                    return false;
                 }
                 eprintln!(
                     "[nubi-agent] {room_id}: not run, {} is not the owner",
@@ -1909,34 +1938,47 @@ impl Shared {
     }
 
     /// K-LOCALCOLLAB (doc ypky): what a local agent does with a message
-    /// that is not its owner's, while the engine says intake is on for it.
-    /// The mode is the laptop's own call (N3): the engine's mark can only
-    /// narrow it.
+    /// that is not its owner's. The mode is the laptop's own call (N3): the
+    /// engine's mark can only narrow it.
     ///
-    /// - `system` in an approved Work of this agent ([`intake::check_work`]
-    ///   on a fresh read): [`LocalIntake::Kerja`], the turn runs (and is
-    ///   checked again when it starts).
-    /// - Anyone else in an intake Work room: data, nothing runs and nothing
-    ///   is said (N1).
-    /// - A person (not a bot or agent, palm #68 N1) naming the agent in a
-    ///   message the engine admitted (`intake_for`, L1/L2): nubi-agent
-    ///   creates the fixed-shape Work itself (no harness runs on the
-    ///   request, M4) and answers with one fixed line.
+    /// - In a Work taken from a member (or a thread of one), whatever the
+    ///   settings say (durian #85 M2): `system` in the Work room itself,
+    ///   with intake on and [`intake::check_work`] passing on a fresh read,
+    ///   is [`LocalIntake::Kerja`] (checked again when the turn starts);
+    ///   anything else is data, nothing runs and nothing is said (N1).
+    /// - Intake on, a person (not a bot or agent, palm #68 N1) naming the
+    ///   agent in a message the engine admitted (`intake_for`, L1/L2): in a
+    ///   public room nubi-agent creates the fixed-shape Work itself (no
+    ///   harness runs on the request, M4) and answers with one fixed line;
+    ///   anywhere else it says once that it takes requests in public rooms
+    ///   only (palm #93).
     ///
-    /// Everything else, and intake off: [`LocalIntake::NotIntake`], the
-    /// owner-only rule as before.
+    /// Everything else: [`LocalIntake::NotIntake`], the owner-only rule as
+    /// before. A DM is never a Work, so it is never looked up (L7).
     async fn local_intake(&self, room_id: &str, entry: &LogEntry, owner: &str) -> LocalIntake {
         use crate::local::intake;
         let agent = self.config.agent_id.as_str();
+        let settings = self.nubi.local_settings().await;
         let on = matches!(
-            self.nubi.local_settings().await,
+            &settings,
             Ok(Some(r)) if r.intake_effective == Some(true)
                 && r.owner_user_id.as_deref() == Some(owner)
         );
-        if !on {
+        let requested = || {
+            entry.sender != "system"
+                && entry.mention_list().iter().any(|m| m == agent)
+                && intake::engine_admitted(entry.payload.metadata.as_ref(), agent)
+        };
+        if is_dm(room_id) {
+            if on && requested() && self.is_person(&entry.sender).await {
+                if self.local_note_due("intake-public", room_id) {
+                    self.post_note(room_id, intake::PUBLIC_ONLY_NOTE).await;
+                }
+                return LocalIntake::Handled;
+            }
             return LocalIntake::NotIntake;
         }
-        let root = family_of(room_id);
+        let root = intake::root_of(room_id);
         let detail = match self.nubi.room_detail(&root).await {
             Ok(d) => d,
             Err(e) => {
@@ -1944,65 +1986,124 @@ impl Shared {
                 return LocalIntake::Handled;
             }
         };
-        if entry.sender == "system" {
-            if root != room_id {
-                return LocalIntake::NotIntake;
-            }
-            return match intake::check_work(&detail, agent, owner) {
-                Ok(Some(_)) => LocalIntake::Kerja,
-                Ok(None) => LocalIntake::NotIntake,
-                Err(why) => {
-                    eprintln!("[nubi-agent] {room_id}: not run, {why}");
-                    LocalIntake::Handled
-                }
-            };
-        }
         if intake::is_intake_work(&detail) {
+            if entry.sender == "system" && root == room_id && on {
+                return match intake::check_work(&detail, agent, owner) {
+                    Ok(Some(_)) => LocalIntake::Kerja,
+                    Ok(None) => LocalIntake::Handled,
+                    Err(why) => {
+                        eprintln!("[nubi-agent] {room_id}: not run, {why}");
+                        LocalIntake::Handled
+                    }
+                };
+            }
             eprintln!(
                 "[nubi-agent] {room_id}: {} is not the owner; read as data in this Work",
                 entry.sender
             );
             return LocalIntake::Handled;
         }
-        let named = entry.mention_list().iter().any(|m| m == agent);
-        if !named || !intake::engine_admitted(entry.payload.metadata.as_ref(), agent) {
+        if !on || !requested() || !self.is_person(&entry.sender).await {
             return LocalIntake::NotIntake;
-        }
-        match self.nubi.is_bot(&entry.sender).await {
-            Ok(false) => {}
-            Ok(true) => return LocalIntake::NotIntake,
-            Err(e) => {
-                eprintln!(
-                    "[nubi-agent] cannot tell whether {} is a person: {e}",
-                    entry.sender
-                );
-                return LocalIntake::NotIntake;
-            }
         }
         if self.local_stale(room_id, entry).await {
             return LocalIntake::Handled;
         }
+        if !intake::is_public_room(&detail) {
+            eprintln!(
+                "[nubi-agent] {room_id}: request from {} in a room that is not public",
+                entry.sender
+            );
+            if self.local_note_due("intake-public", room_id) {
+                self.post_note(room_id, intake::PUBLIC_ONLY_NOTE).await;
+            }
+            return LocalIntake::Handled;
+        }
+        let Some(team_id) = detail["team_id"].as_str() else {
+            eprintln!("[nubi-agent] {room_id}: not run, the room has no team");
+            return LocalIntake::Handled;
+        };
+        self.file_request(room_id, entry, owner, team_id).await;
+        LocalIntake::Handled
+    }
+
+    /// Whether `who` is a person: a bot, an agent, or an unreadable card is
+    /// not (palm #68 N1).
+    async fn is_person(&self, who: &str) -> bool {
+        match self.nubi.is_bot(who).await {
+            Ok(bot) => !bot,
+            Err(e) => {
+                eprintln!("[nubi-agent] cannot tell whether {who} is a person: {e}");
+                false
+            }
+        }
+    }
+
+    /// Turn a person's request into the fixed-shape Work for the owner to
+    /// review, and say so in one line. The message's offset is held until
+    /// the engine answered (durian #85 L6): a crash before that replays it,
+    /// and the engine answers a replay with the same Work (one Work per
+    /// message, `intake_from`). A Work the engine did not take as an
+    /// intake (intake went off meanwhile, an older engine) is deleted
+    /// again, never left as a plain Work the asker thinks is under review
+    /// (L1).
+    async fn file_request(&self, room_id: &str, entry: &LogEntry, owner: &str, team_id: &str) {
+        use crate::local::intake;
+        self.offsets
+            .lock()
+            .unwrap()
+            .unanswered
+            .entry(room_id.to_string())
+            .or_default()
+            .insert(entry.global_index);
+        let answering = Answering {
+            offsets: Arc::clone(&self.offsets),
+            room_id: room_id.to_string(),
+            indexes: vec![entry.global_index],
+        };
         let body = intake::work_request(&intake::Request {
-            agent,
+            agent: self.config.agent_id.as_str(),
             owner,
             sender: &entry.sender,
             room: room_id,
             index: entry.global_index,
             text: &entry.text(),
+            team_id,
         });
-        match self.nubi.create_work(&body).await {
+        let note = match self.nubi.create_work(&body).await {
             Ok(crate::nubi::CreatedWork::Created { room_id: work }) => {
-                eprintln!(
-                    "[nubi-agent] {room_id}: request from {} is Work {work}",
-                    entry.sender
-                );
-                self.post_note(
-                    room_id,
-                    &format!(
-                        "Got it. My owner reviews this request before I start on it: Work `{work}`."
-                    ),
-                )
-                .await;
+                match self.nubi.room_detail(&work).await {
+                    Ok(d) if intake::is_intake_work(&d) => {
+                        eprintln!(
+                            "[nubi-agent] {room_id}: request from {} is Work {work}",
+                            entry.sender
+                        );
+                        self.post_note(
+                            room_id,
+                            &format!(
+                                "Got it. My owner reviews this request before I start on it: Work `{work}`."
+                            ),
+                        )
+                        .await;
+                        return;
+                    }
+                    Ok(_) => {
+                        eprintln!(
+                            "[nubi-agent] {room_id}: Work {work} was made without intake; deleting it"
+                        );
+                        if let Err(e) = self.nubi.delete_room(&work).await {
+                            eprintln!("[nubi-agent] could not delete Work {work}: {e}");
+                        }
+                        intake::INTAKE_OFF_NOTE
+                    }
+                    Err(e) => {
+                        // Unknown: keep the offset back so a replay asks the
+                        // engine again (it answers with the same Work)
+                        eprintln!("[nubi-agent] {room_id}: cannot read Work {work}: {e}");
+                        answering.keep();
+                        return;
+                    }
+                }
             }
             Ok(crate::nubi::CreatedWork::Refused { status, code }) => {
                 eprintln!(
@@ -2010,19 +2111,17 @@ impl Shared {
                     entry.sender,
                     code.as_deref().unwrap_or("-")
                 );
-                if self.local_note_due("intake", room_id) {
-                    self.post_note(room_id, intake::refusal_note(status, code.as_deref()))
-                        .await;
-                }
+                intake::refusal_note(status, code.as_deref())
             }
             Err(e) => {
                 eprintln!("[nubi-agent] {room_id}: cannot create the Work: {e}");
-                if self.local_note_due("intake", room_id) {
-                    self.post_note(room_id, intake::refusal_note(0, None)).await;
-                }
+                answering.keep();
+                intake::refusal_note(0, None)
             }
+        };
+        if self.local_note_due("intake", room_id) {
+            self.post_note(room_id, note).await;
         }
-        LocalIntake::Handled
     }
 
     /// A one-line notice of the agent's own, mentioning nobody.
@@ -3098,6 +3197,9 @@ impl Shared {
         let mut session = self.session_for(room_id);
         let mut runs = 0u32;
         let mut nudged = false;
+        // A Work taken from a member that may not run now: final and
+        // silent, never tried again or apologised for (durian #85 L7)
+        let mut refused = false;
         let outcome: Result<RunOutput, String> = loop {
             runs += 1;
             if runs > 1 {
@@ -3202,6 +3304,10 @@ impl Shared {
                 // only cost money.
                 Ok(out) if !out.is_error => break Err("the model produced no reply twice".into()),
                 Ok(out) => out.error.unwrap_or_else(|| "the run failed".into()),
+                Err(e) if crate::local::intake::is_refused(&e) => {
+                    refused = true;
+                    break Err(e.to_string());
+                }
                 Err(e) => e.to_string(),
             };
 
@@ -3243,6 +3349,29 @@ impl Shared {
 
         let out = match outcome {
             Ok(out) => out,
+            Err(cause) if refused => {
+                eprintln!("[nubi-agent] Not run in {}: {}", room_id, cause);
+                steering.give_back(all.split_off(triggers.len()));
+                self.buffer.lock().unwrap().mark_responded(room_id);
+                self.journal_append(
+                    room_id,
+                    &format!(
+                        "#{} from {}: not run: {}",
+                        newest.index, newest.sender, cause
+                    ),
+                );
+                self.log_turn(
+                    room_id,
+                    newest.index,
+                    Outcome::Failed,
+                    runs,
+                    started.elapsed().as_millis() as u64,
+                    None,
+                    session_kind,
+                );
+                self.status_end(room_id, "not run");
+                return Ok(TurnEnd::Answered);
+            }
             Err(cause) => {
                 // Only what the room asked for at the start is apologised
                 // for; what was handed in meanwhile gets a turn of its own.
@@ -3944,7 +4073,8 @@ impl Shared {
         }
         .state_dir()
         .join("claude-mcp.json");
-        let turn = local.begin_turn(room_id, &base).await?;
+        let mandate = self.runtime.mandate_hash();
+        let turn = local.begin_turn(room_id, &base, mandate.as_deref()).await?;
         // Claude Code keeps a session per cwd: a room whose folder changed
         // (Chat <-> work folder, another folder picked) cannot resume it.
         // Failing before the run costs no tokens; the turn loop then starts
@@ -3953,7 +4083,29 @@ impl Shared {
         if !same_cwd && session.is_some_and(|s| s.resume) {
             anyhow::bail!("the room's work folder changed since its last turn: new session");
         }
-        let out = self.runtime.run_local(prompt, session, &turn.policy).await;
+        let out = match turn.recheck.clone() {
+            None => self.runtime.run_local(prompt, session, &turn.policy).await,
+            // A kerja run stops as soon as the Work may not go on (durian
+            // #85 L3): dropping the run kills the harness's process group.
+            Some(recheck) => {
+                let run = self.runtime.run_local(prompt, session, &turn.policy);
+                let watch = async {
+                    loop {
+                        tokio::time::sleep(self.kerja_recheck_every).await;
+                        if let Err(why) = recheck.run().await {
+                            return why;
+                        }
+                    }
+                };
+                tokio::select! {
+                    out = run => out,
+                    why = watch => {
+                        eprintln!("[nubi-agent] {room_id}: run stopped, {why}");
+                        Err(crate::local::intake::Refused(format!("{room_id}: stopped, {why}")).into())
+                    }
+                }
+            }
+        };
         if let Ok(ref o) = out {
             if let Some(note) = crate::local::policy::denial_notice(&o.denied, turn.policy.tier) {
                 self.post_note(room_id, &note).await;

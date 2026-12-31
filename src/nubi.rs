@@ -643,6 +643,32 @@ impl NubiClient {
         Ok(resp.json().await?)
     }
 
+    /// Delete a room this agent owns (`DELETE /v1/spaces/{space}/rooms/{room}`):
+    /// a Work it made that turned out not to be what it asked for.
+    pub async fn delete_room(&self, room_id: &str) -> anyhow::Result<()> {
+        if !crate::agent::is_room_id(room_id) {
+            anyhow::bail!("Refusing to delete malformed room id {:?}", short(room_id));
+        }
+        let resp = self
+            .client
+            .delete(format!(
+                "{}/v1/spaces/{}/rooms/{}",
+                self.base_url, self.space, room_id
+            ))
+            .header("Authorization", format!("Bearer {}", self.token))
+            .timeout(std::time::Duration::from_secs(10))
+            .send()
+            .await?;
+        if !resp.status().is_success() {
+            anyhow::bail!(
+                "Failed to delete room {}: {}",
+                short(room_id),
+                resp.status()
+            );
+        }
+        Ok(())
+    }
+
     /// Create a Work (`POST /v1/spaces/{space}/rooms`, `room_type` steps)
     /// with `body` as is. A refusal comes back with the engine's error
     /// code, not as an error.

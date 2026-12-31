@@ -72,6 +72,8 @@ pub struct MockState {
     pub storage_base: String,
     /// Body of `GET /agents/{agent}/local-settings`; None answers 404.
     pub local_settings: Option<Value>,
+    /// `GET .../local-settings` answers 500 (settings unreadable).
+    pub local_settings_fail: bool,
     /// `GET /rooms/{room}` bodies by room id; unknown rooms 404.
     pub room_details: HashMap<String, Value>,
     /// Every `POST /rooms` body, in order.
@@ -79,6 +81,13 @@ pub struct MockState {
     /// What the next `POST /rooms` answers instead of `201 {"id":
     /// "work-N"}`: status and body.
     pub create_failures: Vec<(u16, Value)>,
+    /// `intake` each created Work shows on `GET /rooms/{id}` (None: a
+    /// plain Work, as an engine with intake off makes it).
+    pub created_intake: Option<Value>,
+    /// Rooms deleted with `DELETE /rooms/{room}`, in order.
+    pub deleted_rooms: Vec<String>,
+    /// `POST /rooms` answers with a dropped connection this many times.
+    pub create_drops: usize,
 }
 
 pub struct MockEngine {
@@ -99,7 +108,10 @@ impl MockEngine {
                 "/v1/spaces/{space}/rooms",
                 get(list_rooms).post(create_room),
             )
-            .route("/v1/spaces/{space}/rooms/{room}", get(room_detail))
+            .route(
+                "/v1/spaces/{space}/rooms/{room}",
+                get(room_detail).delete(delete_room),
+            )
             .route(
                 "/v1/spaces/{space}/agents/{agent}/local-settings",
                 get(local_settings),
@@ -150,15 +162,46 @@ async fn list_rooms(State(s): Shared, Query(q): Query<HashMap<String, String>>) 
     Json(Value::Array(s.skill_rooms.clone()))
 }
 
+/// `POST /rooms`: like the engine with intake (nubi#279), one Work per
+/// `intake_from` message: a repeat answers with the same Work.
 async fn create_room(State(s): Shared, Json(body): Json<Value>) -> Response {
     let mut s = s.lock().unwrap();
+    if s.create_drops > 0 {
+        s.create_drops -= 1;
+        s.created_works.push(body);
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "connection dropped mid-create",
+        )
+            .into_response();
+    }
+    let from = body.get("intake_from").cloned();
+    let earlier = from.as_ref().and_then(|f| {
+        s.created_works
+            .iter()
+            .position(|b| b.get("intake_from") == Some(f))
+    });
     s.created_works.push(body);
     if !s.create_failures.is_empty() {
         let (code, body) = s.create_failures.remove(0);
         return (StatusCode::from_u16(code).unwrap(), Json(body)).into_response();
     }
-    let id = format!("work-{}", s.created_works.len());
+    let id = format!("work-{}", earlier.unwrap_or(s.created_works.len() - 1) + 1);
+    if !s.room_details.contains_key(&id) {
+        let mut detail = json!({"team_id": "default", "members": [], "meta": {"id": id, "kind": {"type": "steps"}}});
+        if let Some(intake) = s.created_intake.clone() {
+            detail["intake"] = intake;
+        }
+        s.room_details.insert(id.clone(), detail);
+    }
     (StatusCode::CREATED, Json(json!({"id": id}))).into_response()
+}
+
+async fn delete_room(State(s): Shared, Path((_space, room)): Path<(String, String)>) -> Response {
+    let mut s = s.lock().unwrap();
+    s.room_details.remove(&room);
+    s.deleted_rooms.push(room);
+    StatusCode::NO_CONTENT.into_response()
 }
 
 async fn room_detail(State(s): Shared, Path((_space, room)): Path<(String, String)>) -> Response {
@@ -169,7 +212,11 @@ async fn room_detail(State(s): Shared, Path((_space, room)): Path<(String, Strin
 }
 
 async fn local_settings(State(s): Shared) -> Response {
-    match s.lock().unwrap().local_settings.clone() {
+    let s = s.lock().unwrap();
+    if s.local_settings_fail {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    }
+    match s.local_settings.clone() {
         Some(v) => Json(v).into_response(),
         None => (StatusCode::NOT_FOUND, Json(json!({"error": "not found"}))).into_response(),
     }

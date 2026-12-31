@@ -1340,6 +1340,7 @@ async fn run_locked(name: &str) -> anyhow::Result<()> {
         agent_id,
         owner: Some(secret.owner.clone()),
         stale_after_ms: Some(STALE_AFTER_MS),
+        kerja_recheck_ms: None,
         offline_since_ms: last_alive,
         clock_skew_ms: engine_skew_ms(&secret.url).await,
         answer_since_ms: Some(since),

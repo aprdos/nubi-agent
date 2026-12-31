@@ -49,6 +49,43 @@ pub struct Grant {
     /// Work, and the run is held tighter still (doc ypky M3): see
     /// [`check_kerja_call`]. Always with `restricted`.
     pub kerja: Option<super::intake::KerjaScope>,
+    /// With `kerja`: the check every write goes through first (durian #85
+    /// L3). A kerja grant without one refuses every write.
+    pub recheck: Option<super::intake::Recheck>,
+}
+
+/// Tools of a kerja turn that change something: each waits on a fresh
+/// [`Grant::recheck`] first.
+const KERJA_WRITES: &[&str] = &["nubi_send", "nubi_complete_step"];
+
+/// Whether the JSON-RPC body calls a tool in [`KERJA_WRITES`].
+fn calls_a_write(body: &[u8]) -> bool {
+    let Ok(v) = serde_json::from_slice::<Value>(body) else {
+        return true;
+    };
+    let msgs = match v {
+        Value::Array(a) => a,
+        other => vec![other],
+    };
+    msgs.iter().any(|m| {
+        m.get("method").and_then(Value::as_str) == Some("tools/call")
+            && m.pointer("/params/name")
+                .and_then(Value::as_str)
+                .is_none_or(|n| KERJA_WRITES.contains(&n))
+    })
+}
+
+/// Every request in `body` refused with `reason`.
+fn refuse_all(body: &[u8], reason: &str) -> Value {
+    match serde_json::from_slice::<Value>(body) {
+        Ok(Value::Array(a)) => Value::Array(
+            a.iter()
+                .map(|m| rpc_error(m.get("id").unwrap_or(&Value::Null), reason))
+                .collect(),
+        ),
+        Ok(m) => rpc_error(m.get("id").unwrap_or(&Value::Null), reason),
+        Err(_) => rpc_error(&Value::Null, reason),
+    }
 }
 
 struct Inner {
@@ -395,6 +432,25 @@ async fn handle(
                 .into_response();
         }
     }
+    if grant.kerja.is_some() && calls_a_write(&body) {
+        let verdict = match &grant.recheck {
+            Some(r) => r.run().await,
+            None => Err("no check for this Work".to_string()),
+        };
+        if let Err(why) = verdict {
+            eprintln!(
+                "[nubi-agent] proxy refused a write in {}: {why}",
+                grant.trigger_room
+            );
+            let err = refuse_all(&body, "this Work may not go on now");
+            return (
+                StatusCode::OK,
+                [("content-type", "application/json")],
+                err.to_string(),
+            )
+                .into_response();
+        }
+    }
     forward(&inner, &grant, method, &headers, body).await
 }
 
@@ -522,6 +578,7 @@ mod tests {
             trigger_room: room.into(),
             restricted: true,
             kerja: None,
+            recheck: None,
         }
     }
 
@@ -550,6 +607,7 @@ mod tests {
     fn kerja() -> super::super::intake::KerjaScope {
         super::super::intake::KerjaScope {
             steps: vec!["kerja".into()],
+            requested_by: Some("bob".into()),
         }
     }
 
@@ -622,6 +680,7 @@ mod tests {
             trigger_room: WORK.into(),
             restricted: true,
             kerja: Some(kerja()),
+            recheck: None,
         };
         let send = format!(
             r#"{{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{{"name":"nubi_send","arguments":{{"room_id":"{WORK}","text":"hi"}}}}}}"#
@@ -641,6 +700,7 @@ mod tests {
             trigger_room: WORK.into(),
             restricted: false,
             kerja: Some(kerja()),
+            recheck: Some(recheck(Ok(()))),
         });
         let edit = format!(
             r#"{{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{{"name":"nubi_add_steps","arguments":{{"room_id":"{WORK}","steps":[]}}}}}}"#
@@ -656,6 +716,60 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(get.status().as_u16(), 405);
+    }
+
+    fn recheck(verdict: Result<(), String>) -> super::super::intake::Recheck {
+        use futures::FutureExt;
+        super::super::intake::Recheck(Arc::new(move || {
+            let v = verdict.clone();
+            async move { v }.boxed()
+        }))
+    }
+
+    /// durian #85 L3: every write of a kerja run waits on a fresh check;
+    /// once the Work may not go on (stopped, closed, intake off) nothing
+    /// more is posted or completed, reads still go through.
+    #[tokio::test]
+    async fn a_kerja_write_is_refused_once_the_work_may_not_go_on() {
+        let (up, seen) = upstream().await;
+        let proxy = Proxy::start(&up, "tok").await.unwrap();
+        let send = format!(
+            r#"{{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{{"name":"nubi_send","arguments":{{"room_id":"{WORK}","text":"hi"}}}}}}"#
+        );
+        let complete = format!(
+            r#"{{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{{"name":"nubi_complete_step","arguments":{{"room_id":"{WORK}","step_id":"kerja","evidence":[1]}}}}}}"#
+        );
+        let poll = format!(
+            r#"{{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{{"name":"nubi_poll","arguments":{{"room_id":"{WORK}"}}}}}}"#
+        );
+        let ok = proxy.grant(Grant {
+            trigger_room: WORK.into(),
+            restricted: true,
+            kerja: Some(kerja()),
+            recheck: Some(recheck(Ok(()))),
+        });
+        let (_, body) = post(&proxy.url(), &ok.nonce, &send).await;
+        assert!(!body.contains("\"error\""), "{body}");
+        assert_eq!(seen.lock().unwrap().len(), 1);
+        for check in [Some(recheck(Err("the Work was closed".into()))), None] {
+            let stopped = proxy.grant(Grant {
+                trigger_room: WORK.into(),
+                restricted: true,
+                kerja: Some(kerja()),
+                recheck: check,
+            });
+            for write in [&send, &complete] {
+                let (st, body) = post(&proxy.url(), &stopped.nonce, write).await;
+                assert_eq!(st, 200);
+                assert!(body.contains("may not go on"), "{body}");
+            }
+            let (_, body) = post(&proxy.url(), &stopped.nonce, &poll).await;
+            assert!(!body.contains("\"error\""), "{body}");
+        }
+        // The first send and the two reads, never a refused write
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 3);
+        assert!(seen.iter().skip(1).all(|(_, _, b)| b.contains("nubi_poll")));
     }
 
     /// A fake nubi MCP that records what reached it.
@@ -711,6 +825,7 @@ mod tests {
             trigger_room: "dm.a.o".into(),
             restricted: false,
             kerja: None,
+            recheck: None,
         });
         let nonce = g.nonce.clone();
         assert_eq!(nonce.len(), 64);
@@ -741,6 +856,7 @@ mod tests {
             trigger_room: TRIG.into(),
             restricted: true,
             kerja: None,
+            recheck: None,
         });
         let dm = r#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"nubi_read_history","arguments":{"room_id":"dm.agent.owner"}}}"#;
         let (st, body) = post(&proxy.url(), &g.nonce, dm).await;
