@@ -104,6 +104,11 @@ impl Codex {
     }
 }
 
+/// The committed Codex proof record (D7).
+fn proof() -> crate::local::proof::ProofFile {
+    crate::local::proof::ProofFile::parse(crate::local::codex::PROOF)
+}
+
 /// OpenAI Codex CLI: `codex exec`.
 pub struct Codex;
 
@@ -144,10 +149,31 @@ impl Harness for Codex {
 
     fn local_tiers(&self, probe: &LocalProbe) -> Option<Vec<Tier>> {
         crate::local::codex::local_tiers(
-            &crate::local::proof::ProofFile::parse(crate::local::codex::PROOF),
+            &proof(),
             std::env::consts::OS,
+            std::env::consts::ARCH,
             probe,
         )
+    }
+
+    fn has_local_mapping(&self) -> bool {
+        crate::local::codex::has_mapping(&proof(), std::env::consts::OS)
+    }
+
+    fn local_probe(&self, bin: &Path) -> LocalProbe {
+        crate::local::codex::probe(bin)
+    }
+
+    fn local_program(&self, resolved: &Path) -> PathBuf {
+        crate::local::codex::native_binary(resolved)
+    }
+
+    fn cap_tier(&self, tier: Tier, workdir: &Path) -> Tier {
+        crate::local::codex::cap_tier(tier, workdir, std::env::consts::OS)
+    }
+
+    fn config_self_test(&self, bin: &Path) -> Result<(), String> {
+        crate::local::codex::strict_config_holds(&crate::local::codex::native_binary(bin))
     }
 
     fn tier_args(&self, tier: Tier, ctx: &TierCtx) -> Option<TierArgs> {
@@ -163,12 +189,11 @@ impl Harness for Codex {
     }
 
     fn sandbox_probe(&self) -> Option<&'static [&'static str]> {
-        Some(&["sandbox", "--", "sh", "-c", "echo nubi-sandbox-ok"])
+        Some(crate::local::codex::SANDBOX_PROBE)
     }
 
     fn self_test(&self, bin: &Path, _ctx: &TierCtx) -> Result<(), String> {
-        let proof = crate::local::proof::ProofFile::parse(crate::local::codex::PROOF);
-        crate::local::codex::self_test(bin, &proof.versions(std::env::consts::OS))
+        crate::local::codex::self_test(bin, &proof(), std::env::consts::OS, std::env::consts::ARCH)
     }
 
     fn executed_binaries(&self, resolved: &Path) -> Result<Vec<PathBuf>, String> {

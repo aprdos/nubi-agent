@@ -260,13 +260,26 @@ pub fn find_and_pin(
             h.binary()
         );
     }
-    if h.local_tiers(&super::tier::LocalProbe::default()).is_none() {
+    if !h.has_local_mapping() {
         anyhow::bail!("{} can't run as a local agent yet", h.binary());
     }
+    // Pinned first, then the self-test, then the pinned files checked again
+    // (rv-ws2 L3): a swap between the two is caught, never pinned untested.
     let files = h.executed_binaries(&path).map_err(anyhow::Error::msg)?;
+    let pin = super::pin::pin(&files).map_err(anyhow::Error::msg)?;
     h.self_test(&path, &super::tier::TierCtx::default())
         .map_err(anyhow::Error::msg)?;
-    let pin = super::pin::pin(&files).map_err(anyhow::Error::msg)?;
+    let now = h.executed_binaries(&path).map_err(anyhow::Error::msg)?;
+    super::pin::PinCache::default()
+        .verify(&pin, &now)
+        .map_err(|e| anyhow::anyhow!("{} changed during setup: {e}", h.binary()))?;
+    if h.local_tiers(&h.local_probe(&path)).is_none() {
+        anyhow::bail!(
+            "{} {}: this version is not proven to hold any tier here",
+            h.binary(),
+            path.display()
+        );
+    }
     Ok((path, Some(pin)))
 }
 
@@ -792,7 +805,32 @@ pub fn describe_security(cfg: &ServiceConfig) -> String {
             cfg.t2_run_code.join(" | ")
         ));
     }
+    // Every pinned file by realpath and sha256 (rv-ws2 L7): a swapped
+    // native binary behind the same path shows here.
+    if let Some(pins) = &cfg.harness_pin {
+        let files: Vec<String> = pins
+            .iter()
+            .map(|p| format!("{} sha256 {}", p.realpath.display(), p.sha256))
+            .collect();
+        s.push_str(&format!("; pinned {}", files.join(", ")));
+    }
     s
+}
+
+/// The `--version` line of the binary a turn spawns for `cfg`'s CLI, for
+/// the confirmation (rv-ws2 L7). None when it does not answer.
+fn harness_version(cfg: &ServiceConfig) -> Option<String> {
+    let kind = config::harness_kind(&cfg.harness)?;
+    let program = kind.harness().local_program(&cfg.harness_path);
+    let mut cmd = std::process::Command::new(program);
+    cmd.arg("--version");
+    let out =
+        super::proc::output_timeout(&mut cmd, None, std::time::Duration::from_secs(10)).ok()?;
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .next()
+        .map(|l| l.trim().to_string())
+        .filter(|l| !l.is_empty())
 }
 
 fn set(name: &str, ch: SetChange) -> anyhow::Result<()> {
@@ -833,10 +871,17 @@ fn set(name: &str, ch: SetChange) -> anyhow::Result<()> {
         cfg.secret_backend = keychain::preferred();
     }
     if widened {
+        let version = if ch.reset_security {
+            harness_version(&cfg)
+                .map(|v| format!("; version {v}"))
+                .unwrap_or_default()
+        } else {
+            String::new()
+        };
         super::osauth::confirm(
             name,
             &format!(
-                "allow the nubi agent \"{name}\" on this computer: {}",
+                "allow the nubi agent \"{name}\" on this computer: {}{version}",
                 describe_security(&cfg)
             ),
         )?;
@@ -1319,7 +1364,15 @@ async fn run_locked(name: &str) -> anyhow::Result<()> {
             cfg.harness_path.display()
         )));
     }
-    let (harness, supported) = local_harness(&cfg).map_err(permanent)?;
+    let (harness, supported) = {
+        // The probe runs the CLI (version, sandbox, self-test): off the
+        // async runtime.
+        let c = cfg.clone();
+        tokio::task::spawn_blocking(move || local_harness(&c))
+            .await
+            .map_err(|e| permanent(e.to_string()))?
+            .map_err(permanent)?
+    };
     let nubi = match crate::nubi::NubiClient::connect(&secret.url, &secret.token).await {
         Ok(n) => n,
         Err(e) if is_token_refusal(&e) => return Err(permanent(e.to_string())),
@@ -1437,11 +1490,14 @@ pub fn local_harness(
     let kind = config::harness_kind(&cfg.harness)
         .ok_or_else(|| format!("unknown harness {:?} in service.json", cfg.harness))?;
     let h = kind.harness();
-    let Some(tiers) = h.local_tiers(&super::tier::LocalProbe::default()) else {
-        return Err(format!("{} can't run as a local agent yet", h.binary()));
-    };
     if kind == HarnessKind::Claude {
+        if h.local_tiers(&super::tier::LocalProbe::default()).is_none() {
+            return Err(format!("{} can't run as a local agent yet", h.binary()));
+        }
         return Ok((kind, None));
+    }
+    if !h.has_local_mapping() {
+        return Err(format!("{} can't run as a local agent yet", h.binary()));
     }
     if !config::multi_harness_enabled() {
         return Err(format!(
@@ -1455,6 +1511,15 @@ pub fn local_harness(
             h.binary()
         ));
     }
+    // The tiers this install proves: its version, native binary, sandbox
+    // and self-test, probed now (rv-ws2 L4: an unknown version gets none).
+    let Some(tiers) = h.local_tiers(&h.local_probe(&cfg.harness_path)) else {
+        return Err(format!(
+            "{} at {}: this version is not proven to hold any tier here",
+            h.binary(),
+            cfg.harness_path.display()
+        ));
+    };
     Ok((kind, Some(tiers)))
 }
 

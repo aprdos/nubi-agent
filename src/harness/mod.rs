@@ -407,6 +407,42 @@ pub trait Harness: Send + Sync {
         None
     }
 
+    /// Whether this build has a proven tier mapping for this CLI at all,
+    /// for some version (picker, setup gate, runtime gate). The tiers a
+    /// given install gets come from [`Self::local_tiers`] with its probe.
+    fn has_local_mapping(&self) -> bool {
+        self.local_tiers(&crate::local::tier::LocalProbe::default())
+            .is_some()
+    }
+
+    /// What [`Self::local_tiers`] needs to know about the install at
+    /// `bin` (version, sandbox, self-test, native binary sha), probed now.
+    /// Default: nothing.
+    fn local_probe(&self, _bin: &Path) -> crate::local::tier::LocalProbe {
+        crate::local::tier::LocalProbe::default()
+    }
+
+    /// The file a local turn spawns for the install found at `resolved`:
+    /// the same one [`Self::executed_binaries`] pins and the self-test runs
+    /// (durian rv-ws2 M4). Default: `resolved` itself.
+    fn local_program(&self, resolved: &Path) -> PathBuf {
+        resolved.to_path_buf()
+    }
+
+    /// The highest tier at or below `tier` this CLI can hold in `workdir`
+    /// right now (things only visible at turn time: a deep `.git`, a
+    /// case-insensitive volume). Default: `tier`.
+    fn cap_tier(&self, tier: Tier, _workdir: &Path) -> Tier {
+        tier
+    }
+
+    /// The model-free config check alone (H2, N2), without the D9 fallback
+    /// to recorded versions that [`Self::self_test`] applies: what detect
+    /// reports as `self_test_ok`.
+    fn config_self_test(&self, bin: &Path) -> Result<(), String> {
+        self.self_test(bin, &crate::local::tier::TierCtx::default())
+    }
+
     /// Args, env and files for one local turn at `tier`. None: this CLI
     /// cannot guarantee `tier`, and the turn is refused.
     fn tier_args(
@@ -839,12 +875,8 @@ impl CliRuntime {
     /// Whether this runtime may run a local turn: built for a CLI (not a
     /// bare harness) that has a proven tier mapping in this build.
     fn runs_local(&self) -> bool {
-        self.kind.is_some_and(|k| {
-            k == HarnessKind::Claude
-                || k.harness()
-                    .local_tiers(&crate::local::tier::LocalProbe::default())
-                    .is_some()
-        })
+        self.kind
+            .is_some_and(|k| k == HarnessKind::Claude || k.harness().has_local_mapping())
     }
 
     pub fn with_harness(harness: Box<dyn Harness>, agent_id: &str) -> Self {
@@ -3635,9 +3667,7 @@ mod tests {
             Some(claude.settings.state_dir().join("claude-mcp.json"))
         );
         // Codex: only once its proof record proves a mapping (D7)
-        let codex_proven = codex::Codex
-            .local_tiers(&crate::local::tier::LocalProbe::default())
-            .is_some();
+        let codex_proven = codex::Codex.has_local_mapping();
         let codex = CliRuntime::new(HarnessKind::Codex, "bot");
         assert_eq!(
             codex.local_base_mcp_config(),

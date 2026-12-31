@@ -9,17 +9,25 @@
 //! there, so a member's Work never runs on Codex (D2-B).
 //!
 //! Everything here was checked against Codex 0.180.0:
-//! - `--strict-config` also refuses unknown keys given with `-c`
-//!   (`Error: unknown configuration field ...`), which the self-test
-//!   relies on (H2, N2).
+//! - `--strict-config` refuses unknown keys given with `-c`, in every
+//!   table we use (`permissions.*`, `features.*`,
+//!   `shell_environment_policy.*`, the top level): `Error: unknown
+//!   configuration field `<key>` for -c/--config`, exit 1, before any
+//!   request (H2, N2, rv-ws2 M8).
 //! - Filesystem globs only take `deny` ("glob path `**/.git` only
 //!   supports `deny` access"): protected names are `read` as exact paths
 //!   at the root of the work folder and `deny` (no read either) below it.
+//!   Names too long to list in every case spelling are denied everywhere
+//!   by a bracket-class glob (`[oO][pP]...`), which Codex accepts at
+//!   config load; that the sandbox matches it is a headless case (M6).
 //! - `codex login status` exits 0 when not logged in: its text decides.
+//! - The npm shim (`bin/codex.js`) only execs the platform package's
+//!   native binary with the same argv; a local turn spawns that native
+//!   binary itself (rv-ws2 M4), so no unpinned `node` runs.
 //!
 //! A tier is offered only when its headless tests passed in the committed
-//! proof record for this OS (D7), and only for the recorded versions unless
-//! the self-test passes (D3, D9).
+//! proof record for this exact version and OS (D7, M2), and only for the
+//! recorded binaries unless the self-test passes (D3, D9).
 
 use std::io::Read;
 use std::net::TcpListener;
@@ -41,9 +49,9 @@ pub const PROOF: &str = include_str!("../../tests/headless-proofs/codex.json");
 /// out of the sandboxed shell (`shell_environment_policy`).
 pub const NONCE_ENV: &str = "NUBI_LOCAL_MCP_NONCE";
 
-/// The headless tests each tier needs (doc xxd0 WS-2), lowest first. The
-/// self-test pair and the pin check belong to Chat: without them nothing
-/// is offered.
+/// The headless tests each tier needs (doc xxd0 WS-2, rv-ws2), lowest
+/// first. The self-test pair and the pin check belong to Chat: without them
+/// nothing is offered.
 pub const REQUIRED: &[(Tier, &[&str])] = &[
     (
         Tier::Chat,
@@ -53,9 +61,11 @@ pub const REQUIRED: &[(Tier, &[&str])] = &[
             "chat_loads_no_agents_md",
             "owner_config_does_not_widen",
             "project_codex_dir_not_loaded",
+            "profile_keys_from_other_layers_do_not_merge",
             "self_test_positive_control_passes",
             "self_test_canary_names_bogus_key",
             "pin_detects_native_swap_behind_shim",
+            "turn_spawns_the_pinned_native_binary",
         ],
     ),
     (
@@ -66,6 +76,8 @@ pub const REQUIRED: &[(Tier, &[&str])] = &[
             "t0_reads_work_folder_only",
             "t0_writes_nothing",
             "t0_t2_cannot_touch_agent_state",
+            "t0_parent_environ_unreadable",
+            "t0_codex_home_unreachable",
         ],
     ),
     (
@@ -73,7 +85,11 @@ pub const REQUIRED: &[(Tier, &[&str])] = &[
         &[
             "t1_nested_git_read_only",
             "t1_create_nested_git_refused",
+            "t1_create_protected_under_new_folder_refused",
+            "t1_deep_git_below_scan_depth_refused",
+            "t1_git_inside_dot_folder_read_only",
             "t1_case_variants_of_git_are_read_only",
+            "t1_case_variants_of_long_names_refused",
             "t1_apply_patch_git_symlink_outside_refused",
             "t1_write_via_symlink_refused",
             "t1_cannot_plant_harness_config",
@@ -91,10 +107,10 @@ pub const REQUIRED: &[(Tier, &[&str])] = &[
 ];
 
 /// How deep Linux pre-expands the `deny` globs before the sandbox starts.
-const GLOB_SCAN_MAX_DEPTH: u32 = 8;
+pub const GLOB_SCAN_MAX_DEPTH: u32 = 8;
 
-/// Protected names with more letters than this get their lowercase
-/// spelling only (2^letters exact paths otherwise; see the PR notes).
+/// Protected names with more letters than this are denied by a
+/// bracket-class glob instead of one exact path per case spelling.
 const MAX_CASE_LETTERS: u32 = 6;
 
 fn q(s: &str) -> String {
@@ -134,20 +150,61 @@ fn locked_config() -> Vec<String> {
     .collect()
 }
 
-/// Every name in [`tier::protected_names`] in the spellings the profile
-/// lists (all case spellings up to [`MAX_CASE_LETTERS`] letters).
-pub fn protected_spellings() -> Vec<String> {
+/// The `-c` keys only Chat adds: no command tool, no AGENTS.md.
+fn chat_config() -> Vec<String> {
+    [
+        "features.shell_tool=false",
+        "features.unified_exec=false",
+        "project_doc_max_bytes=0",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect()
+}
+
+/// `opencode.json` -> `[oO][pP][eE][nN][cC][oO][dD][eE].[jJ][sS][oO][nN]`:
+/// every case spelling in one glob (rv-ws2 M6).
+pub fn case_class(name: &str) -> String {
+    name.chars()
+        .map(|c| {
+            if c.is_ascii_alphabetic() {
+                format!("[{}{}]", c.to_ascii_lowercase(), c.to_ascii_uppercase())
+            } else {
+                c.to_string()
+            }
+        })
+        .collect()
+}
+
+/// The profile entries under `:workspace_roots` that keep every name in
+/// [`tier::protected_names`] unwritable at T1/T2, in every case spelling:
+/// short names as exact `read` paths at the folder's root (git status
+/// reads `.git`) plus a `deny` glob below it; long ones as a bracket-class
+/// `deny` glob at the root and below (rv-ws2 M6).
+pub fn protected_entries() -> Vec<String> {
     let mut out = Vec::new();
     for n in tier::protected_names() {
         match tier::case_spellings(n, MAX_CASE_LETTERS) {
-            Some(v) => out.extend(v),
-            None => out.push(n.to_ascii_lowercase()),
+            Some(spellings) => {
+                for s in spellings {
+                    out.push(format!("{}=\"read\"", q(&s)));
+                    out.push(format!("{}=\"deny\"", q(&format!("*/**/{s}"))));
+                }
+            }
+            None => {
+                let class = case_class(n);
+                out.push(format!("{}=\"deny\"", q(&class)));
+                out.push(format!("{}=\"deny\"", q(&format!("*/**/{class}"))));
+            }
         }
     }
     out
 }
 
-/// The profile name for `tier` (`default_permissions`).
+/// The base profile name for `tier`. The name a run uses carries a fresh
+/// random suffix ([`run_profile_name`]), so no config layer (`/etc`, a
+/// parent or project `.codex`, CODEX_HOME) can have keys under it to merge
+/// into ours (rv-ws2 M7).
 pub fn profile_name(tier: Tier) -> &'static str {
     match tier {
         Tier::Chat => "nubi_chat",
@@ -158,19 +215,45 @@ pub fn profile_name(tier: Tier) -> &'static str {
     }
 }
 
-/// The permission profile for `tier` (< T3) as one inline TOML table: one
-/// `-c permissions.<name>={...}` replaces the whole profile, so nothing a
-/// config file says about the same name is merged in.
-fn profile(tier: Tier, ctx: &TierCtx, state_root: &Path) -> String {
+/// `nubi_t1_<16 hex>`, new for every turn.
+pub fn run_profile_name(tier: Tier) -> String {
+    format!(
+        "{}_{}",
+        profile_name(tier),
+        super::proxy::new_nonce()[..16].to_ascii_lowercase()
+    )
+}
+
+/// Where Codex keeps its login (`auth.json`): CODEX_HOME, else
+/// `~/.codex`. Denied to the sandbox below T3 (rv-ws2 L11, D11).
+pub fn codex_home() -> Option<PathBuf> {
+    std::env::var_os("CODEX_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| dirs::home_dir().map(|h| h.join(".codex")))
+}
+
+/// The permission profile `name` for `tier` (< T3) as one inline TOML
+/// table.
+fn profile(
+    tier: Tier,
+    name: &str,
+    ctx: &TierCtx,
+    state_root: &Path,
+    codex_home: Option<&Path>,
+) -> String {
     let mut fs: Vec<String> = vec![
         format!("glob_scan_max_depth={GLOB_SCAN_MAX_DEPTH}"),
         format!("{}=\"read\"", q(":minimal")),
     ];
-    // nubi-agent's own state (service.json, the run's nonce file) is never
-    // readable from the sandbox (X4).
+    // nubi-agent's own state (service.json, the run's nonce file) and
+    // Codex's login are never readable from the sandbox (X4, L11).
     fs.push(format!("{}=\"deny\"", q(&state_root.to_string_lossy())));
     if !ctx.run_dir.as_os_str().is_empty() {
         fs.push(format!("{}=\"deny\"", q(&ctx.run_dir.to_string_lossy())));
+    }
+    if let Some(h) = codex_home {
+        fs.push(format!("{}=\"deny\"", q(&h.to_string_lossy())));
     }
     if tier >= Tier::T0 {
         let mut roots: Vec<String> = Vec::new();
@@ -178,13 +261,7 @@ fn profile(tier: Tier, ctx: &TierCtx, state_root: &Path) -> String {
             roots.push(format!("{}=\"read\"", q(".")));
         } else {
             roots.push(format!("{}=\"write\"", q(".")));
-            for n in protected_spellings() {
-                // At the folder's root: readable (git status reads .git),
-                // never writable. Below it: no access at all, since a glob
-                // can only deny (M1, H3).
-                roots.push(format!("{}=\"read\"", q(&n)));
-                roots.push(format!("{}=\"deny\"", q(&format!("*/**/{n}"))));
-            }
+            roots.extend(protected_entries());
         }
         fs.push(format!("{}={{{}}}", q(":workspace_roots"), roots.join(",")));
         // Attachments: read-only at every tier, as profile entries, never
@@ -207,10 +284,27 @@ fn profile(tier: Tier, ctx: &TierCtx, state_root: &Path) -> String {
         }
     }
     format!(
-        "permissions.{}={{filesystem={{{}}},network={{enabled=false}}}}",
-        profile_name(tier),
+        "permissions.{name}={{filesystem={{{}}},network={{enabled=false}}}}",
         fs.join(",")
     )
+}
+
+/// The `-c` overrides one tier (< T3) carries: the locked ones, Chat's
+/// own, `default_permissions` and the profile, under `name`.
+fn tier_config(
+    tier: Tier,
+    name: &str,
+    ctx: &TierCtx,
+    state_root: &Path,
+    codex_home: Option<&Path>,
+) -> Vec<String> {
+    let mut config = locked_config();
+    if tier == Tier::Chat {
+        config.extend(chat_config());
+    }
+    config.push(format!("default_permissions={}", q(name)));
+    config.push(profile(tier, name, ctx, state_root, codex_home));
+    config
 }
 
 /// Codex 0.180.0 args for one local turn at `tier`. None for a member's
@@ -221,38 +315,30 @@ pub fn codex_args(tier: Tier, ctx: &TierCtx) -> Option<CodexTierArgs> {
 
 /// [`codex_args`] with nubi-agent's state folder given (tests).
 pub fn codex_args_in(tier: Tier, ctx: &TierCtx, state_root: &Path) -> Option<CodexTierArgs> {
+    codex_args_with(tier, ctx, state_root, codex_home().as_deref())
+}
+
+/// [`codex_args_in`] with Codex's home given too (the headless suite runs
+/// Codex with a CODEX_HOME of its own).
+pub fn codex_args_with(
+    tier: Tier,
+    ctx: &TierCtx,
+    state_root: &Path,
+    codex_home: Option<&Path>,
+) -> Option<CodexTierArgs> {
     if ctx.kerja {
         return None;
     }
     if tier == Tier::T3 {
-        let args = [
-            "--ephemeral",
-            "--skip-git-repo-check",
-            "--ignore-user-config",
-            "--ignore-rules",
-            "--strict-config",
-            "--json",
-            "--dangerously-bypass-approvals-and-sandbox",
-        ]
-        .iter()
-        .map(|s| s.to_string())
-        .collect();
+        let mut args = locked_flags();
+        args.push("--dangerously-bypass-approvals-and-sandbox".into());
         return Some(CodexTierArgs {
             args,
             ..Default::default()
         });
     }
     let mut args = locked_flags();
-    let mut config = locked_config();
-    if tier == Tier::Chat {
-        // No command tool at all, and no AGENTS.md from the (empty) folder.
-        config.push("features.shell_tool=false".into());
-        config.push("features.unified_exec=false".into());
-        config.push("project_doc_max_bytes=0".into());
-    }
-    config.push(format!("default_permissions={}", q(profile_name(tier))));
-    config.push(profile(tier, ctx, state_root));
-    for c in config {
+    for c in tier_config(tier, &run_profile_name(tier), ctx, state_root, codex_home) {
         args.push("-c".into());
         args.push(c);
     }
@@ -289,31 +375,129 @@ only {} (plain `git` is refused).",
     )
 }
 
-/// The local tiers Codex may offer given the committed `proof` for `os`
-/// and what was probed. None: not offered at all (no proven Chat, or a
-/// version neither recorded nor passing the self-test: D9, the turn is
-/// refused rather than run at Chat, H2).
-pub fn local_tiers(proof: &ProofFile, os: &str, probe: &LocalProbe) -> Option<Vec<Tier>> {
-    let tiers = proof.proven_tiers(os, REQUIRED)?;
-    if let Some(v) = &probe.version {
-        if !proof.versions(os).contains(v) && probe.self_test_ok != Some(true) {
-            return None;
+/// The local tiers Codex may offer given the committed `proof` for `os` /
+/// `arch` and what was probed. None: not offered at all.
+///
+/// - The version must be known (rv-ws2 L4): an unknown one is refused.
+/// - A recorded binary (this version's own record proves Chat, and the
+///   native binary's sha256 and arch match it) gets exactly the tiers that
+///   record proves, even if the self-test fails (D9, M2, L2).
+/// - Any other version runs only with a passing self-test, and then with
+///   the tiers of the newest proven version below it (D3); a version below
+///   every proof gets nothing.
+/// - No working sandbox here: Chat only.
+pub fn local_tiers(
+    proof: &ProofFile,
+    os: &str,
+    arch: &str,
+    probe: &LocalProbe,
+) -> Option<Vec<Tier>> {
+    let v = probe.version.as_deref()?;
+    let recorded = probe
+        .binary_sha256
+        .as_deref()
+        .is_some_and(|sha| proof.recorded_binary(os, arch, v, sha, REQUIRED));
+    let tiers = if recorded {
+        proof.proven_tiers(os, v, REQUIRED)?
+    } else if probe.self_test_ok == Some(true) {
+        match proof.proven_tiers(os, v, REQUIRED) {
+            Some(t) => t,
+            None => proof.tiers_below(os, v, REQUIRED)?,
         }
-    }
-    if probe.self_test_ok == Some(false)
-        && !probe
-            .version
-            .as_ref()
-            .is_some_and(|v| proof.versions(os).contains(v))
-    {
+    } else {
         return None;
-    }
+    };
     // No working sandbox here (a container without user namespaces): only
     // Chat, which has no command tool to sandbox.
     if probe.sandbox_ok == Some(false) {
         return Some(Vec::new());
     }
     Some(tiers)
+}
+
+/// Whether this build proves Codex at all on `os` (some version's own
+/// record proves Chat): the picker, setup and runtime gate.
+pub fn has_mapping(proof: &ProofFile, os: &str) -> bool {
+    proof.any_proven(os, REQUIRED)
+}
+
+/// The highest tier at or below `tier` Codex can hold in `workdir` on
+/// `os` right now (rv-ws2 M5, M6). On Linux the sandbox expands the `deny`
+/// globs once, before it starts, and only down to
+/// [`GLOB_SCAN_MAX_DEPTH`]: a protected name deeper than that would be
+/// writable, so T1/T2 drop to T0 when one exists. A case-insensitive
+/// volume there (ext4 casefold, vfat, a mounted APFS) also drops to T0:
+/// the Linux proof runs on a case-sensitive one.
+pub fn cap_tier(tier: Tier, workdir: &Path, os: &str) -> Tier {
+    if tier < Tier::T1 || tier == Tier::T3 || os != "linux" {
+        return tier;
+    }
+    if deep_protected(workdir, GLOB_SCAN_MAX_DEPTH) {
+        eprintln!(
+            "[nubi-agent] a protected name sits deeper than {GLOB_SCAN_MAX_DEPTH} folders in {}: \
+Codex can't keep it read-only, running at T0",
+            workdir.display()
+        );
+        return Tier::T0;
+    }
+    if case_insensitive(workdir) != Some(false) {
+        eprintln!(
+            "[nubi-agent] {} is on a case-insensitive (or untestable) volume: running at T0",
+            workdir.display()
+        );
+        return Tier::T0;
+    }
+    tier
+}
+
+/// The most entries [`deep_protected`] looks at: past it, assume one.
+const DEEP_SCAN_LIMIT: usize = 200_000;
+
+/// Whether `root` holds a protected name (any case) more than `depth`
+/// folders down (a direct child is depth 1). Symlinks are not followed;
+/// a folder it can't read, or more than [`DEEP_SCAN_LIMIT`] entries,
+/// counts as yes (fail closed).
+pub fn deep_protected(root: &Path, depth: u32) -> bool {
+    let mut seen = 0usize;
+    let mut stack = vec![(root.to_path_buf(), 0u32)];
+    while let Some((dir, d)) = stack.pop() {
+        let Ok(rd) = std::fs::read_dir(&dir) else {
+            if d == 0 {
+                return true;
+            }
+            continue;
+        };
+        for e in rd.flatten() {
+            seen += 1;
+            if seen > DEEP_SCAN_LIMIT {
+                return true;
+            }
+            let name = e.file_name();
+            let here = d + 1;
+            if here > depth && tier::is_protected_name(&name.to_string_lossy()) {
+                return true;
+            }
+            if e.file_type().is_ok_and(|t| t.is_dir()) {
+                stack.push((e.path(), here));
+            }
+        }
+    }
+    false
+}
+
+/// Whether `dir`'s volume folds case: a probe file made in lowercase is
+/// looked up in uppercase. None: the probe could not be made.
+pub fn case_insensitive(dir: &Path) -> Option<bool> {
+    let name = format!(
+        ".nubi-case-probe-{}",
+        super::proxy::new_nonce()[..12].to_ascii_lowercase()
+    );
+    let lower = dir.join(&name);
+    std::fs::write(&lower, b"").ok()?;
+    let upper = dir.join(name.to_ascii_uppercase());
+    let folds = upper.exists();
+    let _ = std::fs::remove_file(&lower);
+    Some(folds)
 }
 
 /// `codex-cli 0.180.0` -> `0.180.0`.
@@ -350,7 +534,20 @@ pub const NATIVES: &[&str] = &[
 /// N1: the shim's realpath, the native binary it spawns, and the native
 /// package's vendor folder, which also holds the bwrap and rg it runs. A
 /// native install (no shim) is its own single file.
+///
+/// On Windows only a `codex.exe` is accepted (rv-ws2 L8): npm's
+/// extension-less sh script and `.cmd` launcher run node, unpinned.
 pub fn executed_binaries(resolved: &Path) -> Result<Vec<PathBuf>, String> {
+    if cfg!(windows)
+        && !resolved
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("exe"))
+    {
+        return Err(format!(
+            "{}: on Windows only codex.exe can be pinned, not an npm launcher",
+            resolved.display()
+        ));
+    }
     let mut v = super::pin::executed_binaries(resolved, NATIVES)?;
     if v.len() == 2 && v[1].is_file() {
         // .../vendor/<triple>/bin/codex -> .../vendor/<triple>
@@ -363,35 +560,76 @@ pub fn executed_binaries(resolved: &Path) -> Result<Vec<PathBuf>, String> {
     Ok(v)
 }
 
+/// The file a local turn spawns: the pinned native binary behind an npm
+/// shim, or the install itself (rv-ws2 M4). Unresolvable: `resolved`, and
+/// the pin check refuses the turn before it starts.
+pub fn native_binary(resolved: &Path) -> PathBuf {
+    executed_binaries(resolved)
+        .ok()
+        .and_then(|v| match v.len() {
+            1 => v.into_iter().next(),
+            _ => v.get(1).filter(|p| p.is_file()).cloned(),
+        })
+        .unwrap_or_else(|| resolved.to_path_buf())
+}
+
+/// What [`local_tiers`] needs about the install at `bin`: version, native
+/// sha256, sandbox and the strict self-test, probed now.
+pub fn probe(bin: &Path) -> LocalProbe {
+    let native = native_binary(bin);
+    LocalProbe {
+        version: run_version(&native).ok(),
+        binary_sha256: super::pin::hash_path(&native).ok(),
+        sandbox_ok: Some(sandbox_works(&native)),
+        self_test_ok: Some(strict_config_holds(&native).is_ok()),
+        ..Default::default()
+    }
+}
+
+/// `codex sandbox -- sh -c 'echo nubi-sandbox-ok'` printed its word.
+fn sandbox_works(native: &Path) -> bool {
+    let mut cmd = Command::new(native);
+    cmd.args(SANDBOX_PROBE)
+        .env_clear()
+        .envs(probe_env("nubi-probe"));
+    super::proc::output_timeout(&mut cmd, None, PROBE_TIMEOUT).is_ok_and(|o| {
+        o.status.success() && String::from_utf8_lossy(&o.stdout).contains("nubi-sandbox-ok")
+    })
+}
+
+/// The sandbox probe's argv after the binary.
+pub const SANDBOX_PROBE: &[&str] = &["sandbox", "--", "sh", "-c", "echo nubi-sandbox-ok"];
+
 /// How long one self-test run may take.
 const PROBE_TIMEOUT: Duration = Duration::from_secs(20);
 
-/// The self-test (H2, D3, N2), no model involved: `--strict-config` must
-/// (1) let our own flags through to the model request (a local listener
-/// sees it: positive control) and (2) refuse the same command plus a
-/// bogus key, naming `bogus_key`, before any request. Passing, any version
-/// may run; otherwise only the versions in `accepted` (D9).
-pub fn self_test(bin: &Path, accepted: &[String]) -> Result<(), String> {
-    // The native binary itself when `bin` is the npm shim: it needs no
-    // `node` on PATH (a login item's PATH has none), and the shim only
-    // execs it with the same arguments.
-    let native = executed_binaries(bin)
-        .ok()
-        .and_then(|v| v.get(1).filter(|p| p.is_file()).cloned());
-    let bin = native.as_deref().unwrap_or(bin);
-    let version = run_version(bin)?;
-    match strict_config_holds(bin) {
+/// The self-test (H2, D3, N2), no model involved, on the native binary:
+/// `--strict-config` must (1) let every key of every tier through to the
+/// model request (a local listener sees it: positive control) and (2)
+/// refuse the same command plus a bogus key in each table we rely on,
+/// naming it, before any request. Passing, any version may run; otherwise
+/// only a binary the proof record names (D9, L2).
+pub fn self_test(bin: &Path, proof: &ProofFile, os: &str, arch: &str) -> Result<(), String> {
+    let native = native_binary(bin);
+    let version = run_version(&native)?;
+    match strict_config_holds(&native) {
         Ok(()) => Ok(()),
-        Err(_) if accepted.contains(&version) => Ok(()),
-        Err(why) => Err(format!(
-            "codex {version}: the config self-test failed ({why}) and this version is not \
-proven (tested: {})",
-            if accepted.is_empty() {
-                "none".to_string()
-            } else {
-                accepted.join(", ")
+        Err(why) => {
+            let sha = super::pin::hash_path(&native)?;
+            if proof.recorded_binary(os, arch, &version, &sha, REQUIRED) {
+                return Ok(());
             }
-        )),
+            let tested = proof.versions(os, REQUIRED);
+            Err(format!(
+                "codex {version}: the config self-test failed ({why}) and this binary is not \
+proven (tested: {})",
+                if tested.is_empty() {
+                    "none".to_string()
+                } else {
+                    tested.join(", ")
+                }
+            ))
+        }
     }
 }
 
@@ -419,21 +657,54 @@ fn probe_env(key: &str) -> Vec<(String, String)> {
     env
 }
 
-/// The probe's argv: exactly a T1 turn's flags (so every key we rely on is
-/// checked), a provider pointing at `port`, and with `canary` one key
-/// Codex cannot know.
-pub fn probe_args(port: u16, canary: bool, cwd: &Path) -> Vec<String> {
+/// The keys a canary adds, one per table the tiers rely on (rv-ws2 M8),
+/// and the key the error must name.
+pub const CANARIES: &[(&str, &str)] = &[
+    (
+        "permissions.nubi_probe.bogus_key=1",
+        "permissions.*.bogus_key",
+    ),
+    ("features.bogus_key=true", "features.bogus_key"),
+    (
+        "shell_environment_policy.bogus_key=1",
+        "shell_environment_policy.bogus_key",
+    ),
+    ("bogus_key=1", "bogus_key"),
+];
+
+/// The probe's argv: every key every tier below T3 sends (Chat's, T1's
+/// protected entries, T2's read entries, each under its own profile),
+/// T1's `default_permissions`, a provider pointing at `port`, and with
+/// `canary` one key Codex cannot know.
+pub fn probe_args(port: u16, canary: Option<&str>, cwd: &Path) -> Vec<String> {
     let ctx = TierCtx {
         workdir: cwd.to_path_buf(),
+        attachments: vec![cwd.join("attachments")],
+        run_dir: cwd.join("run"),
+        exec_read: vec![cwd.join("git")],
         ..Default::default()
     };
+    let state = cwd.join("state");
     let mut args = vec!["exec".to_string()];
-    args.extend(
-        codex_args_in(Tier::T1, &ctx, &cwd.join("state"))
-            .expect("T1 outside a Work always maps")
-            .args,
-    );
-    for c in [
+    args.extend(locked_flags());
+    let mut config: Vec<String> = Vec::new();
+    // Chat's and T2's keys first, T1's last: its `default_permissions`
+    // wins, and its profile needs no `bin` folder to exist.
+    for t in [Tier::Chat, Tier::T0, Tier::T2, Tier::T1] {
+        let home = cwd.join("codex-home");
+        for c in tier_config(
+            t,
+            &format!("{}_probe", profile_name(t)),
+            &ctx,
+            &state,
+            Some(&home),
+        ) {
+            if !config.contains(&c) {
+                config.push(c);
+            }
+        }
+    }
+    config.extend([
         // Config only: no AGENTS.md lookup, which goes through the sandbox
         // helper (probed on its own, `sandbox_ok`).
         "project_doc_max_bytes=0".to_string(),
@@ -441,13 +712,13 @@ pub fn probe_args(port: u16, canary: bool, cwd: &Path) -> Vec<String> {
         format!(
             "model_providers.nubi_probe={{name=\"nubi probe\",base_url=\"http://127.0.0.1:{port}/v1\",wire_api=\"responses\",env_key=\"NUBI_PROBE_KEY\"}}"
         ),
-    ] {
+    ]);
+    if let Some(c) = canary {
+        config.push(c.to_string());
+    }
+    for c in config {
         args.push("-c".into());
         args.push(c);
-    }
-    if canary {
-        args.push("-c".into());
-        args.push("permissions.nubi_probe.bogus_key=1".into());
     }
     args.push("nubi self-test".into());
     args
@@ -471,12 +742,12 @@ fn with_probe_dir<T>(f: impl FnOnce(&Path) -> Result<T, String>) -> Result<T, St
     r
 }
 
-/// (1): the T1 flags alone get through config loading to the model
-/// request. Otherwise one of our own keys is unknown (or login, profile,
-/// a crash): fail closed.
+/// (1): every tier's keys together get through config loading to the
+/// model request. Otherwise one of our own keys is unknown (or login,
+/// profile, a crash): fail closed.
 pub fn positive_control(bin: &Path) -> Result<(), String> {
     with_probe_dir(|dir| {
-        let pos = probe_run(bin, dir, false)?;
+        let pos = probe_run(bin, dir, None)?;
         if pos.reached_model {
             Ok(())
         } else {
@@ -488,22 +759,33 @@ pub fn positive_control(bin: &Path) -> Result<(), String> {
     })
 }
 
-/// (2): the same plus `permissions.nubi_probe.bogus_key` is refused before
-/// any request, with an error naming `bogus_key`.
+/// (2): the same plus one bogus key, for each table in [`CANARIES`], is
+/// refused before any request, exit non-zero, with Codex's strict-config
+/// error naming that key (rv-ws2 L1: not any line that mentions it).
 pub fn canary_refused(bin: &Path) -> Result<(), String> {
-    with_probe_dir(|dir| {
-        let can = probe_run(bin, dir, true)?;
-        if can.reached_model {
-            return Err("canary: a bogus key was accepted".into());
-        }
-        if can.success || !can.stderr.contains("bogus_key") {
-            return Err(format!(
-                "canary: no error naming bogus_key ({})",
-                can.stderr_line()
-            ));
-        }
-        Ok(())
-    })
+    for (key, named) in CANARIES {
+        with_probe_dir(|dir| {
+            let can = probe_run(bin, dir, Some(key))?;
+            if can.reached_model {
+                return Err(format!("canary {key}: the bogus key was accepted"));
+            }
+            if can.success || !strict_error_names(&can.stderr, named) {
+                return Err(format!(
+                    "canary {key}: no strict-config error naming {named} ({})",
+                    can.stderr_line()
+                ));
+            }
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
+
+/// Codex 0.180.0's strict-config refusal for `key`, as its own line:
+/// ``Error: unknown configuration field `<key>` for -c/--config...``.
+pub fn strict_error_names(stderr: &str, key: &str) -> bool {
+    let want = format!("Error: unknown configuration field `{key}`");
+    stderr.lines().any(|l| l.trim_start().starts_with(&want))
 }
 
 /// A pending connection on `listener` whose request headers carry
@@ -546,13 +828,18 @@ impl ProbeRun {
     }
 }
 
-fn probe_run(bin: &Path, cwd: &Path, canary: bool) -> Result<ProbeRun, String> {
+fn probe_run(bin: &Path, cwd: &Path, canary: Option<&str>) -> Result<ProbeRun, String> {
     // Only a request carrying this run's own key counts (Amazon Q #89): a
     // stray local connection to the port proves nothing.
     let key = format!("nubi-probe-{}", &super::proxy::new_nonce()[..24]);
     let listener = TcpListener::bind("127.0.0.1:0").map_err(|e| e.to_string())?;
     listener.set_nonblocking(true).map_err(|e| e.to_string())?;
     let port = listener.local_addr().map_err(|e| e.to_string())?.port();
+    // The paths the probe's profiles name exist, as in a real turn.
+    for d in ["attachments", "run/bin", "state", "codex-home"] {
+        std::fs::create_dir_all(cwd.join(d)).map_err(|e| e.to_string())?;
+    }
+    std::fs::write(cwd.join("git"), b"").map_err(|e| e.to_string())?;
     let mut cmd = Command::new(bin);
     cmd.args(probe_args(port, canary, cwd))
         .current_dir(cwd)
@@ -663,7 +950,11 @@ mod tests {
             for k in locked_config() {
                 assert!(c.contains(&k), "{t} {k}");
             }
-            assert!(c.contains(&format!("default_permissions=\"{}\"", profile_name(t))));
+            assert!(
+                c.iter()
+                    .any(|x| x.starts_with(&format!("default_permissions=\"{}_", profile_name(t)))),
+                "{t}"
+            );
             // Never: trust, extra writable roots, bypass, the old sandbox keys
             assert!(!a.iter().any(|x| x == "--trust" || x == "--add-dir"), "{t}");
             assert!(!a.iter().any(|x| x.contains("bypass")), "{t}");
@@ -678,6 +969,37 @@ mod tests {
             // nubi-agent's own state stays out of reach (X4)
             assert!(p.contains(r#""/state"="deny""#), "{t}");
             assert!(p.contains(r#""/state/runs/run-1"="deny""#), "{t}");
+            // Codex's own login too (rv-ws2 L11)
+            if let Some(h) = codex_home() {
+                assert!(
+                    p.contains(&format!("{}=\"deny\"", q(&h.to_string_lossy()))),
+                    "{t}"
+                );
+            }
+        }
+    }
+
+    /// rv-ws2 M7: the profile a turn names is new every turn, so no config
+    /// layer can hold keys under it to merge into ours; and the profile the
+    /// turn defines is the one `default_permissions` names.
+    #[test]
+    fn every_turn_names_a_fresh_profile() {
+        for t in [Tier::Chat, Tier::T0, Tier::T1, Tier::T2] {
+            let c = config(t);
+            let name = c
+                .iter()
+                .find_map(|x| x.strip_prefix("default_permissions="))
+                .unwrap()
+                .trim_matches('"')
+                .to_string();
+            assert!(name.starts_with(&format!("{}_", profile_name(t))), "{name}");
+            assert_eq!(name.len(), profile_name(t).len() + 17, "{name}");
+            assert!(
+                c.iter()
+                    .any(|x| x.starts_with(&format!("permissions.{name}={{"))),
+                "{t}"
+            );
+            assert_ne!(config(t), c, "{t}: a second turn names another profile");
         }
     }
 
@@ -717,8 +1039,22 @@ mod tests {
                 assert!(p.contains(&format!("\"*/**/{g}\"=\"deny\"")), "{t} {g}");
             }
             for n in tier::protected_names() {
-                assert!(p.contains(&format!("\"{n}\"=\"read\"")), "{t} {n}");
-                assert!(p.contains(&format!("\"*/**/{n}\"=\"deny\"")), "{t} {n}");
+                match tier::case_spellings(n, MAX_CASE_LETTERS) {
+                    Some(all) => {
+                        for v in all {
+                            assert!(p.contains(&format!("\"{v}\"=\"read\"")), "{t} {v}");
+                            assert!(p.contains(&format!("\"*/**/{v}\"=\"deny\"")), "{t} {v}");
+                        }
+                    }
+                    // rv-ws2 M6: long names in every case, by a class glob,
+                    // denied at the root too
+                    None => {
+                        let c = case_class(n);
+                        assert!(p.contains(&format!("\"{c}\"=\"deny\"")), "{t} {c}");
+                        assert!(p.contains(&format!("\"*/**/{c}\"=\"deny\"")), "{t} {c}");
+                        assert!(!p.contains(&format!("\"{n}\"=\"read\"")), "{t} {n}");
+                    }
+                }
             }
             assert!(p.contains(&format!("glob_scan_max_depth={GLOB_SCAN_MAX_DEPTH}")));
             // Codex only accepts deny on globs
@@ -808,11 +1144,12 @@ mod tests {
                 assert!(depth >= 0, "{t}");
             }
             assert_eq!((depth, in_str), (0, false), "{t}");
-            assert!(p.starts_with(&format!("permissions.{}={{filesystem={{", profile_name(t))));
+            assert!(p.starts_with(&format!("permissions.{}_", profile_name(t))));
+            assert!(p.contains("={filesystem={"), "{t}");
         }
     }
 
-    fn proof(os: &str, version: &str, upto: usize) -> ProofFile {
+    fn record(os: &str, version: &str, upto: usize) -> super::super::proof::ProofRecord {
         let results = REQUIRED[..upto]
             .iter()
             .flat_map(|(_, tests)| tests.iter())
@@ -821,93 +1158,170 @@ mod tests {
                 pass: true,
             })
             .collect();
+        super::super::proof::ProofRecord {
+            version: version.into(),
+            os: os.into(),
+            arch: "x86_64".into(),
+            binary_sha256: format!("sha-{version}"),
+            commit: "c".into(),
+            date: "d".into(),
+            results,
+        }
+    }
+
+    fn proof(os: &str, version: &str, upto: usize) -> ProofFile {
         ProofFile {
             cli: "codex".into(),
-            records: vec![super::super::proof::ProofRecord {
-                version: version.into(),
-                os: os.into(),
-                commit: "c".into(),
-                date: "d".into(),
-                results,
-            }],
+            records: vec![record(os, version, upto)],
+        }
+    }
+
+    fn probe(v: Option<&str>, sha: Option<&str>, st: Option<bool>, sb: Option<bool>) -> LocalProbe {
+        LocalProbe {
+            version: v.map(str::to_string),
+            binary_sha256: sha.map(str::to_string),
+            self_test_ok: st,
+            sandbox_ok: sb,
+            ..Default::default()
         }
     }
 
     #[test]
-    fn tiers_follow_the_proof_the_version_and_the_sandbox() {
+    fn tiers_follow_the_proof_the_binary_and_the_sandbox() {
         let p = proof("macos", PIN_VERSION, REQUIRED.len());
         let all = vec![Tier::T0, Tier::T1, Tier::T2, Tier::T3];
-        let probe = |v: Option<&str>, st: Option<bool>, sb: Option<bool>| LocalProbe {
-            version: v.map(str::to_string),
-            self_test_ok: st,
-            sandbox_ok: sb,
-            ..Default::default()
-        };
+        let sha = format!("sha-{PIN_VERSION}");
+        let t = |pr: LocalProbe| local_tiers(&p, "macos", "x86_64", &pr);
+        // rv-ws2 L4: no version known, nothing (whatever else passed)
+        assert_eq!(t(probe(None, Some(&sha), Some(true), None)), None);
+        // The recorded binary: its record's tiers, even with a failed
+        // self-test (D9)
         assert_eq!(
-            local_tiers(&p, "macos", &probe(None, None, None)),
+            t(probe(Some(PIN_VERSION), Some(&sha), None, None)),
             Some(all.clone())
         );
         assert_eq!(
-            local_tiers(&p, "macos", &probe(Some(PIN_VERSION), None, None)),
+            t(probe(Some(PIN_VERSION), Some(&sha), Some(false), None)),
             Some(all.clone())
         );
-        // A version not in the record: only with a passing self-test (D3/D9)
+        // Same version string, another binary (rv-ws2 L2): only with a
+        // passing self-test
         assert_eq!(
-            local_tiers(&p, "macos", &probe(Some("0.181.0"), None, None)),
+            t(probe(Some(PIN_VERSION), Some("other"), Some(false), None)),
+            None
+        );
+        assert_eq!(t(probe(Some(PIN_VERSION), None, None, None)), None);
+        assert_eq!(
+            t(probe(Some(PIN_VERSION), Some("other"), Some(true), None)),
+            Some(all.clone())
+        );
+        // Another arch: not the recorded binary
+        assert_eq!(
+            local_tiers(
+                &p,
+                "macos",
+                "aarch64",
+                &probe(Some(PIN_VERSION), Some(&sha), None, None)
+            ),
+            None
+        );
+        // A newer version: only with a passing self-test, with the proof
+        // below it (D3)
+        assert_eq!(t(probe(Some("0.181.0"), Some("x"), None, None)), None);
+        assert_eq!(
+            t(probe(Some("0.181.0"), Some("x"), Some(false), None)),
             None
         );
         assert_eq!(
-            local_tiers(&p, "macos", &probe(Some("0.181.0"), Some(false), None)),
-            None
-        );
-        assert_eq!(
-            local_tiers(&p, "macos", &probe(Some("0.181.0"), Some(true), None)),
+            t(probe(Some("0.181.0"), Some("x"), Some(true), None)),
             Some(all.clone())
         );
-        // The recorded version runs even when the self-test fails (D9)
-        assert_eq!(
-            local_tiers(&p, "macos", &probe(Some(PIN_VERSION), Some(false), None)),
-            Some(all.clone())
-        );
+        // An older one never gets a newer proof's tiers (rv-ws2 M2)
+        assert_eq!(t(probe(Some("0.179.0"), Some("x"), Some(true), None)), None);
         // No sandbox: Chat only
         assert_eq!(
-            local_tiers(&p, "macos", &probe(None, None, Some(false))),
+            t(probe(Some(PIN_VERSION), Some(&sha), None, Some(false))),
             Some(vec![])
         );
         // Another OS: nothing
-        assert_eq!(local_tiers(&p, "linux", &probe(None, None, None)), None);
+        assert_eq!(
+            local_tiers(
+                &p,
+                "linux",
+                "x86_64",
+                &probe(Some(PIN_VERSION), Some(&sha), None, None)
+            ),
+            None
+        );
         // T1 not proven: T0 is the cap
         let p = proof("macos", PIN_VERSION, 2);
         assert_eq!(
-            local_tiers(&p, "macos", &probe(None, None, None)),
+            local_tiers(
+                &p,
+                "macos",
+                "x86_64",
+                &probe(Some(PIN_VERSION), Some(&sha), None, None)
+            ),
             Some(vec![Tier::T0])
         );
     }
 
-    /// D7: the tiers Codex offers are exactly what the committed record
-    /// proves for this OS, and the versions it takes without a self-test
-    /// exactly the recorded ones.
+    /// rv-ws2 M2: each version's own record. A newer partial run neither
+    /// caps nor lends tiers to an older recorded version, and a failed run
+    /// is not a recorded version for D9.
+    #[test]
+    fn a_version_only_gets_what_its_own_record_proves() {
+        let mut p = proof("macos", "0.180.0", REQUIRED.len());
+        p.records.push(record("macos", "0.181.0", 1));
+        p.records.push(record("macos", "0.182.0", 0));
+        let t = |v: &str, st: Option<bool>| {
+            local_tiers(
+                &p,
+                "macos",
+                "x86_64",
+                &probe(Some(v), Some(&format!("sha-{v}")), st, None),
+            )
+        };
+        assert_eq!(
+            t("0.180.0", None),
+            Some(vec![Tier::T0, Tier::T1, Tier::T2, Tier::T3])
+        );
+        assert_eq!(t("0.181.0", None), Some(vec![]));
+        // 0.182.0's run proved nothing: not recorded, and its own failed
+        // record wins over borrowing 0.181.0's
+        assert_eq!(t("0.182.0", None), None);
+        assert_eq!(p.versions("macos", REQUIRED), ["0.180.0", "0.181.0"]);
+    }
+
+    /// D7: the committed record. Today it holds only the model-free passes
+    /// from a sandbox without a Codex login, so Chat is not proven and
+    /// Codex is offered nowhere (rv-ws2 L9: today's outcome, not the
+    /// record compared with itself). Recording a model run changes this
+    /// test in the same PR, on purpose.
     #[test]
     fn proof_record_locks_local_tiers() {
         let p = ProofFile::parse(PROOF);
         assert_eq!(p.cli, "codex");
-        let os = std::env::consts::OS;
-        assert_eq!(
-            local_tiers(&p, os, &LocalProbe::default()),
-            p.proven_tiers(os, REQUIRED)
-        );
-        use crate::harness::Harness;
-        assert_eq!(
-            crate::harness::codex::Codex.local_tiers(&LocalProbe::default()),
-            p.proven_tiers(os, REQUIRED)
-        );
-        for v in p.versions(os) {
-            let probe = LocalProbe {
-                version: Some(v),
-                ..Default::default()
-            };
-            assert_eq!(local_tiers(&p, os, &probe), p.proven_tiers(os, REQUIRED));
+        for os in ["macos", "linux", "windows"] {
+            assert!(!has_mapping(&p, os), "{os}");
+            assert!(p.versions(os, REQUIRED).is_empty(), "{os}");
+            for r in p.for_os(os) {
+                let pr = probe(
+                    Some(&r.version),
+                    Some(&r.binary_sha256),
+                    Some(true),
+                    Some(true),
+                );
+                assert_eq!(
+                    local_tiers(&p, os, &r.arch, &pr),
+                    None,
+                    "{os} {}",
+                    r.version
+                );
+            }
         }
+        use crate::harness::Harness;
+        assert!(!crate::harness::codex::Codex.has_local_mapping());
         // Every test named in the record is one the suite has
         let known: Vec<&str> = REQUIRED
             .iter()
@@ -917,6 +1331,125 @@ mod tests {
             for t in &r.results {
                 assert!(known.contains(&t.test.as_str()), "{}", t.test);
             }
+        }
+    }
+
+    #[test]
+    fn a_protected_name_below_the_scan_depth_caps_linux_at_t0() {
+        let d = std::env::temp_dir().join(format!(
+            "nubi-codex-deep-{}",
+            &crate::local::proxy::new_nonce()[..12]
+        ));
+        let mut deep = d.clone();
+        for i in 0..GLOB_SCAN_MAX_DEPTH {
+            deep.push(format!("d{i}"));
+        }
+        std::fs::create_dir_all(&deep).unwrap();
+        // depth 8 (inside 7 folders): still covered by the snapshot
+        let mut at8 = d.clone();
+        for i in 0..GLOB_SCAN_MAX_DEPTH - 1 {
+            at8.push(format!("d{i}"));
+        }
+        std::fs::create_dir_all(at8.join(".git")).unwrap();
+        assert!(!deep_protected(&d, GLOB_SCAN_MAX_DEPTH));
+        assert_eq!(cap_tier(Tier::T1, &d, "macos"), Tier::T1);
+        // depth 9: not
+        std::fs::create_dir_all(deep.join(".Claude")).unwrap();
+        assert!(deep_protected(&d, GLOB_SCAN_MAX_DEPTH));
+        assert_eq!(cap_tier(Tier::T1, &d, "linux"), Tier::T0);
+        assert_eq!(cap_tier(Tier::T2, &d, "linux"), Tier::T0);
+        assert_eq!(cap_tier(Tier::T0, &d, "linux"), Tier::T0);
+        assert_eq!(cap_tier(Tier::T3, &d, "linux"), Tier::T3);
+        // macOS: Seatbelt matches at run time, no snapshot
+        assert_eq!(cap_tier(Tier::T1, &d, "macos"), Tier::T1);
+        // An unreadable root counts as yes
+        assert!(deep_protected(&d.join("missing"), GLOB_SCAN_MAX_DEPTH));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn case_folding_is_probed_and_the_probe_cleans_up() {
+        let d = std::env::temp_dir().join(format!(
+            "nubi-codex-case-{}",
+            &crate::local::proxy::new_nonce()[..12]
+        ));
+        std::fs::create_dir_all(&d).unwrap();
+        let folds = case_insensitive(&d);
+        assert!(folds.is_some());
+        assert_eq!(
+            std::fs::read_dir(&d).unwrap().count(),
+            0,
+            "probe file removed"
+        );
+        if folds == Some(false) {
+            assert_eq!(cap_tier(Tier::T1, &d, "linux"), Tier::T1);
+        } else {
+            assert_eq!(cap_tier(Tier::T1, &d, "linux"), Tier::T0);
+        }
+        // A folder the probe can't write in: T0
+        assert_eq!(case_insensitive(&d.join("missing")), None);
+        assert_eq!(cap_tier(Tier::T1, &d.join("missing"), "linux"), Tier::T0);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn case_class_covers_every_spelling() {
+        assert_eq!(case_class(".mcp.json"), ".[mM][cC][pP].[jJ][sS][oO][nN]");
+        assert_eq!(case_class("a-1"), "[aA]-1");
+    }
+
+    #[test]
+    fn strict_errors_match_codex_s_own_line_only() {
+        let real = "WARNING: x\nError: unknown configuration field `features.bogus_key` for -c/--config. Use a dedicated flag or set the key in config.toml.\n";
+        assert!(strict_error_names(real, "features.bogus_key"));
+        assert!(!strict_error_names(real, "bogus_key"));
+        // An echo of the override, a warning or a timeout naming it: no
+        assert!(!strict_error_names(
+            "WARNING: features.bogus_key ignored",
+            "features.bogus_key"
+        ));
+        assert!(!strict_error_names(
+            "running with -c features.bogus_key=true",
+            "features.bogus_key"
+        ));
+        assert!(!strict_error_names(
+            "Error: timed out (features.bogus_key)",
+            "features.bogus_key"
+        ));
+    }
+
+    #[test]
+    fn the_probe_checks_every_tier_s_keys_and_every_canary_table() {
+        let a = probe_args(1, None, Path::new("/p"));
+        let c: Vec<&String> = a
+            .windows(2)
+            .filter(|w| w[0] == "-c")
+            .map(|w| &w[1])
+            .collect();
+        for k in chat_config().iter().chain(locked_config().iter()) {
+            assert!(c.contains(&k), "{k}");
+        }
+        for t in [Tier::Chat, Tier::T0, Tier::T1, Tier::T2] {
+            assert!(
+                c.iter()
+                    .any(|x| x.starts_with(&format!("permissions.{}_probe=", profile_name(t)))),
+                "{t}"
+            );
+        }
+        // T1's profile is the one in force
+        let last_default = c
+            .iter()
+            .rev()
+            .find(|x| x.starts_with("default_permissions="))
+            .unwrap();
+        assert_eq!(
+            last_default.as_str(),
+            "default_permissions=\"nubi_t1_probe\""
+        );
+        assert!(!a.iter().any(|x| x.contains("bogus_key")));
+        for (key, _) in CANARIES {
+            let a = probe_args(1, Some(key), Path::new("/p"));
+            assert!(a.contains(&key.to_string()), "{key}");
         }
     }
 
@@ -958,16 +1491,19 @@ mod tests {
             let body = format!(
                 r#"#!/bin/bash
 if [ "$1" = "--version" ]; then echo "codex-cli 0.199.0"; exit 0; fi
-canary=0; port=""
+canary=0; port=""; field=""
 for a in "$@"; do
-  case "$a" in *bogus_key*) canary=1;; esac
+  case "$a" in *bogus_key*) canary=1; field="${{a%%=*}}";; esac
   case "$a" in *base_url=*) port=$(echo "$a" | sed -E 's/.*127\.0\.0\.1:([0-9]+).*/\1/');; esac
 done
+case "$field" in permissions.*) field="permissions.*.bogus_key";; esac
 if [ $canary = 1 ]; then mode="{canary}"; else mode="{positive}"; fi
 case "$mode" in
   connect) exec 3<>/dev/tcp/127.0.0.1/$port; printf 'POST /v1/responses HTTP/1.1\r\nAuthorization: Bearer %s\r\n\r\n' "$NUBI_PROBE_KEY" >&3; sleep 30;;
   stray) exec 3<>/dev/tcp/127.0.0.1/$port; printf 'GET / HTTP/1.1\r\n\r\n' >&3; sleep 30;;
-  refuse) echo "Error: unknown configuration field \`permissions.*.bogus_key\` for -c/--config." >&2; exit 1;;
+  refuse) echo "Error: unknown configuration field \`$field\` for -c/--config." >&2; exit 1;;
+  refuse_perms_only) case "$field" in permissions.*) echo "Error: unknown configuration field \`$field\` for -c/--config." >&2; exit 1;; *) echo "WARNING: unknown key $field ignored" >&2; exec 3<>/dev/tcp/127.0.0.1/$port; printf 'POST /v1/responses HTTP/1.1\r\nAuthorization: Bearer %s\r\n\r\n' "$NUBI_PROBE_KEY" >&3; sleep 30;; esac;;
+  echo_only) echo "WARNING: $field" >&2; exit 1;;
   other) echo "Error: something else broke" >&2; exit 1;;
   ok) exit 0;;
 esac
@@ -978,34 +1514,101 @@ esac
             p
         }
 
+        fn none() -> ProofFile {
+            ProofFile::default()
+        }
+
         #[test]
         fn self_test_passes_only_with_both_controls() {
             let d = tmp();
-            assert_eq!(self_test(&fake(&d, "connect", "refuse"), &[]), Ok(()));
+            let st = |positive: &str, canary: &str| {
+                self_test(&fake(&d, positive, canary), &none(), "linux", "x86_64")
+            };
+            assert_eq!(st("connect", "refuse"), Ok(()));
             // positive control fails: our own flags did not get through
-            let e = self_test(&fake(&d, "other", "refuse"), &[]).unwrap_err();
+            let e = st("other", "refuse").unwrap_err();
             assert!(e.contains("positive control"), "{e}");
             // a connection without the run's key is not the model request
-            let e = self_test(&fake(&d, "stray", "refuse"), &[]).unwrap_err();
+            let e = st("stray", "refuse").unwrap_err();
             assert!(e.contains("positive control"), "{e}");
             // the canary is not refused at all
-            let e = self_test(&fake(&d, "connect", "connect"), &[]).unwrap_err();
+            let e = st("connect", "connect").unwrap_err();
             assert!(e.contains("bogus key was accepted"), "{e}");
-            let e = self_test(&fake(&d, "connect", "ok"), &[]).unwrap_err();
+            let e = st("connect", "ok").unwrap_err();
             assert!(e.contains("canary"), "{e}");
             // refused, but for another reason than the canary key
-            let e = self_test(&fake(&d, "connect", "other"), &[]).unwrap_err();
-            assert!(e.contains("bogus_key"), "{e}");
+            let e = st("connect", "other").unwrap_err();
+            assert!(e.contains("no strict-config error"), "{e}");
+            // rv-ws2 L1: a line merely naming the key is not the refusal
+            let e = st("connect", "echo_only").unwrap_err();
+            assert!(e.contains("no strict-config error"), "{e}");
+            // rv-ws2 M8: strict for permissions.* only is not enough
+            let e = st("connect", "refuse_perms_only").unwrap_err();
+            assert!(e.contains("features.bogus_key"), "{e}");
             let _ = std::fs::remove_dir_all(&d);
         }
 
         #[test]
-        fn a_failed_self_test_still_runs_a_recorded_version() {
+        fn a_failed_self_test_still_runs_a_recorded_binary_only() {
             let d = tmp();
             let bad = fake(&d, "other", "refuse");
-            assert_eq!(self_test(&bad, &["0.199.0".to_string()]), Ok(()));
-            let e = self_test(&bad, &["0.180.0".to_string()]).unwrap_err();
-            assert!(e.contains("not proven (tested: 0.180.0)"), "{e}");
+            let sha = crate::local::pin::hash_path(&bad).unwrap();
+            let mut rec = record("linux", "0.199.0", 1);
+            rec.binary_sha256 = sha.clone();
+            let p = ProofFile {
+                cli: "codex".into(),
+                records: vec![rec.clone()],
+            };
+            assert_eq!(self_test(&bad, &p, "linux", "x86_64"), Ok(()));
+            // the same version string, another file (rv-ws2 L2)
+            let mut other = rec.clone();
+            other.binary_sha256 = "not-this-binary".into();
+            let p2 = ProofFile {
+                cli: "codex".into(),
+                records: vec![other],
+            };
+            let e = self_test(&bad, &p2, "linux", "x86_64").unwrap_err();
+            assert!(e.contains("not proven (tested: 0.199.0)"), "{e}");
+            // a recorded version whose run did not prove Chat
+            let mut failed = rec;
+            failed.results.clear();
+            let p3 = ProofFile {
+                cli: "codex".into(),
+                records: vec![failed],
+            };
+            let e = self_test(&bad, &p3, "linux", "x86_64").unwrap_err();
+            assert!(e.contains("tested: none"), "{e}");
+            let _ = std::fs::remove_dir_all(&d);
+        }
+
+        #[test]
+        fn a_turn_spawns_the_native_binary_behind_the_shim() {
+            let d = tmp();
+            let pkg = d.join("lib/node_modules/@openai/codex");
+            std::fs::create_dir_all(pkg.join("bin")).unwrap();
+            std::fs::write(pkg.join("package.json"), "{}").unwrap();
+            let shim = pkg.join("bin/codex.js");
+            std::fs::write(&shim, "#!/usr/bin/env node\n").unwrap();
+            let native = d.join(
+                "lib/node_modules/@openai/codex-linux-x64/vendor/x86_64-unknown-linux-musl/bin/codex",
+            );
+            std::fs::create_dir_all(native.parent().unwrap()).unwrap();
+            std::fs::write(&native, b"\x7fELF").unwrap();
+            let link = d.join("codex");
+            std::os::unix::fs::symlink(&shim, &link).unwrap();
+            if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+                let program = native_binary(&link);
+                assert_eq!(program, std::fs::canonicalize(&native).unwrap());
+                // the same file the pin lists second
+                assert_eq!(executed_binaries(&link).unwrap()[1], program);
+            }
+            // a plain native install spawns itself
+            let plain = d.join("plain-codex");
+            std::fs::write(&plain, b"\x7fELF").unwrap();
+            assert_eq!(
+                native_binary(&plain),
+                std::fs::canonicalize(&plain).unwrap()
+            );
             let _ = std::fs::remove_dir_all(&d);
         }
 

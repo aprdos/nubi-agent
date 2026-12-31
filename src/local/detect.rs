@@ -31,11 +31,17 @@ pub struct HarnessReport {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
     pub tiers: Vec<Tier>,
+    /// Whether this install is offered as a local agent at all (rv-ws2
+    /// L5). `tiers: []` with `offered: true` is Chat only; `offered: false`
+    /// is not offered (version, binary or self-test not proven).
+    pub offered: bool,
     /// The CLI's OS sandbox works on this computer (Codex); null when the
     /// CLI has none or it was not checked.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sandbox_ok: Option<bool>,
-    /// The CLI's model-free self-test (D3/N2) passed; null when not run.
+    /// The CLI's model-free config self-test (D3/N2) itself passed; null
+    /// when not run. A recorded binary may still be offered when it fails
+    /// (D9): `offered` says so, not this.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub self_test_ok: Option<bool>,
     /// G1: `subscription` (only the owner may trigger it) or `api_key`,
@@ -219,9 +225,7 @@ async fn probe(kind: HarnessKind, path_env: &str, home: Option<&Path>) -> Harnes
     let harness = kind.harness();
     // K-MULTIHARNESS: a CLI is offered only with a proven tier mapping, and
     // (other than Claude Code) only with the rollout flag on.
-    let mapped = harness
-        .local_tiers(&super::tier::LocalProbe::default())
-        .is_some();
+    let mapped = harness.has_local_mapping();
     let selectable =
         mapped && (kind == HarnessKind::Claude || super::config::multi_harness_enabled());
     let mut r = HarnessReport {
@@ -235,6 +239,7 @@ async fn probe(kind: HarnessKind, path_env: &str, home: Option<&Path>) -> Harnes
         login_check: None,
         error: None,
         tiers: Vec::new(),
+        offered: false,
         sandbox_ok: None,
         self_test_ok: None,
         auth_mode: harness.auth_mode(&crate::harness::child_env(harness.as_ref(), &[])),
@@ -282,33 +287,35 @@ async fn probe(kind: HarnessKind, path_env: &str, home: Option<&Path>) -> Harnes
         }
     }
     if selectable {
-        if let Some(argv) = harness.sandbox_probe() {
-            r.sandbox_ok = Some(
-                run_probe(&path, argv, path_env)
-                    .await
-                    .is_ok_and(|(ok, out)| ok && out.contains("nubi-sandbox-ok")),
-            );
-        }
-        if kind != HarnessKind::Claude {
-            // The model-free self-test (D3/N2); Claude Code's version gate
-            // stays as it was until WS-1b.
+        let probe = if kind == HarnessKind::Claude {
+            // Claude Code's version gate stays as it was until WS-1b.
+            super::tier::LocalProbe {
+                version: r.version.clone(),
+                logged_in: r.logged_in,
+                ..Default::default()
+            }
+        } else {
+            // Version, native binary, sandbox and the config self-test
+            // alone (D3/N2), as the service probes them at start.
             let bin = path.clone();
-            r.self_test_ok = tokio::task::spawn_blocking(move || {
-                kind.harness()
-                    .self_test(&bin, &super::tier::TierCtx::default())
-                    .is_ok()
+            let mut p = tokio::task::spawn_blocking(move || {
+                let h = kind.harness();
+                let mut p = h.local_probe(&bin);
+                if p.self_test_ok.is_none() {
+                    p.self_test_ok = Some(h.config_self_test(&bin).is_ok());
+                }
+                p
             })
             .await
-            .ok();
-        }
-        let probe = super::tier::LocalProbe {
-            version: r.version.clone(),
-            logged_in: r.logged_in,
-            sandbox_ok: r.sandbox_ok,
-            self_test_ok: r.self_test_ok,
-            ..Default::default()
+            .unwrap_or_default();
+            p.logged_in = r.logged_in;
+            r.sandbox_ok = p.sandbox_ok;
+            r.self_test_ok = p.self_test_ok;
+            p
         };
-        r.tiers = harness.local_tiers(&probe).unwrap_or_default();
+        let tiers = harness.local_tiers(&probe);
+        r.offered = tiers.is_some();
+        r.tiers = tiers.unwrap_or_default();
     }
     r.path = Some(path);
     r

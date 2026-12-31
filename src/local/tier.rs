@@ -463,6 +463,9 @@ pub struct LocalProbe {
     pub self_test_ok: Option<bool>,
     /// Owner config the CLI would load that widens permissions (agy D4).
     pub owner_config_flags: Vec<String>,
+    /// sha256 of the native binary that runs (Codex): D9 accepts a
+    /// recorded binary, not a `--version` string (rv-ws2 L2).
+    pub binary_sha256: Option<String>,
 }
 
 /// Everything a harness needs to render one turn's tier. The nonce never

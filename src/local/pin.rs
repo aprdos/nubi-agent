@@ -225,9 +225,29 @@ pub struct PinCache(Mutex<HashMap<PathBuf, Stamp>>);
 impl PinCache {
     /// Ok when `current` (this turn's [`executed_binaries`]) is exactly the
     /// pinned list and every file still has its pinned sha256, with
-    /// whether any had to be hashed again (then the CLI's self-test runs
-    /// too). Err says what changed; the turn is refused.
+    /// whether any had to be hashed again. Err says what changed; the turn
+    /// is refused. No self-test: [`Self::check`] is what a turn uses.
     pub fn verify(&self, pins: &[PinnedBin], current: &[PathBuf]) -> Result<bool, String> {
+        let mut rehashed = false;
+        self.check(pins, current, || {
+            rehashed = true;
+            Ok(())
+        })?;
+        Ok(rehashed)
+    }
+
+    /// [`Self::verify`], and when any file had to be hashed again, the
+    /// CLI's `self_test` too. The new stamps are kept only once the
+    /// self-test passed, all under one lock (durian rv-ws2 M1): a failed
+    /// self-test is never skipped by the next turn, and a turn that comes
+    /// in while it runs waits for its outcome instead of running on the
+    /// stamps it would leave.
+    pub fn check(
+        &self,
+        pins: &[PinnedBin],
+        current: &[PathBuf],
+        self_test: impl FnOnce() -> Result<(), String>,
+    ) -> Result<(), String> {
         let pinned: Vec<&Path> = pins.iter().map(|p| p.realpath.as_path()).collect();
         let now: Vec<&Path> = current.iter().map(PathBuf::as_path).collect();
         if pinned != now {
@@ -238,6 +258,7 @@ impl PinCache {
             ));
         }
         let mut cache = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let mut fresh: Vec<(PathBuf, Stamp)> = Vec::new();
         let mut rehashed = false;
         for pin in pins {
             // Off unix there is no ctime, and mtime can be set back
@@ -260,10 +281,14 @@ impl PinCache {
             // the same timestamp tick, size unchanged: not trusted by its
             // stamp until it is older than that (git's "racy clean").
             if let Some(st) = st.filter(|s| !s.racy()) {
-                cache.insert(pin.realpath.clone(), st);
+                fresh.push((pin.realpath.clone(), st));
             }
         }
-        Ok(rehashed)
+        if rehashed {
+            self_test()?;
+        }
+        cache.extend(fresh);
+        Ok(())
     }
 }
 
@@ -390,5 +415,34 @@ mod tests {
             "then the stamp is enough"
         );
         assert!(cache.0.lock().unwrap().contains_key(&paths[0]));
+    }
+
+    /// durian rv-ws2 M1: a self-test that failed leaves no stamps, so the
+    /// next turn hashes and runs the self-test again instead of passing on
+    /// stamps stored before the self-test ran.
+    #[test]
+    fn a_failed_self_test_is_never_skipped_by_the_next_turn() {
+        let d = tmp();
+        let bin = d.join("codex");
+        exe(&bin, b"\x7fELF same");
+        let paths = executed_binaries(&bin, &[]).unwrap();
+        let pins = pin(&paths).unwrap();
+        std::thread::sleep(RACY + std::time::Duration::from_millis(100));
+        let cache = PinCache::default();
+        let mut runs = 0;
+        for _ in 0..3 {
+            let r = cache.check(&pins, &paths, || {
+                runs += 1;
+                Err("self-test failed".into())
+            });
+            assert_eq!(r, Err("self-test failed".to_string()));
+        }
+        assert_eq!(runs, 3, "every turn runs the self-test again");
+        assert!(cache.0.lock().unwrap().is_empty(), "no stamp kept");
+        // Once it passes, the stamp is kept and the next turn skips it
+        cache.check(&pins, &paths, || Ok(())).unwrap();
+        cache
+            .check(&pins, &paths, || panic!("stamped: no self-test"))
+            .unwrap();
     }
 }

@@ -136,7 +136,7 @@ pub struct LocalAgent {
     /// (Claude Code, whose version gate is checked at setup, unchanged
     /// until WS-1b).
     supported: Option<Vec<Tier>>,
-    pin_cache: super::pin::PinCache,
+    pin_cache: std::sync::Arc<super::pin::PinCache>,
 }
 
 /// The laptop's limits for one turn.
@@ -182,12 +182,9 @@ impl LocalAgent {
     ) -> Self {
         sweep_runs(&runs_dir);
         let harness = super::config::harness_kind(&cfg.harness).unwrap_or(HarnessKind::Claude);
-        let supported = (harness != HarnessKind::Claude).then(|| {
-            harness
-                .harness()
-                .local_tiers(&tier::LocalProbe::default())
-                .unwrap_or_default()
-        });
+        // Until `service run` sets what the install proved
+        // ([`Self::with_supported`]), another CLI gets the Chat floor only.
+        let supported = (harness != HarnessKind::Claude).then(Vec::new);
         Self {
             harness,
             supported,
@@ -222,36 +219,17 @@ impl LocalAgent {
     /// D5/N1: the files the CLI runs now are the pinned ones. No pin:
     /// fine for Claude Code (installs from before the pin), refused for
     /// any other CLI. A rehash (size, mtime or ctime moved) also runs the
-    /// CLI's self-test.
-    fn check_pin(&self, limits: &Limits) -> Result<(), String> {
-        let cfg = &limits.cfg;
-        if super::config::harness_kind(&cfg.harness) != Some(self.harness) {
-            return Err(format!("unknown or changed harness {:?}", cfg.harness));
-        }
-        let h = self.harness.harness();
-        // A pin from a file that failed its hash check proves nothing
-        // (durian rv-ws1 L3): another CLI does not run at all; Claude Code
-        // runs as before a pin existed (at Chat, by name).
-        if !limits.integrity_ok {
-            if self.harness == HarnessKind::Claude {
-                return Ok(());
-            }
-            return Err(format!(
-                "{}: service.json failed its hash check, the pin cannot be trusted",
-                h.binary()
-            ));
-        }
-        let Some(pins) = &cfg.harness_pin else {
-            if self.harness == HarnessKind::Claude {
-                return Ok(());
-            }
-            return Err(format!("{} has no pinned binary", h.binary()));
-        };
-        let now = h.executed_binaries(&cfg.harness_path)?;
-        if self.pin_cache.verify(pins, &now)? {
-            h.self_test(&cfg.harness_path, &tier::TierCtx::default())?;
-        }
-        Ok(())
+    /// CLI's self-test, and the new stamps are kept only once it passed
+    /// (durian rv-ws2 M1). Runs on a blocking thread: a self-test can take
+    /// tens of seconds (rv-ws2 L12).
+    async fn check_pin(&self, limits: &Limits) -> Result<(), String> {
+        let cfg = limits.cfg.clone();
+        let integrity_ok = limits.integrity_ok;
+        let kind = self.harness;
+        let cache = self.pin_cache.clone();
+        tokio::task::spawn_blocking(move || check_pin(kind, &cfg, integrity_ok, &cache))
+            .await
+            .map_err(|e| format!("pin check: {e}"))?
     }
 
     pub fn max_tier(&self) -> Tier {
@@ -460,6 +438,41 @@ async fn kerja_scope_at(
     }
 }
 
+/// [`LocalAgent::check_pin`]'s work, off the async runtime.
+fn check_pin(
+    kind: HarnessKind,
+    cfg: &ServiceConfig,
+    integrity_ok: bool,
+    cache: &super::pin::PinCache,
+) -> Result<(), String> {
+    if super::config::harness_kind(&cfg.harness) != Some(kind) {
+        return Err(format!("unknown or changed harness {:?}", cfg.harness));
+    }
+    let h = kind.harness();
+    // A pin from a file that failed its hash check proves nothing
+    // (durian rv-ws1 L3): another CLI does not run at all; Claude Code
+    // runs as before a pin existed (at Chat, by name).
+    if !integrity_ok {
+        if kind == HarnessKind::Claude {
+            return Ok(());
+        }
+        return Err(format!(
+            "{}: service.json failed its hash check, the pin cannot be trusted",
+            h.binary()
+        ));
+    }
+    let Some(pins) = &cfg.harness_pin else {
+        if kind == HarnessKind::Claude {
+            return Ok(());
+        }
+        return Err(format!("{} has no pinned binary", h.binary()));
+    };
+    let now = h.executed_binaries(&cfg.harness_path)?;
+    cache.check(pins, &now, || {
+        h.self_test(&cfg.harness_path, &tier::TierCtx::default())
+    })
+}
+
 impl LocalAgent {
     /// Work out the turn's tier and write its nonce config.
     /// `base_config` is the harness's shared MCP config (proxy URL, no token).
@@ -472,7 +485,7 @@ impl LocalAgent {
         mandate: Option<&str>,
     ) -> anyhow::Result<TurnGrant> {
         let limits = self.limits().await;
-        if let Err(why) = self.check_pin(&limits) {
+        if let Err(why) = self.check_pin(&limits).await {
             eprintln!("[nubi-agent] {room}: not run, {why}");
             return Err(TurnRefused(PIN_CHANGED_NOTE.into()).into());
         }
@@ -584,6 +597,14 @@ impl LocalAgent {
             Some(p) => p,
             None => self.chat_dir(&dir)?,
         };
+        // What only this folder, now, can tell (rv-ws2 M5/M6: Codex on
+        // Linux, a protected name below the glob scan depth or a
+        // case-insensitive volume).
+        let capped = self.harness.harness().cap_tier(tier, &workdir);
+        if capped < tier {
+            eprintln!("[nubi-agent] {room}: the CLI can't hold {tier} in this folder: running at {capped}");
+            tier = capped;
+        }
         let repo = tier::git_repo_root(&workdir).map(Path::to_path_buf);
 
         let grant = self.proxy.grant(Grant {
@@ -735,7 +756,9 @@ impl LocalAgent {
                 add_dirs: self.attachments_dir.iter().cloned().collect(),
                 plugin_dir: self.plugin_dir.clone(),
                 require_api_key: kerja.is_some(),
-                program: limits.integrity_ok.then(|| limits.cfg.harness_path.clone()),
+                program: limits
+                    .integrity_ok
+                    .then(|| harness.local_program(&limits.cfg.harness_path)),
             },
             owner_private,
             recheck,
