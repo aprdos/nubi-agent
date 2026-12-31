@@ -346,9 +346,14 @@ fn kerja_names_only(
     args: &serde_json::Map<String, Value>,
     scope: &super::intake::KerjaScope,
 ) -> Result<(), String> {
+    // durian #85 round 3 R2: names as nubi-mcp reads them (trimmed, no
+    // leading @, lowercase), on both sides
+    let norm = |s: &str| s.trim().trim_start_matches('@').to_ascii_lowercase();
+    let owner = norm(&scope.owner);
+    let asker = scope.requested_by.as_deref().map(norm);
     let allowed = |who: &str| {
-        let who = who.trim_start_matches('@');
-        who == scope.owner || scope.requested_by.as_deref() == Some(who)
+        let who = norm(who);
+        who == owner || asker.as_deref() == Some(who.as_str())
     };
     for key in ["mentions", "cc"] {
         match args.get(key) {
@@ -690,8 +695,14 @@ mod tests {
             json!({"room_id": WORK, "text": "@bob done, @alice fyi; mail x@y.com", "cc": ["alice"]})
         )
         .is_ok());
+        // round 3 R2: names compare as nubi-mcp reads them
+        assert!(ok(
+            "nubi_send",
+            json!({"room_id": WORK, "text": "@Alice done", "mentions": [" Bob "], "cc": ["@ALICE"]})
+        )
+        .is_ok());
         for args in [
-            json!({"room_id": WORK, "text": "done", "mentions": ["carol"]}),
+            json!({"room_id": WORK, "text": "done", "mentions": ["Carol"]}),
             json!({"room_id": WORK, "text": "done", "cc": ["@carol"]}),
             json!({"room_id": WORK, "text": "done @carol"}),
             json!({"room_id": WORK, "text": "done @here"}),

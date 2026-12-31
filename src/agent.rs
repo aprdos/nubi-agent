@@ -2189,9 +2189,14 @@ impl Shared {
                     "[nubi-agent] {room_id}: request from {sender} refused ({status} {})",
                     code.as_deref().unwrap_or("-")
                 );
+                // durian #85 round 3 R1: a replay or retry of a message
+                // whose Work is closed (the owner skipped it). The Work
+                // exists and the asker was already answered: say nothing
+                if code.as_deref() == Some("intake_work_closed") {
+                    Filed::Done(None)
                 // A server error may have made the Work: asked again, the
                 // engine answers with the same one
-                if status < 500 || last {
+                } else if status < 500 || last {
                     Filed::Done(Some(intake::refusal_note(status, code.as_deref())))
                 } else {
                     Filed::Retry
@@ -5693,6 +5698,31 @@ mod tests {
         let texts = posted_texts(&engine);
         assert_eq!(texts.len(), 1, "{texts:?}");
         assert!(texts[0].contains("waiting for review"));
+    }
+
+    /// durian #85 round 3 R1: a replay of a message whose Work was closed
+    /// (409 intake_work_closed) posts nothing, not the "couldn't" line.
+    #[tokio::test]
+    async fn a_request_whose_work_is_closed_stays_silent() {
+        let mut state = intake_engine_state(true);
+        let closed = serde_json::json!({"error": {"code": "intake_work_closed", "message": "x"}});
+        state.create_failures = vec![(409, closed)];
+        let engine = MockEngine::start(state).await;
+        let (agent, fake) = agent(&engine, intake_config()).await;
+        agent
+            .shared
+            .ingest(&sse_request("general", 1, "bob", now_ms(), true))
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(engine.state().created_works.len(), 1);
+        assert_eq!(fake.runs.load(Ordering::SeqCst), 0);
+        assert!(
+            posted_texts(&engine).is_empty(),
+            "{:?}",
+            posted_texts(&engine)
+        );
+        assert!(committable(&agent, "general") >= 1, "the offset moves on");
     }
 
     /// durian #85 L1: intake went off between the settings read and the
