@@ -87,32 +87,75 @@ impl ProofFile {
         self.records.iter().filter(move |r| r.os == os)
     }
 
-    /// The newest record of `version` on `os`: the only one that speaks for
-    /// it (durian rv-ws2 M2). Older runs of the same version are history.
-    pub fn record(&self, os: &str, version: &str) -> Option<&ProofRecord> {
+    /// The records of `version` made on `os`/`arch`, oldest first. A record
+    /// with no arch (from before it was kept) matches no machine (rv-ws2
+    /// round 2 L7: an x86_64 run never speaks for arm64).
+    fn runs<'a>(
+        &'a self,
+        os: &'a str,
+        arch: &'a str,
+        version: &'a str,
+    ) -> impl DoubleEndedIterator<Item = &'a ProofRecord> + 'a {
         self.records
             .iter()
-            .rfind(|r| r.os == os && r.version == version)
+            .filter(move |r| r.os == os && r.arch == arch && r.version == version)
     }
 
-    /// The tiers `version` proved on `os`, from its own newest record. A
+    /// Whether `version` has any record on `os`/`arch`, passed or failed.
+    pub fn has_record(&self, os: &str, arch: &str, version: &str) -> bool {
+        self.runs(os, arch, version).next().is_some()
+    }
+
+    /// The record that speaks for `version` on `os`/`arch` (durian rv-ws2
+    /// M2, round 2 L7): its newest complete run (a result for every test in
+    /// `required`), so a later partial re-run never shadows a full one; with
+    /// no complete run, its newest run.
+    pub fn record(
+        &self,
+        os: &str,
+        arch: &str,
+        version: &str,
+        required: Required<'_>,
+    ) -> Option<&ProofRecord> {
+        let complete = |r: &&ProofRecord| {
+            required
+                .iter()
+                .flat_map(|(_, tests)| tests.iter())
+                .all(|t| r.results.iter().any(|x| x.test == *t))
+        };
+        let mut runs: Vec<&ProofRecord> = self
+            .records
+            .iter()
+            .filter(|r| r.os == os && r.arch == arch && r.version == version)
+            .collect();
+        runs.reverse();
+        runs.iter()
+            .copied()
+            .find(complete)
+            .or(runs.first().copied())
+    }
+
+    /// The tiers `version` proved on `os`/`arch`, from its own record. A
     /// version without a record, or whose record does not prove Chat, gets
     /// None: never the tiers another version proved.
     pub fn proven_tiers(
         &self,
         os: &str,
+        arch: &str,
         version: &str,
         required: Required<'_>,
     ) -> Option<Vec<Tier>> {
-        self.record(os, version)?.tiers(required)
+        self.record(os, arch, version, required)?.tiers(required)
     }
 
-    /// D9: the versions whose own newest record on `os` proves at least
-    /// Chat. A run that failed is not a recorded version.
-    pub fn versions(&self, os: &str, required: Required<'_>) -> Vec<String> {
+    /// D9: the versions whose own record on `os`/`arch` proves at least
+    /// Chat. A run that failed is not a proven version.
+    pub fn versions(&self, os: &str, arch: &str, required: Required<'_>) -> Vec<String> {
         let mut out: Vec<String> = Vec::new();
-        for r in self.for_os(os) {
-            if !out.contains(&r.version) && self.proven_tiers(os, &r.version, required).is_some() {
+        for r in self.for_os(os).filter(|r| r.arch == arch) {
+            if !out.contains(&r.version)
+                && self.proven_tiers(os, arch, &r.version, required).is_some()
+            {
                 out.push(r.version.clone());
             }
         }
@@ -120,8 +163,8 @@ impl ProofFile {
     }
 
     /// D9 (rv-ws2 L2): `version` on `os`/`arch` with native binary `sha`
-    /// is exactly a recorded one, by its own newest record, which proves
-    /// Chat and names that binary.
+    /// is exactly a recorded one, by its own record, which proves Chat and
+    /// names that binary.
     pub fn recorded_binary(
         &self,
         os: &str,
@@ -130,37 +173,45 @@ impl ProofFile {
         sha: &str,
         required: Required<'_>,
     ) -> bool {
-        self.record(os, version).is_some_and(|r| {
-            !r.binary_sha256.is_empty()
-                && r.binary_sha256 == sha
-                && r.arch == arch
-                && r.tiers(required).is_some()
+        self.record(os, arch, version, required).is_some_and(|r| {
+            !r.binary_sha256.is_empty() && r.binary_sha256 == sha && r.tiers(required).is_some()
         })
     }
 
-    /// Whether any version has a record on `os` that proves Chat: this
-    /// build has a mapping for the CLI there at all.
+    /// Whether any version has a record on `os` (any arch) that proves
+    /// Chat: this build has a mapping for the CLI there at all.
     pub fn any_proven(&self, os: &str, required: Required<'_>) -> bool {
-        !self.versions(os, required).is_empty()
+        self.for_os(os).any(|r| {
+            self.proven_tiers(os, &r.arch, &r.version, required)
+                .is_some()
+        })
     }
 
-    /// D3: for a version above every proof whose fail-closed self-test
-    /// passed, the tiers of the newest proven version below it. A version
-    /// older than every proof, or one that does not parse, gets None.
+    /// D3 (rv-ws2 round 2 N1): for a version with **no record of its own**
+    /// whose fail-closed self-test passed, the tiers of the newest
+    /// *recorded* version below it, whatever that record's outcome: a
+    /// version that failed stops inheritance (a regression between two
+    /// versions is never skipped). A version with any record of its own
+    /// gets only that record, never this. Below every record, or a version
+    /// that does not parse: None.
     pub fn tiers_below(
         &self,
         os: &str,
+        arch: &str,
         version: &str,
         required: Required<'_>,
     ) -> Option<Vec<Tier>> {
+        if self.has_record(os, arch, version) {
+            return None;
+        }
         let v = parse_semver(version)?;
         let best = self
-            .versions(os, required)
-            .into_iter()
-            .filter_map(|r| parse_semver(&r).map(|p| (p, r)))
+            .for_os(os)
+            .filter(|r| r.arch == arch)
+            .filter_map(|r| parse_semver(&r.version).map(|p| (p, r.version.clone())))
             .filter(|(p, _)| *p < v)
             .max()?;
-        self.proven_tiers(os, &best.1, required)
+        self.proven_tiers(os, arch, &best.1, required)
     }
 }
 
@@ -224,7 +275,8 @@ mod tests {
     #[test]
     fn tiers_are_the_passed_prefix_and_chat_is_required() {
         let t = |passed: &[&str], failed: &[&str]| {
-            file(vec![rec("linux", "1.0.0", passed, failed)]).proven_tiers("linux", "1.0.0", REQ)
+            file(vec![rec("linux", "1.0.0", passed, failed)])
+                .proven_tiers("linux", "x86_64", "1.0.0", REQ)
         };
         // T1 has no pass: T2 does not count even though its test passed
         assert_eq!(
@@ -242,12 +294,12 @@ mod tests {
     #[test]
     fn another_os_or_a_broken_file_proves_nothing() {
         let f = file(vec![rec("macos", "1.0.0", ALL, &[])]);
-        assert_eq!(f.proven_tiers("linux", "1.0.0", REQ), None);
-        assert!(f.versions("linux", REQ).is_empty());
-        assert_eq!(f.versions("macos", REQ), ["1.0.0"]);
+        assert_eq!(f.proven_tiers("linux", "x86_64", "1.0.0", REQ), None);
+        assert!(f.versions("linux", "x86_64", REQ).is_empty());
+        assert_eq!(f.versions("macos", "x86_64", REQ), ["1.0.0"]);
         assert_eq!(ProofFile::parse("{not json"), ProofFile::default());
         assert_eq!(
-            ProofFile::parse("{not json").proven_tiers("linux", "1.0.0", REQ),
+            ProofFile::parse("{not json").proven_tiers("linux", "x86_64", "1.0.0", REQ),
             None
         );
     }
@@ -263,31 +315,71 @@ mod tests {
             rec("linux", "1.2.0", &["chat_a", "chat_b"], &["t0_a"]),
         ]);
         // 1.0.0 failed Chat: not a recorded version, no tiers
-        assert_eq!(f.proven_tiers("linux", "1.0.0", REQ), None);
-        assert_eq!(f.versions("linux", REQ), ["1.1.0", "1.2.0"]);
+        assert_eq!(f.proven_tiers("linux", "x86_64", "1.0.0", REQ), None);
+        assert_eq!(f.versions("linux", "x86_64", REQ), ["1.1.0", "1.2.0"]);
         // 1.1.0 keeps what it proved although 1.2.0 came later
         assert_eq!(
-            f.proven_tiers("linux", "1.1.0", REQ),
+            f.proven_tiers("linux", "x86_64", "1.1.0", REQ),
             Some(vec![Tier::T0, Tier::T1, Tier::T2, Tier::T3])
         );
-        assert_eq!(f.proven_tiers("linux", "1.2.0", REQ), Some(vec![]));
+        assert_eq!(
+            f.proven_tiers("linux", "x86_64", "1.2.0", REQ),
+            Some(vec![])
+        );
         // A version with no record at all: nothing
-        assert_eq!(f.proven_tiers("linux", "1.3.0", REQ), None);
+        assert_eq!(f.proven_tiers("linux", "x86_64", "1.3.0", REQ), None);
     }
 
+    /// rv-ws2 round 2 L7: the newest complete run decides; a later partial
+    /// re-run never shadows it, and another arch never speaks for this one.
     #[test]
-    fn the_newest_run_of_a_version_decides_for_it() {
+    fn the_newest_complete_run_of_a_version_decides_for_it() {
+        let f = file(vec![
+            rec("linux", "1.0.0", ALL, &[]),
+            rec(
+                "linux",
+                "1.0.0",
+                &["chat_a", "chat_b"],
+                &["t0_a", "t1_a", "t2_a", "t3_a"],
+            ),
+        ]);
+        assert_eq!(
+            f.proven_tiers("linux", "x86_64", "1.0.0", REQ),
+            Some(vec![])
+        );
+        let f = file(vec![
+            rec("linux", "1.0.0", ALL, &[]),
+            rec(
+                "linux",
+                "1.0.0",
+                &[],
+                &["chat_a", "chat_b", "t0_a", "t1_a", "t2_a", "t3_a"],
+            ),
+        ]);
+        assert_eq!(f.proven_tiers("linux", "x86_64", "1.0.0", REQ), None);
+        assert!(f.versions("linux", "x86_64", REQ).is_empty());
+        // A partial re-run (no T1-T3 results) does not shadow the full one
         let f = file(vec![
             rec("linux", "1.0.0", ALL, &[]),
             rec("linux", "1.0.0", &["chat_a", "chat_b"], &["t0_a"]),
         ]);
-        assert_eq!(f.proven_tiers("linux", "1.0.0", REQ), Some(vec![]));
-        let f = file(vec![
-            rec("linux", "1.0.0", ALL, &[]),
-            rec("linux", "1.0.0", &[], &["chat_a"]),
-        ]);
-        assert_eq!(f.proven_tiers("linux", "1.0.0", REQ), None);
-        assert!(f.versions("linux", REQ).is_empty());
+        assert_eq!(
+            f.proven_tiers("linux", "x86_64", "1.0.0", REQ),
+            Some(vec![Tier::T0, Tier::T1, Tier::T2, Tier::T3])
+        );
+        // Another arch, or a record without one, speaks for nothing here
+        let mut arm = rec("macos", "1.0.0", ALL, &[]);
+        arm.arch = "aarch64".into();
+        let mut none = rec("macos", "1.1.0", ALL, &[]);
+        none.arch.clear();
+        let f = file(vec![arm, none]);
+        assert_eq!(f.proven_tiers("macos", "x86_64", "1.0.0", REQ), None);
+        assert_eq!(
+            f.proven_tiers("macos", "", "1.1.0", REQ),
+            Some(vec![Tier::T0, Tier::T1, Tier::T2, Tier::T3])
+        );
+        assert!(f.versions("macos", "x86_64", REQ).is_empty());
+        assert!(f.any_proven("macos", REQ));
     }
 
     #[test]
@@ -304,22 +396,29 @@ mod tests {
     }
 
     #[test]
-    fn a_newer_self_tested_version_gets_the_tiers_of_the_proof_below_it() {
+    fn a_newer_self_tested_version_gets_the_tiers_of_the_record_below_it() {
         let f = file(vec![
             rec("linux", "1.1.0", ALL, &[]),
             rec("linux", "1.4.0", &["chat_a", "chat_b", "t0_a"], &[]),
             rec("linux", "1.6.0", &[], &["chat_a"]),
         ]);
-        assert_eq!(f.tiers_below("linux", "1.5.0", REQ), Some(vec![Tier::T0]));
+        let below = |v: &str| f.tiers_below("linux", "x86_64", v, REQ);
+        assert_eq!(below("1.5.0"), Some(vec![Tier::T0]));
         assert_eq!(
-            f.tiers_below("linux", "1.2.0", REQ),
+            below("1.2.0"),
             Some(vec![Tier::T0, Tier::T1, Tier::T2, Tier::T3])
         );
-        // Below every proof, a failed one doesn't count, odd strings
-        assert_eq!(f.tiers_below("linux", "1.0.0", REQ), None);
-        assert_eq!(f.tiers_below("linux", "1.7.0", REQ), Some(vec![Tier::T0]));
-        assert_eq!(f.tiers_below("linux", "1.5.0-beta", REQ), None);
-        assert_eq!(f.tiers_below("macos", "1.5.0", REQ), None);
+        // Below every record, odd strings, another OS or arch
+        assert_eq!(below("1.0.0"), None);
+        assert_eq!(below("1.5.0-beta"), None);
+        assert_eq!(f.tiers_below("macos", "x86_64", "1.5.0", REQ), None);
+        assert_eq!(f.tiers_below("linux", "aarch64", "1.5.0", REQ), None);
+        // rv-ws2 round 2 N1: 1.6.0 failed, so 1.7.0 inherits nothing (a
+        // regression stops inheritance), and 1.6.0 itself, recorded, never
+        // inherits 1.4.0's tiers
+        assert_eq!(below("1.7.0"), None);
+        assert_eq!(below("1.6.0"), None);
+        assert_eq!(below("1.4.0"), None);
         assert!(f.any_proven("linux", REQ));
         assert!(!f.any_proven("macos", REQ));
     }

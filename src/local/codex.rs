@@ -398,11 +398,14 @@ pub fn local_tiers(
         .as_deref()
         .is_some_and(|sha| proof.recorded_binary(os, arch, v, sha, REQUIRED));
     let tiers = if recorded {
-        proof.proven_tiers(os, v, REQUIRED)?
+        proof.proven_tiers(os, arch, v, REQUIRED)?
     } else if probe.self_test_ok == Some(true) {
-        match proof.proven_tiers(os, v, REQUIRED) {
-            Some(t) => t,
-            None => proof.tiers_below(os, v, REQUIRED)?,
+        // rv-ws2 round 2 N1: a version with any record of its own gets only
+        // that record (a failed one: nothing), never an older version's.
+        if proof.has_record(os, arch, v) {
+            proof.proven_tiers(os, arch, v, REQUIRED)?
+        } else {
+            proof.tiers_below(os, arch, v, REQUIRED)?
         }
     } else {
         return None;
@@ -619,7 +622,7 @@ pub fn self_test(bin: &Path, proof: &ProofFile, os: &str, arch: &str) -> Result<
             if proof.recorded_binary(os, arch, &version, &sha, REQUIRED) {
                 return Ok(());
             }
-            let tested = proof.versions(os, REQUIRED);
+            let tested = proof.versions(os, arch, REQUIRED);
             Err(format!(
                 "codex {version}: the config self-test failed ({why}) and this binary is not \
 proven (tested: {})",
@@ -1290,7 +1293,16 @@ mod tests {
         // 0.182.0's run proved nothing: not recorded, and its own failed
         // record wins over borrowing 0.181.0's
         assert_eq!(t("0.182.0", None), None);
-        assert_eq!(p.versions("macos", REQUIRED), ["0.180.0", "0.181.0"]);
+        assert_eq!(
+            p.versions("macos", "x86_64", REQUIRED),
+            ["0.180.0", "0.181.0"]
+        );
+        // rv-ws2 round 2 N1: a passing self-test never lends a recorded
+        // version another version's tiers, and a failed version stops
+        // inheritance for the ones above it
+        assert_eq!(t("0.181.0", Some(true)), Some(vec![]));
+        assert_eq!(t("0.182.0", Some(true)), None);
+        assert_eq!(t("0.183.0", Some(true)), None);
     }
 
     /// D7: the committed record. Today it holds only the model-free passes
@@ -1304,7 +1316,9 @@ mod tests {
         assert_eq!(p.cli, "codex");
         for os in ["macos", "linux", "windows"] {
             assert!(!has_mapping(&p, os), "{os}");
-            assert!(p.versions(os, REQUIRED).is_empty(), "{os}");
+            for arch in ["x86_64", "aarch64"] {
+                assert!(p.versions(os, arch, REQUIRED).is_empty(), "{os} {arch}");
+            }
             for r in p.for_os(os) {
                 let pr = probe(
                     Some(&r.version),
