@@ -231,6 +231,8 @@ fn claude_full(
             // production passes the attachments folder (L7, L10)
             add_dirs: vec![f.root.join("attachments")],
             plugin_dir: Some(f.plugin.clone()),
+            require_api_key: false,
+            program: None,
         }),
         ..Default::default()
     };

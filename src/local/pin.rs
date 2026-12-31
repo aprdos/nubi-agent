@@ -218,7 +218,7 @@ fn stamp(p: &Path) -> Option<Stamp> {
 
 /// The sha256 of each pinned path at the last [`PinCache::verify`] that
 /// matched, keyed by its [`Stamp`]: a turn hashes a file again only when
-/// its size or mtime moved.
+/// its size, mtime or ctime moved (unix; elsewhere every turn).
 #[derive(Debug, Default)]
 pub struct PinCache(Mutex<HashMap<PathBuf, Stamp>>);
 
@@ -240,7 +240,10 @@ impl PinCache {
         let mut cache = self.0.lock().unwrap_or_else(|e| e.into_inner());
         let mut rehashed = false;
         for pin in pins {
-            let st = stamp(&pin.realpath);
+            // Off unix there is no ctime, and mtime can be set back
+            // (`SetFileTime`): a same-size swap would pass on its stamp, so
+            // every turn hashes again there (durian rv-ws1 L4).
+            let st = stamp(&pin.realpath).filter(|_| cfg!(unix));
             if st.is_some() && cache.get(&pin.realpath) == st.as_ref() {
                 continue;
             }

@@ -1334,7 +1334,13 @@ async fn run_locked(name: &str) -> anyhow::Result<()> {
         attachments,
     )
     .with_supported(supported);
-    let harness_auth = local.auth_mode();
+    // G1/A3: decided once, here, from the env the CLI will actually get
+    // (filtered like a run's, no extra pass-through in service mode); a
+    // member's Work run must then show the key itself.
+    let cli = harness.harness();
+    let child_env = crate::harness::child_env(cli.as_ref(), &[]);
+    let harness_auth = cli.auth_mode(&child_env);
+    eprintln!("[nubi-agent] local agent {name}: CLI auth {harness_auth:?} (G1)");
     eprintln!(
         "[nubi-agent] local agent {name}: {local:?}, catching up from {}",
         utc_label(since)

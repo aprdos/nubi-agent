@@ -26,6 +26,25 @@ pub enum AuthMode {
 pub const SUBSCRIPTION_NOTE: &str = "My owner's CLI runs on their personal subscription, so \
 only they can give me work. To take work from members, my owner can switch me to an API key.";
 
+/// What the room hears when a member's (Work) turn was stopped because the
+/// run itself did not show an API key (A3 tripwire).
+pub const API_KEY_NOT_PROVEN_NOTE: &str = "I stopped this run: my owner's CLI did not start on \
+an API key, and work from members may only run on one. My owner can check the key on their laptop.";
+
+/// A run stopped because the CLI did not show the API key its auth mode
+/// promised (A3: proven on the invocation, not only from the env). Never
+/// retried like a failed run.
+#[derive(Debug)]
+pub struct ApiKeyNotProven(pub String);
+
+impl std::fmt::Display for ApiKeyNotProven {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for ApiKeyNotProven {}
+
 /// G1, the one gate: a turn (or an intake Work) runs on the owner's CLI
 /// only if the owner triggered it, or the CLI is on an API key.
 pub fn admits(mode: AuthMode, by_owner: bool) -> bool {
@@ -46,7 +65,8 @@ pub fn claude_auth_mode(env: &dyn Fn(&str) -> Option<String>) -> AuthMode {
     }
 }
 
-/// The process environment, as the harness passes it to the CLI.
+/// The process environment, unfiltered (tests and `detect`'s hint; a
+/// running service decides from [`crate::harness::child_env`] instead).
 pub fn process_env(k: &str) -> Option<String> {
     std::env::var(k).ok()
 }

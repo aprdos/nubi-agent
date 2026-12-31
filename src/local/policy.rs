@@ -32,6 +32,15 @@ pub struct RunPolicy {
     pub add_dirs: Vec<PathBuf>,
     /// The agent's skills as a Claude Code plugin, outside the work folder.
     pub plugin_dir: Option<PathBuf>,
+    /// G1/A3: a member's Work turn. The run is killed unless the CLI itself
+    /// shows it started on an API key (Claude: `apiKeySource` in the
+    /// stream-json init event); a CLI that cannot show it is not started.
+    /// Not in argv or env (L4 `d10_gate_does_not_change_argv_env`).
+    pub require_api_key: bool,
+    /// The CLI to spawn: the signed `harness_path`, so the binary that runs
+    /// is the one the pin checked (durian rv-ws1 L3). None (the service
+    /// file failed its hash check): by name from PATH, as before.
+    pub program: Option<PathBuf>,
 }
 
 /// One turn's policy and the things that must die with the turn.
@@ -127,8 +136,6 @@ pub struct LocalAgent {
     /// (Claude Code, whose version gate is checked at setup, unchanged
     /// until WS-1b).
     supported: Option<Vec<Tier>>,
-    /// G1: how the CLI pays. Subscription: only the owner's own turns run.
-    auth: super::auth::AuthMode,
     pin_cache: super::pin::PinCache,
 }
 
@@ -175,7 +182,6 @@ impl LocalAgent {
     ) -> Self {
         sweep_runs(&runs_dir);
         let harness = super::config::harness_kind(&cfg.harness).unwrap_or(HarnessKind::Claude);
-        let auth = harness.harness().auth_mode(&super::auth::process_env);
         let supported = (harness != HarnessKind::Claude).then(|| {
             harness
                 .harness()
@@ -185,7 +191,6 @@ impl LocalAgent {
         Self {
             harness,
             supported,
-            auth,
             pin_cache: Default::default(),
             cfg,
             agent_id,
@@ -208,33 +213,34 @@ impl LocalAgent {
         self
     }
 
-    /// Set how the CLI pays (tests; `service run` tells it from the
-    /// environment).
-    pub fn with_auth_mode(mut self, auth: super::auth::AuthMode) -> Self {
-        self.auth = auth;
-        self
-    }
-
     /// Set the tiers the CLI proved (`service run`, tests).
     pub fn with_supported(mut self, supported: Option<Vec<Tier>>) -> Self {
         self.supported = supported;
         self
     }
 
-    /// G1: how this agent's CLI pays for a turn.
-    pub fn auth_mode(&self) -> super::auth::AuthMode {
-        self.auth
-    }
-
     /// D5/N1: the files the CLI runs now are the pinned ones. No pin:
     /// fine for Claude Code (installs from before the pin), refused for
     /// any other CLI. A rehash (size, mtime or ctime moved) also runs the
     /// CLI's self-test.
-    fn check_pin(&self, cfg: &ServiceConfig) -> Result<(), String> {
+    fn check_pin(&self, limits: &Limits) -> Result<(), String> {
+        let cfg = &limits.cfg;
         if super::config::harness_kind(&cfg.harness) != Some(self.harness) {
             return Err(format!("unknown or changed harness {:?}", cfg.harness));
         }
         let h = self.harness.harness();
+        // A pin from a file that failed its hash check proves nothing
+        // (durian rv-ws1 L3): another CLI does not run at all; Claude Code
+        // runs as before a pin existed (at Chat, by name).
+        if !limits.integrity_ok {
+            if self.harness == HarnessKind::Claude {
+                return Ok(());
+            }
+            return Err(format!(
+                "{}: service.json failed its hash check, the pin cannot be trusted",
+                h.binary()
+            ));
+        }
         let Some(pins) = &cfg.harness_pin else {
             if self.harness == HarnessKind::Claude {
                 return Ok(());
@@ -466,7 +472,7 @@ impl LocalAgent {
         mandate: Option<&str>,
     ) -> anyhow::Result<TurnGrant> {
         let limits = self.limits().await;
-        if let Err(why) = self.check_pin(&limits.cfg) {
+        if let Err(why) = self.check_pin(&limits) {
             eprintln!("[nubi-agent] {room}: not run, {why}");
             return Err(TurnRefused(PIN_CHANGED_NOTE.into()).into());
         }
@@ -509,14 +515,10 @@ impl LocalAgent {
         let kerja = self
             .kerja_scope(room, remote.as_ref().filter(|_| remote_ok), mandate)
             .await?;
-        // G1: a Work comes from a member; on the owner's subscription it
-        // never runs (the request is not even filed, this is the backstop).
-        if kerja.is_some() && !super::auth::admits(self.auth, false) {
-            return Err(super::intake::Refused(format!(
-                "{room}: a member's Work on the owner's personal subscription (G1)"
-            ))
-            .into());
-        }
+        // G1: a Work comes from a member. Whether it may run on this CLI is
+        // the agent's call at turn start (`AgentConfig::harness_auth`, the
+        // one place auth lives); the run itself must then show its API key
+        // (`RunPolicy::require_api_key`).
         let recheck = kerja.as_ref().map(|_| self.recheck(room, mandate));
         let owner_private =
             kerja.is_none() && max > Tier::Chat && self.is_owner_private(room).await;
@@ -714,6 +716,8 @@ impl LocalAgent {
                 workdir,
                 add_dirs: self.attachments_dir.iter().cloned().collect(),
                 plugin_dir: self.plugin_dir.clone(),
+                require_api_key: kerja.is_some(),
+                program: limits.integrity_ok.then(|| limits.cfg.harness_path.clone()),
             },
             owner_private,
             recheck,
@@ -977,9 +981,7 @@ mod tests {
             None,
             None,
         )
-        .without_reload()
-        // K-LOCALCOLLAB takes members' work only on an API key (G1)
-        .with_auth_mode(super::super::auth::AuthMode::ApiKey);
+        .without_reload();
         let base = dir.join("base.json");
         let turn = local
             .begin_turn("work-a", &base, Some(super::super::intake::TEST_MANDATE))

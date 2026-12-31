@@ -33,6 +33,18 @@ pub fn claude_invocation(settings: &Settings, prompt: &str) -> Invocation {
     claude::Claude.invocation(settings, "", prompt, None)
 }
 
+/// One variable of the env `harness` would start with (this process's,
+/// filtered exactly like a run's), for deciding its auth mode from what the
+/// CLI gets rather than from what the service happens to have (A3: a key
+/// that is not passed on proves nothing).
+pub fn child_env(harness: &dyn Harness, pass_env: &[String]) -> impl Fn(&str) -> Option<String> {
+    let kept: std::collections::HashMap<String, String> = inherited_env(std::env::vars_os(), harness, pass_env)
+        .into_iter()
+        .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
+        .collect();
+    move |k| kept.get(k).cloned()
+}
+
 /// The part of this process's env a Claude Code run inherits, filtered
 /// exactly like production (headless tests: durian round 3 L10).
 pub fn claude_inherited_env(pass_env: &[String]) -> Vec<(OsString, OsString)> {
@@ -418,6 +430,13 @@ pub trait Harness: Send + Sync {
         crate::local::auth::AuthMode::Subscription
     }
 
+    /// G1/A3: what watches a member's Work run for the CLI's own word
+    /// that it started on an API key. None: this CLI cannot show it, so a
+    /// run that needs it is not started.
+    fn api_key_tripwire(&self) -> Option<Box<dyn ApiKeyTripwire>> {
+        None
+    }
+
     /// The shared MCP config `prepare()` writes, whose mandate-hash header a
     /// local turn copies into its nonce config (palm #93). None: this CLI
     /// has none, so no local turn runs on it (fail closed).
@@ -446,6 +465,14 @@ pub trait OutputWatch: Send {
     /// The run as far as the watch saw it, used in place of the CLI's own
     /// final output when the watch stopped it.
     fn parsed(&self) -> Parsed;
+}
+
+/// Watches a run's stdout for proof it runs on an API key (G1/A3).
+pub trait ApiKeyTripwire: Send {
+    /// Each line of stdout; Some(why) kills the run now.
+    fn line(&mut self, line: &str) -> Option<String>;
+    /// Whether the proof came: a run that ended without it is refused too.
+    fn proven(&self) -> bool;
 }
 
 /// Env vars every CLI gets from nubi-agent's environment: what a process
@@ -1442,7 +1469,27 @@ impl CliRuntime {
             .harness
             .invocation(settings, &system_prompt, prompt, session);
 
-        let mut cmd = Command::new(bin);
+        // G1/A3: a member's Work run needs the CLI's own proof of an API
+        // key; a CLI that cannot give it is not started.
+        let mut tripwire = match settings.local_run.as_ref() {
+            Some(local) if local.require_api_key => {
+                Some(self.harness.api_key_tripwire().ok_or_else(|| {
+                    crate::local::auth::ApiKeyNotProven(format!(
+                        "{bin} cannot show which key a run uses"
+                    ))
+                })?)
+            }
+            _ => None,
+        };
+        // A local run spawns the signed path the pin checked (rv-ws1 L3).
+        let program: &std::ffi::OsStr = match settings.local_run.as_ref() {
+            Some(local) => local
+                .program
+                .as_deref()
+                .map_or(bin.as_ref(), |p| p.as_os_str()),
+            None => bin.as_ref(),
+        };
+        let mut cmd = Command::new(program);
         cmd.args(&inv.args)
             .env_clear()
             .envs(inherited_env(
@@ -1486,6 +1533,7 @@ impl CliRuntime {
         // process the CLI spawned can hold them open after it is killed.
         let mut watch = self.harness.watch();
         let mut stopped: Option<String> = None;
+        let mut tripped: Option<String> = None;
         let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
         let until_stopped = |mut rx: tokio::sync::watch::Receiver<bool>| async move {
             // Without a stop the signal never comes and the pipe's own read
@@ -1509,19 +1557,27 @@ impl CliRuntime {
         let (mut stdout, mut stderr) = (String::new(), String::new());
         let read_out = async {
             match (out_pipe.take(), watch.as_mut()) {
-                (Some(p), Some(w)) => {
+                (Some(p), w) if w.is_some() || tripwire.is_some() => {
+                    let mut w = w;
                     let mut lines = BufReader::new(p).lines();
                     while let Some(line) = lines.next_line().await? {
+                        // Checked before the watch sees the line: nothing
+                        // of an unproven run is taken (G1/A3).
+                        if let Some(why) = tripwire.as_mut().and_then(|t| t.line(&line)) {
+                            tripped = Some(why);
+                            let _ = stop_tx.send(true);
+                            break;
+                        }
                         stdout.push_str(&line);
                         stdout.push('\n');
-                        if let Some(reason) = w.line(&line) {
+                        if let Some(reason) = w.as_mut().and_then(|w| w.line(&line)) {
                             stopped = Some(reason);
                             let _ = stop_tx.send(true);
                             break;
                         }
                     }
                 }
-                (Some(mut p), None) => {
+                (Some(mut p), _) => {
                     p.read_to_string(&mut stdout).await?;
                 }
                 (None, _) => {}
@@ -1566,6 +1622,23 @@ impl CliRuntime {
                 );
             }
         };
+
+        if let Some(why) = tripped {
+            if let Some(path) = inv.output_file.as_ref() {
+                let _ = std::fs::remove_file(path);
+            }
+            eprintln!("[nubi-agent] Stopped {bin}: {why}");
+            return Err(crate::local::auth::ApiKeyNotProven(why).into());
+        }
+        // A run that needed proof and ended without ever giving it.
+        if tripwire.as_ref().is_some_and(|t| !t.proven()) {
+            if let Some(path) = inv.output_file.as_ref() {
+                let _ = std::fs::remove_file(path);
+            }
+            let why = format!("{bin} ended without showing which key it used");
+            eprintln!("[nubi-agent] {why}");
+            return Err(crate::local::auth::ApiKeyNotProven(why).into());
+        }
 
         let file_output = inv.output_file.as_ref().map(|path| {
             let text = std::fs::read_to_string(path);
@@ -3529,6 +3602,8 @@ mod tests {
             workdir: PathBuf::new(),
             add_dirs: vec![],
             plugin_dir: None,
+            require_api_key: false,
+            program: None,
         };
         for rt in [
             CliRuntime::new(HarnessKind::Codex, "bot"),
