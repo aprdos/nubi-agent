@@ -15,6 +15,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 
+use crate::local::tier::Tier;
 use crate::mandate::{build_mandate_section, on_demand_skills, Mandate, OnDemand};
 use crate::runtime::{
     AgentRuntime, Attachment, Principal, RunOutput, Session, StructuredReply, TokenUsage, TurnInput,
@@ -361,6 +362,71 @@ pub trait Harness: Send + Sync {
     fn watch(&self) -> Option<Box<dyn OutputWatch>> {
         None
     }
+
+    // K-MULTIHARNESS WS-1 (doc xxd0 v3): a local agent's tier, per CLI.
+    // Every default refuses: a CLI that has not proven a tier mapping is
+    // never selectable and never runs a local turn (fail closed).
+
+    /// The local-agent tiers this CLI is proven to enforce, given what was
+    /// probed. None: no mapping at all (UI "segera"). `Some(vec![])`: a
+    /// mapping, but version, login, sandbox or self-test did not pass, so
+    /// only the Chat floor.
+    fn local_tiers(&self, _probe: &crate::local::tier::LocalProbe) -> Option<Vec<Tier>> {
+        None
+    }
+
+    /// Args, env and files for one local turn at `tier`. None: this CLI
+    /// cannot guarantee `tier`, and the turn is refused.
+    fn tier_args(
+        &self,
+        _tier: Tier,
+        _ctx: &crate::local::tier::TierCtx,
+    ) -> Option<crate::local::tier::TierArgs> {
+        None
+    }
+
+    /// The CLI's own login status command (argv after the binary), e.g.
+    /// `["auth", "status"]`. None: `detect` checks a credential file.
+    fn login_probe(&self) -> Option<&'static [&'static str]> {
+        None
+    }
+
+    /// A check that needs no model (H2, D3, N2): Err refuses the turn, or
+    /// limits the CLI to the exact versions in its proof record (D9).
+    fn self_test(&self, _bin: &Path, _ctx: &crate::local::tier::TierCtx) -> Result<(), String> {
+        Err(format!("{} has no self-test", self.binary()))
+    }
+
+    /// The files that actually execute when `resolved` (the binary found
+    /// on PATH) is run (D5, N1): its realpath, plus the native binary an
+    /// npm shim spawns (or, failing that, the package folder). Err: cannot
+    /// be told, so the CLI is not selectable.
+    fn executed_binaries(&self, _resolved: &Path) -> Result<Vec<PathBuf>, String> {
+        Err(format!("{}: executed binaries unknown", self.binary()))
+    }
+
+    /// Write this turn's nonce-only MCP config for the local proxy under
+    /// `run_dir` and return its path. The nonce never goes in argv (M4).
+    fn local_mcp(&self, _mcp: &LocalMcp<'_>, _run_dir: &Path) -> anyhow::Result<PathBuf> {
+        anyhow::bail!("{} has no local MCP mapping", self.binary())
+    }
+
+    /// How this CLI pays for a local turn (G1), told from the environment
+    /// it will be started with (`env`), never from its credential files.
+    /// Anything not provable is a subscription: only the owner triggers.
+    fn auth_mode(&self, _env: &dyn Fn(&str) -> Option<String>) -> crate::local::auth::AuthMode {
+        crate::local::auth::AuthMode::Subscription
+    }
+}
+
+/// A local turn's nubi MCP server: the local proxy and the turn's nonce
+/// (see [`Harness::local_mcp`]).
+#[derive(Clone, Copy, Debug)]
+pub struct LocalMcp<'a> {
+    pub url: &'a str,
+    pub nonce: &'a str,
+    /// Taken from the shared config only if it is a plain hex string.
+    pub mandate_hash: Option<&'a str>,
 }
 
 /// Reads a CLI's stdout line by line while it runs, to stop a run that has
@@ -1716,8 +1782,14 @@ impl AgentRuntime for CliRuntime {
         session: Option<&Session>,
         policy: &crate::local::policy::RunPolicy,
     ) -> anyhow::Result<RunOutput> {
+        // K-MULTIHARNESS WS-1: only Claude Code has a proven tier mapping;
+        // any other CLI runs a local turn only with its own tier args, which
+        // none produces yet (WS-2..WS-4), so it never runs (fail closed).
         if self.harness.binary() != "claude" {
-            anyhow::bail!("a local agent runs Claude Code only (v1)");
+            anyhow::bail!(
+                "{} has no proven local-agent tier mapping yet",
+                self.harness.binary()
+            );
         }
         let mut settings = self.settings.clone();
         settings.skip_permissions = false;

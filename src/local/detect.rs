@@ -31,6 +31,9 @@ pub struct HarnessReport {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
     pub tiers: Vec<Tier>,
+    /// G1: `subscription` (only the owner may trigger it) or `api_key`,
+    /// told from this process's environment, never from a credential file.
+    pub auth_mode: super::auth::AuthMode,
 }
 
 #[derive(Debug, Serialize)]
@@ -154,7 +157,7 @@ async fn run_probe(bin: &Path, args: &[&str], path_env: &str) -> Result<(bool, S
 }
 
 /// `2.1.322 (Claude Code)` -> `2.1.322`: the first token with a digit.
-fn version_of(out: &str) -> Option<String> {
+pub fn version_of(out: &str) -> Option<String> {
     out.split_whitespace()
         .find(|t| {
             t.chars()
@@ -202,7 +205,14 @@ async fn probe(kind: HarnessKind, path_env: &str, home: Option<&Path>) -> Harnes
         .to_possible_value()
         .map(|v| v.get_name().to_string())
         .unwrap_or_default();
-    let selectable = kind == HarnessKind::Claude;
+    let harness = kind.harness();
+    // K-MULTIHARNESS: a CLI is offered only with a proven tier mapping, and
+    // (other than Claude Code) only with the rollout flag on.
+    let mapped = harness
+        .local_tiers(&super::tier::LocalProbe::default())
+        .is_some();
+    let selectable =
+        mapped && (kind == HarnessKind::Claude || super::config::multi_harness_enabled());
     let mut r = HarnessReport {
         id,
         found: false,
@@ -214,8 +224,9 @@ async fn probe(kind: HarnessKind, path_env: &str, home: Option<&Path>) -> Harnes
         login_check: None,
         error: None,
         tiers: Vec::new(),
+        auth_mode: harness.auth_mode(&super::auth::process_env),
     };
-    let Some(path) = which(kind.harness().binary(), path_env) else {
+    let Some(path) = which(harness.binary(), path_env) else {
         return r;
     };
     r.found = true;
@@ -223,9 +234,9 @@ async fn probe(kind: HarnessKind, path_env: &str, home: Option<&Path>) -> Harnes
         Ok((_, out)) => r.version = version_of(&out),
         Err(e) => r.error = Some(e),
     }
-    if kind == HarnessKind::Claude {
-        r.login_check = Some("claude auth status".into());
-        match run_probe(&path, &["auth", "status"], path_env).await {
+    if let Some(argv) = harness.login_probe() {
+        r.login_check = Some(format!("{} {}", harness.binary(), argv.join(" ")));
+        match run_probe(&path, argv, path_env).await {
             Ok((ok, out)) => {
                 r.logged_in = serde_json::from_str::<serde_json::Value>(out.trim())
                     .ok()
@@ -236,7 +247,7 @@ async fn probe(kind: HarnessKind, path_env: &str, home: Option<&Path>) -> Harnes
                 r.error.get_or_insert(e);
             }
         }
-        if r.logged_in != Some(true) {
+        if kind == HarnessKind::Claude && r.logged_in != Some(true) {
             // Claude Code's subscription login lives in the keychain on
             // macOS: an attribute-only query, never the secret.
             if let Some(true) = super::keychain::item_exists("Claude Code-credentials") {
@@ -244,7 +255,6 @@ async fn probe(kind: HarnessKind, path_env: &str, home: Option<&Path>) -> Harnes
                 r.login_check = Some("keychain item present".into());
             }
         }
-        r.tiers = claude_tiers(r.version.as_deref());
     } else if let Some(home) = home {
         let files = credential_files(kind);
         if !files.is_empty() {
@@ -256,6 +266,14 @@ async fn probe(kind: HarnessKind, path_env: &str, home: Option<&Path>) -> Harnes
                 "credential file absent".into()
             });
         }
+    }
+    if selectable {
+        let probe = super::tier::LocalProbe {
+            version: r.version.clone(),
+            logged_in: r.logged_in,
+            ..Default::default()
+        };
+        r.tiers = harness.local_tiers(&probe).unwrap_or_default();
     }
     r.path = Some(path);
     r
@@ -379,6 +397,52 @@ mod tests {
         assert!(claude_tiers(Some("2.1.200")).is_empty());
         assert!(claude_tiers(None).is_empty());
         assert_eq!(claude_tiers(Some("2.2.0")).len(), 4);
+    }
+
+    /// Credential files are checked by existence only: one nobody can read
+    /// still counts as present, and its content never reaches the report.
+    #[tokio::test]
+    async fn credential_files_are_never_opened() {
+        use std::os::unix::fs::PermissionsExt;
+        let bin = tmp();
+        stub(&bin, "codex", "echo codex-cli 0.180.0");
+        std::fs::create_dir_all(bin.join(".codex")).unwrap();
+        let auth = bin.join(".codex/auth.json");
+        std::fs::write(&auth, r#"{"token":"sk-UNREADABLE"}"#).unwrap();
+        std::fs::set_permissions(&auth, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let r = detect_with(bin.to_str().unwrap(), "process", Some(&bin)).await;
+        let codex = find(&r, "codex");
+        assert_eq!(codex.logged_in, Some(true));
+        assert_eq!(
+            codex.login_check.as_deref(),
+            Some("credential file present")
+        );
+        assert!(!serde_json::to_string(&r).unwrap().contains("sk-UNREADABLE"));
+    }
+
+    /// K-MULTIHARNESS: every CLI says which tiers it supports and how it
+    /// pays; one without a mapping is "segera" with no tiers.
+    #[tokio::test]
+    async fn every_harness_reports_tiers_status_and_auth_mode() {
+        let bin = tmp();
+        stub(
+            &bin,
+            "claude",
+            r#"case "$1" in --version) echo 2.1.322;; auth) echo '{"loggedIn": true}';; esac"#,
+        );
+        stub(&bin, "opencode", "echo 1.19.6");
+        let r = detect_with(bin.to_str().unwrap(), "process", Some(&bin)).await;
+        let json = serde_json::to_value(&r).unwrap();
+        for h in json["harnesses"].as_array().unwrap() {
+            assert!(h["tiers"].is_array(), "{h}");
+            assert!(h["auth_mode"].is_string(), "{h}");
+        }
+        let c = find(&r, "claude");
+        assert!(c.selectable && c.status.is_none());
+        assert_eq!(c.tiers, [Tier::T0, Tier::T1, Tier::T2, Tier::T3]);
+        let oc = find(&r, "opencode");
+        assert!(oc.found && !oc.selectable && oc.tiers.is_empty());
+        assert_eq!(oc.status, Some("segera"));
     }
 
     #[test]

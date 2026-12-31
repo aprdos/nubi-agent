@@ -9,13 +9,19 @@ use crate::nubi::{NubiClient, RoomMembers};
 use super::config::ServiceConfig;
 use super::proxy::{Grant, GrantGuard, Proxy};
 use super::tier::{self, ClaudeTierArgs, Tier};
+use crate::harness::HarnessKind;
 
 /// What a harness run of a local agent gets (see
 /// [`crate::harness::Settings::local_run`]).
 #[derive(Clone, Debug)]
 pub struct RunPolicy {
     pub tier: Tier,
+    /// Claude Code's flags for the tier; default (unused) for other CLIs.
     pub claude: ClaudeTierArgs,
+    /// K-MULTIHARNESS: the tier in any other CLI's own shape
+    /// ([`crate::harness::Harness::tier_args`]); None for Claude, which
+    /// keeps [`Self::claude`].
+    pub harness_args: Option<tier::TierArgs>,
     /// The run's own MCP config: proxy URL + nonce, never the token.
     pub mcp_config: PathBuf,
     /// cwd: a folder from the laptop's allowlist at T0..T3; at Chat an empty
@@ -38,6 +44,24 @@ pub struct TurnGrant {
     _grant: GrantGuard,
     dir: PathBuf,
 }
+
+/// A turn refused before any run, with what the room hears (once an hour):
+/// the CLI changed since it was pinned, or cannot guarantee the tier.
+#[derive(Debug)]
+pub struct TurnRefused(pub String);
+
+impl std::fmt::Display for TurnRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for TurnRefused {}
+
+/// What the room hears when the pinned CLI changed (D5).
+pub const PIN_CHANGED_NOTE: &str = "My owner's coding CLI changed since it was set up (an \
+update or another install), so I won't run it until my owner confirms it again in the nubi \
+desktop app.";
 
 impl Drop for TurnGrant {
     fn drop(&mut self) {
@@ -96,6 +120,16 @@ pub struct LocalAgent {
     /// later refuses the turn (silent) instead of failing it with an
     /// apology in the Work room (durian #85 round 2 L4).
     intake_rooms: std::sync::Mutex<std::collections::HashSet<String>>,
+    /// The CLI this agent runs (`service.json` `harness`).
+    harness: HarnessKind,
+    /// K-MULTIHARNESS: the tiers the CLI proved at start; a turn is clamped
+    /// to the highest one at or below what it would get. None: no clamp
+    /// (Claude Code, whose version gate is checked at setup, unchanged
+    /// until WS-1b).
+    supported: Option<Vec<Tier>>,
+    /// G1: how the CLI pays. Subscription: only the owner's own turns run.
+    auth: super::auth::AuthMode,
+    pin_cache: super::pin::PinCache,
 }
 
 /// The laptop's limits for one turn.
@@ -140,7 +174,19 @@ impl LocalAgent {
         attachments_dir: Option<PathBuf>,
     ) -> Self {
         sweep_runs(&runs_dir);
+        let harness = super::config::harness_kind(&cfg.harness).unwrap_or(HarnessKind::Claude);
+        let auth = harness.harness().auth_mode(&super::auth::process_env);
+        let supported = (harness != HarnessKind::Claude).then(|| {
+            harness
+                .harness()
+                .local_tiers(&tier::LocalProbe::default())
+                .unwrap_or_default()
+        });
         Self {
+            harness,
+            supported,
+            auth,
+            pin_cache: Default::default(),
             cfg,
             agent_id,
             owner,
@@ -160,6 +206,46 @@ impl LocalAgent {
     pub fn without_reload(mut self) -> Self {
         self.reload = false;
         self
+    }
+
+    /// Set how the CLI pays (tests; `service run` tells it from the
+    /// environment).
+    pub fn with_auth_mode(mut self, auth: super::auth::AuthMode) -> Self {
+        self.auth = auth;
+        self
+    }
+
+    /// Set the tiers the CLI proved (`service run`, tests).
+    pub fn with_supported(mut self, supported: Option<Vec<Tier>>) -> Self {
+        self.supported = supported;
+        self
+    }
+
+    /// G1: how this agent's CLI pays for a turn.
+    pub fn auth_mode(&self) -> super::auth::AuthMode {
+        self.auth
+    }
+
+    /// D5/N1: the files the CLI runs now are the pinned ones. No pin:
+    /// fine for Claude Code (installs from before the pin), refused for
+    /// any other CLI. A rehash (size, mtime or ctime moved) also runs the
+    /// CLI's self-test.
+    fn check_pin(&self, cfg: &ServiceConfig) -> Result<(), String> {
+        if super::config::harness_kind(&cfg.harness) != Some(self.harness) {
+            return Err(format!("unknown or changed harness {:?}", cfg.harness));
+        }
+        let h = self.harness.harness();
+        let Some(pins) = &cfg.harness_pin else {
+            if self.harness == HarnessKind::Claude {
+                return Ok(());
+            }
+            return Err(format!("{} has no pinned binary", h.binary()));
+        };
+        let now = h.executed_binaries(&cfg.harness_path)?;
+        if self.pin_cache.verify(pins, &now)? {
+            h.self_test(&cfg.harness_path, &tier::TierCtx::default())?;
+        }
+        Ok(())
     }
 
     pub fn max_tier(&self) -> Tier {
@@ -380,6 +466,10 @@ impl LocalAgent {
         mandate: Option<&str>,
     ) -> anyhow::Result<TurnGrant> {
         let limits = self.limits().await;
+        if let Err(why) = self.check_pin(&limits.cfg) {
+            eprintln!("[nubi-agent] {room}: not run, {why}");
+            return Err(TurnRefused(PIN_CHANGED_NOTE.into()).into());
+        }
         // Unreadable settings in nubi: Chat, not T0 (durian L2).
         let (remote, remote_ok) = match self.nubi.local_settings().await {
             Ok(r) => (r, true),
@@ -419,6 +509,14 @@ impl LocalAgent {
         let kerja = self
             .kerja_scope(room, remote.as_ref().filter(|_| remote_ok), mandate)
             .await?;
+        // G1: a Work comes from a member; on the owner's subscription it
+        // never runs (the request is not even filed, this is the backstop).
+        if kerja.is_some() && !super::auth::admits(self.auth, false) {
+            return Err(super::intake::Refused(format!(
+                "{room}: a member's Work on the owner's personal subscription (G1)"
+            ))
+            .into());
+        }
         let recheck = kerja.as_ref().map(|_| self.recheck(room, mandate));
         let owner_private =
             kerja.is_none() && max > Tier::Chat && self.is_owner_private(room).await;
@@ -433,6 +531,15 @@ impl LocalAgent {
                 eprintln!(
                     "[nubi-agent] nubi asked for {rt}, the laptop allows {max}: running at {tier}"
                 );
+            }
+        }
+        // K-MULTIHARNESS: only a tier the CLI proved (they need not be
+        // contiguous), checked at every turn, not only at setup.
+        if let Some(supported) = &self.supported {
+            let clamped = tier::clamp_supported(tier, supported);
+            if clamped != tier {
+                eprintln!("[nubi-agent] {room}: the CLI proved no {tier}: running at {clamped}");
+                tier = clamped;
             }
         }
 
@@ -497,20 +604,16 @@ impl LocalAgent {
             .filter(|h| {
                 h.len() <= 128 && h.bytes().all(|b| b.is_ascii_alphanumeric() || b == b':')
             });
-        let mut headers = serde_json::json!({
-            "Authorization": format!("Bearer {}", grant.nonce),
-        });
-        headers[crate::harness::MCP_TYPING_HEADER.0] = crate::harness::MCP_TYPING_HEADER.1.into();
-        if let Some(h) = mandate {
-            headers["X-Nubi-Mandate-Hash"] = h.into();
-        }
-        let config = serde_json::json!({
-            "mcpServers": {
-                "nubi": { "type": "http", "url": self.proxy.url(), "headers": headers }
-            }
-        });
-        let mcp_config = dir.join("mcp.json");
-        crate::harness::write_private(&mcp_config, &serde_json::to_string_pretty(&config)?)?;
+        let harness = self.harness.harness();
+        let proxy_url = self.proxy.url();
+        let mcp_config = harness.local_mcp(
+            &crate::harness::LocalMcp {
+                url: &proxy_url,
+                nonce: &grant.nonce,
+                mandate_hash: mandate.as_deref(),
+            },
+            &dir,
+        )?;
 
         eprintln!(
             "[nubi-agent] {room}: tier {tier} (owner-private: {owner_private}, ceiling {max}{})",
@@ -527,7 +630,31 @@ impl LocalAgent {
         } else {
             &limits.cfg.t2_run_code
         };
-        let mut claude = tier::claude_args(tier, &limits.cfg.t2_allow, run_code, repo.as_deref());
+        let ctx = tier::TierCtx {
+            workdir: workdir.clone(),
+            attachments: self.attachments_dir.iter().cloned().collect(),
+            repo: repo.clone(),
+            t2_allow: limits.cfg.t2_allow.clone(),
+            t2_run_code: run_code.to_vec(),
+            kerja: kerja.is_some(),
+            proxy_mcp: proxy_url.clone(),
+            run_dir: dir.clone(),
+        };
+        let (mut claude, harness_args) = match harness.tier_args(tier, &ctx) {
+            Some(tier::TierArgs::Claude(c)) => (c, None),
+            Some(other) => (ClaudeTierArgs::default(), Some(other)),
+            None => {
+                eprintln!(
+                    "[nubi-agent] {room}: not run, {} cannot guarantee {tier}",
+                    harness.binary()
+                );
+                return Err(TurnRefused(format!(
+                    "My owner's coding CLI ({}) can't guarantee the {tier} tier, so I didn't run it.",
+                    harness.binary()
+                ))
+                .into());
+            }
+        };
         if let Some(scope) = &kerja {
             let note = super::intake::kerja_note(scope);
             claude.note = Some(match claude.note.take() {
@@ -582,6 +709,7 @@ impl LocalAgent {
             policy: RunPolicy {
                 tier,
                 claude,
+                harness_args,
                 mcp_config,
                 workdir,
                 add_dirs: self.attachments_dir.iter().cloned().collect(),
@@ -719,6 +847,7 @@ mod tests {
             t2_allow: vec![],
             t2_run_code: vec![],
             secret_backend: Backend::File,
+            harness_pin: None,
         };
         let mut secret = Secret {
             token: "t".into(),
@@ -832,6 +961,7 @@ mod tests {
             t2_allow: vec![],
             t2_run_code: vec!["npm test".into()],
             secret_backend: super::super::keychain::Backend::File,
+            harness_pin: None,
         };
         let proxy = super::super::proxy::Proxy::start("http://127.0.0.1:9/mcp", "t")
             .await
@@ -847,7 +977,9 @@ mod tests {
             None,
             None,
         )
-        .without_reload();
+        .without_reload()
+        // K-LOCALCOLLAB takes members' work only on an API key (G1)
+        .with_auth_mode(super::super::auth::AuthMode::ApiKey);
         let base = dir.join("base.json");
         let turn = local
             .begin_turn("work-a", &base, Some(super::super::intake::TEST_MANDATE))
@@ -980,5 +1112,98 @@ mod tests {
         std::fs::create_dir_all(d.join("keep")).unwrap();
         sweep_runs(&d);
         assert!(!d.join("run-old").exists() && d.join("keep").exists());
+    }
+
+    /// K-MULTIHARNESS D5/N1: with a pin, a turn runs only while the CLI is
+    /// the pinned file; a swapped binary refuses the turn with the notice.
+    /// Without a pin, Claude Code runs as before; any other CLI never does.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_pinned_cli_that_changed_refuses_the_turn() {
+        use crate::mock_engine::{MockEngine, MockState};
+        use serde_json::json;
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("nubi-pin-turn-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(dir.join("proj")).unwrap();
+        let dir = std::fs::canonicalize(dir).unwrap();
+        let bin = dir.join("claude");
+        let write_bin = |body: &str| {
+            std::fs::write(&bin, format!("#!/bin/sh\n# {body}\necho 2.1.322\n")).unwrap();
+            std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        write_bin("v1");
+        let mut state = MockState {
+            local_settings: Some(json!({"owner_user_id": "o", "tier": "T0"})),
+            ..Default::default()
+        };
+        state.room_details.insert(
+            "general".into(),
+            json!({"team_id": "default", "members": [],
+                   "meta": {"id": "general", "is_public": true, "kind": {"type": "group"}}}),
+        );
+        let engine = MockEngine::start(state).await;
+        let mut cfg = ServiceConfig {
+            version: super::super::config::CONFIG_VERSION,
+            name: "pin-test".into(),
+            agent_id: "a".into(),
+            owner: "o".into(),
+            url: engine.url.clone(),
+            harness: "claude".into(),
+            harness_path: bin.clone(),
+            path_env: "/usr/bin".into(),
+            max_tier: Tier::T0,
+            workdirs: vec![],
+            t2_allow: vec![],
+            t2_run_code: vec![],
+            secret_backend: super::super::keychain::Backend::File,
+            harness_pin: None,
+        };
+        cfg.harness_pin = Some(super::super::pin::pin(std::slice::from_ref(&bin)).unwrap());
+        let agent = |cfg: ServiceConfig, sub: &str| {
+            let (url, dir) = (engine.url.clone(), dir.clone());
+            let sub = sub.to_string();
+            async move {
+                let proxy = super::super::proxy::Proxy::start("http://127.0.0.1:9/mcp", "t")
+                    .await
+                    .unwrap();
+                LocalAgent::new(
+                    cfg,
+                    "a".into(),
+                    "o".into(),
+                    true,
+                    proxy,
+                    NubiClient::new(&url, "t", "s", "a"),
+                    dir.join(sub),
+                    None,
+                    None,
+                )
+                .without_reload()
+            }
+        };
+        let base = dir.join("base.json");
+        let refused = |r: &anyhow::Result<TurnGrant>| {
+            r.as_ref()
+                .err()
+                .and_then(|e| e.downcast_ref::<TurnRefused>())
+                .map(|t| t.0.clone())
+        };
+        let local = agent(cfg.clone(), "runs").await;
+        let ok = local.begin_turn("general", &base, None).await;
+        assert!(ok.is_ok(), "{:?}", ok.err());
+        drop(ok);
+        write_bin("v2 swapped");
+        let r = local.begin_turn("general", &base, None).await;
+        assert_eq!(refused(&r).as_deref(), Some(PIN_CHANGED_NOTE));
+        // No pin: Claude Code as before
+        let mut legacy = cfg.clone();
+        legacy.harness_pin = None;
+        let local = agent(legacy.clone(), "runs2").await;
+        assert!(local.begin_turn("general", &base, None).await.is_ok());
+        // Another CLI without a pin never runs
+        let mut codex = legacy;
+        codex.harness = "codex".into();
+        let local = agent(codex, "runs3").await;
+        assert!(refused(&local.begin_turn("general", &base, None).await).is_some());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
