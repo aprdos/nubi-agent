@@ -55,6 +55,7 @@ pub struct TurnGrant {
     pub capped_note: Option<String>,
     /// A kerja run's steps (its own, in progress when it started).
     pub kerja: Option<super::intake::KerjaScope>,
+    _scratch: Option<super::codex::ScratchDir>,
     _grant: GrantGuard,
     dir: PathBuf,
 }
@@ -704,6 +705,18 @@ ignores case.",
             }
             None => Vec::new(),
         };
+        // rv-ws2 round 2 L10 (palm #134): a Codex T1/T2 turn gets its own
+        // scratch folder as TMPDIR, removed with the grant.
+        let scratch = match (self.harness, tier) {
+            (HarnessKind::Codex, Tier::T1 | Tier::T2) => {
+                let turn = dir
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                Some(super::codex::ScratchDir::create(&self.runs_dir, &turn)?)
+            }
+            _ => None,
+        };
         let ctx = tier::TierCtx {
             workdir: workdir.clone(),
             attachments: self.attachments_dir.iter().cloned().collect(),
@@ -714,6 +727,7 @@ ignores case.",
             proxy_mcp: proxy_url.clone(),
             run_dir: dir.clone(),
             exec_read,
+            scratch: scratch.as_ref().map(|s| s.path().to_path_buf()),
         };
         let (mut claude, mut harness_args) = match harness.tier_args(tier, &ctx) {
             Some(tier::TierArgs::Claude(c)) => (c, None),
@@ -788,6 +802,7 @@ ignores case.",
             recheck,
             capped_note,
             kerja,
+            _scratch: scratch,
             _grant: grant,
             dir,
         })
@@ -840,11 +855,13 @@ fn create_private_dir(dir: &Path) -> std::io::Result<()> {
     b.create(dir)
 }
 
-/// Remove the `run-*` folders a killed process left behind.
+/// Remove the `run-*` and scratch folders a killed process left behind.
 pub fn sweep_runs(runs_dir: &Path) {
     if let Ok(entries) = std::fs::read_dir(runs_dir) {
         for e in entries.flatten() {
-            if e.file_name().to_string_lossy().starts_with("run-") {
+            let n = e.file_name();
+            let n = n.to_string_lossy();
+            if n.starts_with("run-") || n == super::codex::SCRATCH_PARENT {
                 let _ = std::fs::remove_dir_all(e.path());
             }
         }

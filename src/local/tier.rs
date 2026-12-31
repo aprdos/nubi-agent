@@ -509,6 +509,9 @@ pub struct TierCtx {
     /// git), for CLIs whose sandbox must be told to let them be read
     /// (Codex). Empty otherwise.
     pub exec_read: Vec<std::path::PathBuf>,
+    /// Codex T1/T2 (rv-ws2 round 2 L10, palm #134): the turn's own scratch
+    /// folder, writable and the run's TMPDIR. None elsewhere.
+    pub scratch: Option<std::path::PathBuf>,
 }
 
 /// Codex tier args (WS-2, [`super::codex::codex_args`]): flags and `-c`

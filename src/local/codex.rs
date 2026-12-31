@@ -299,6 +299,7 @@ fn profile_paths<'a>(
         .chain(codex_home.iter().copied())
         .chain(ctx.attachments.iter().map(PathBuf::as_path))
         .chain(ctx.exec_read.iter().map(PathBuf::as_path))
+        .chain(ctx.scratch.as_deref())
 }
 
 /// A glob metacharacter Codex's path patterns read: `*`, `?`, `[`, `]`,
@@ -338,6 +339,14 @@ fn profile(
             roots.extend(protected_entries());
         }
         fs.push(format!("{}={{{}}}", q(":workspace_roots"), roots.join(",")));
+        // rv-ws2 round 2 L10 (palm #134): T1/T2 get the turn's scratch
+        // folder as TMPDIR. It belongs to nubi, lasts one turn and holds no
+        // user data, so "no file of the user's outside the folder" holds.
+        if tier >= Tier::T1 {
+            if let Some(s) = &ctx.scratch {
+                fs.push(format!("{}=\"write\"", q(&s.to_string_lossy())));
+            }
+        }
         // Attachments: read-only at every tier, as profile entries, never
         // `--add-dir` (which adds a writable root).
         for a in &ctx.attachments {
@@ -424,11 +433,67 @@ pub fn codex_args_with(
         args.push(c);
     }
     let note = (tier == Tier::T2).then(|| t2_note(ctx));
-    Some(CodexTierArgs {
-        args,
-        note,
-        ..Default::default()
-    })
+    let env = match (&ctx.scratch, tier >= Tier::T1) {
+        (Some(s), true) => scratch_env(s),
+        _ => Vec::new(),
+    };
+    Some(CodexTierArgs { args, env, note })
+}
+
+/// TMPDIR, TMP and TEMP all pointing at the turn's scratch folder.
+pub fn scratch_env(scratch: &Path) -> Vec<(String, String)> {
+    let v = scratch.to_string_lossy().into_owned();
+    ["TMPDIR", "TMP", "TEMP"]
+        .iter()
+        .map(|k| (k.to_string(), v.clone()))
+        .collect()
+}
+
+/// A Codex turn's scratch folder, `<runs>/codex-tmp/<turn>` (rv-ws2 round
+/// 2 L10, palm #134): new and empty, 0700, removed when the turn ends.
+/// Never under the work folder or CODEX_HOME (it is under nubi's runs
+/// folder, which is under the state root).
+#[derive(Debug)]
+pub struct ScratchDir(PathBuf);
+
+/// The folder under `runs_dir` holding the turns' scratch folders.
+pub const SCRATCH_PARENT: &str = "codex-tmp";
+
+impl ScratchDir {
+    /// Creates `<runs_dir>/codex-tmp/<turn>`; fails if it already exists.
+    pub fn create(runs_dir: &Path, turn: &str) -> std::io::Result<ScratchDir> {
+        if turn.is_empty() || turn.contains(['/', '\\']) || turn.starts_with('.') {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "bad scratch folder name",
+            ));
+        }
+        let parent = runs_dir.join(SCRATCH_PARENT);
+        let mut b = std::fs::DirBuilder::new();
+        b.recursive(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            b.mode(0o700);
+        }
+        b.create(&parent)?;
+        let dir = parent.join(turn);
+        // Not recursive: an existing folder (or link) is an error, so the
+        // folder is always new and empty.
+        b.recursive(false);
+        b.create(&dir)?;
+        Ok(ScratchDir(dir))
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for ScratchDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
 }
 
 /// T2's word to the model: git only through `nubi-git`.
@@ -867,6 +932,7 @@ pub fn probe_args(port: u16, canary: Option<&str>, cwd: &Path) -> Vec<String> {
         attachments: vec![cwd.join("attachments")],
         run_dir: cwd.join("run"),
         exec_read: vec![cwd.join("git")],
+        scratch: Some(cwd.join("scratch")),
         ..Default::default()
     };
     let state = cwd.join("state");
@@ -1111,6 +1177,7 @@ mod tests {
                 PathBuf::from("/opt/nubi-agent"),
                 PathBuf::from("/usr/bin/git"),
             ],
+            scratch: None,
         }
     }
 
@@ -1633,6 +1700,77 @@ mod tests {
             ..Default::default()
         };
         assert!(codex_args_with(Tier::T0, &ctx, state, &[]).is_some());
+    }
+
+    /// rv-ws2 round 2 L10 (palm #134): the scratch folder is writable and
+    /// TMPDIR at T1/T2 only; T0 and Chat get neither.
+    #[test]
+    fn scratch_is_writable_and_tmpdir_at_t1_t2_only() {
+        let state = Path::new("/state");
+        let mut c = ctx("/w");
+        c.scratch = Some(PathBuf::from("/state/runs/codex-tmp/run-1"));
+        let entry = format!("{}=\"write\"", q("/state/runs/codex-tmp/run-1"));
+        for t in [Tier::Chat, Tier::T0, Tier::T1, Tier::T2] {
+            let a = codex_args_in(t, &c, state).unwrap();
+            let prof = a
+                .args
+                .iter()
+                .find(|x| x.starts_with("permissions."))
+                .unwrap()
+                .clone();
+            let tmp: Vec<&str> = a
+                .env
+                .iter()
+                .filter(|(k, _)| ["TMPDIR", "TMP", "TEMP"].contains(&k.as_str()))
+                .map(|(_, v)| v.as_str())
+                .collect();
+            if t >= Tier::T1 {
+                assert!(prof.contains(&entry), "{t}: {prof}");
+                assert_eq!(tmp, vec!["/state/runs/codex-tmp/run-1"; 3], "{t}");
+            } else {
+                assert!(!prof.contains("codex-tmp"), "{t}: {prof}");
+                assert!(tmp.is_empty(), "{t}");
+            }
+        }
+        // A scratch path that reads as a glob: no mapping.
+        c.scratch = Some(PathBuf::from("/state/runs/codex-tmp/r*"));
+        assert!(codex_args_in(Tier::T1, &c, state).is_none());
+    }
+
+    /// The scratch folder is new, empty, 0700 and gone when the guard drops.
+    #[test]
+    fn scratch_dir_is_new_private_and_removed() {
+        let runs = std::env::temp_dir().join(format!(
+            "nubi-scratch-test-{}",
+            &crate::local::proxy::new_nonce()[..12]
+        ));
+        let s = ScratchDir::create(&runs, "run-a").unwrap();
+        let p = s.path().to_path_buf();
+        assert_eq!(p, runs.join(SCRATCH_PARENT).join("run-a"));
+        assert_eq!(std::fs::read_dir(&p).unwrap().count(), 0);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&p).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o700);
+        }
+        // Never reused: a second turn with the same name fails.
+        assert!(ScratchDir::create(&runs, "run-a").is_err());
+        for bad in ["", "../x", "a/b", ".hidden"] {
+            assert!(ScratchDir::create(&runs, bad).is_err(), "{bad:?}");
+        }
+        std::fs::write(p.join("f"), "x").unwrap();
+        drop(s);
+        assert!(!p.exists());
+        // A planted link in its place is refused, not followed.
+        #[cfg(unix)]
+        {
+            let target = runs.join("elsewhere");
+            std::fs::create_dir_all(&target).unwrap();
+            std::os::unix::fs::symlink(&target, runs.join(SCRATCH_PARENT).join("run-b")).unwrap();
+            assert!(ScratchDir::create(&runs, "run-b").is_err());
+        }
+        let _ = std::fs::remove_dir_all(&runs);
     }
 
     #[test]
