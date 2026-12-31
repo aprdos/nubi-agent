@@ -266,6 +266,19 @@ pub fn run_profile_name(tier: Tier) -> String {
 
 /// Where Codex keeps its login (`auth.json`): CODEX_HOME, else
 /// `~/.codex`. Denied to the sandbox below T3 (rv-ws2 L11, D11).
+/// Every Codex home a profile denies (rv-ws2 round 2 L6): CODEX_HOME when
+/// set, and `~/.codex` always (an old login left there while CODEX_HOME
+/// points elsewhere).
+pub fn codex_homes() -> Vec<PathBuf> {
+    let mut v: Vec<PathBuf> = codex_home().into_iter().collect();
+    if let Some(h) = dirs::home_dir().map(|h| h.join(".codex")) {
+        if !v.contains(&h) {
+            v.push(h);
+        }
+    }
+    v
+}
+
 pub fn codex_home() -> Option<PathBuf> {
     std::env::var_os("CODEX_HOME")
         .filter(|v| !v.is_empty())
@@ -279,11 +292,11 @@ pub fn codex_home() -> Option<PathBuf> {
 fn profile_paths<'a>(
     ctx: &'a TierCtx,
     state_root: &'a Path,
-    codex_home: Option<&'a Path>,
+    codex_home: &'a [&'a Path],
 ) -> impl Iterator<Item = &'a Path> + 'a {
     [ctx.workdir.as_path(), ctx.run_dir.as_path(), state_root]
         .into_iter()
-        .chain(codex_home)
+        .chain(codex_home.iter().copied())
         .chain(ctx.attachments.iter().map(PathBuf::as_path))
         .chain(ctx.exec_read.iter().map(PathBuf::as_path))
 }
@@ -301,7 +314,7 @@ fn profile(
     name: &str,
     ctx: &TierCtx,
     state_root: &Path,
-    codex_home: Option<&Path>,
+    codex_home: &[&Path],
 ) -> String {
     let mut fs: Vec<String> = vec![
         format!("glob_scan_max_depth={GLOB_SCAN_MAX_DEPTH}"),
@@ -313,7 +326,7 @@ fn profile(
     if !ctx.run_dir.as_os_str().is_empty() {
         fs.push(format!("{}=\"deny\"", q(&ctx.run_dir.to_string_lossy())));
     }
-    if let Some(h) = codex_home {
+    for h in codex_home {
         fs.push(format!("{}=\"deny\"", q(&h.to_string_lossy())));
     }
     if tier >= Tier::T0 {
@@ -357,7 +370,7 @@ fn tier_config(
     name: &str,
     ctx: &TierCtx,
     state_root: &Path,
-    codex_home: Option<&Path>,
+    codex_home: &[&Path],
 ) -> Vec<String> {
     let mut config = locked_config();
     if tier == Tier::Chat {
@@ -376,7 +389,9 @@ pub fn codex_args(tier: Tier, ctx: &TierCtx) -> Option<CodexTierArgs> {
 
 /// [`codex_args`] with nubi-agent's state folder given (tests).
 pub fn codex_args_in(tier: Tier, ctx: &TierCtx, state_root: &Path) -> Option<CodexTierArgs> {
-    codex_args_with(tier, ctx, state_root, codex_home().as_deref())
+    let homes = codex_homes();
+    let homes: Vec<&Path> = homes.iter().map(PathBuf::as_path).collect();
+    codex_args_with(tier, ctx, state_root, &homes)
 }
 
 /// [`codex_args_in`] with Codex's home given too (the headless suite runs
@@ -385,7 +400,7 @@ pub fn codex_args_with(
     tier: Tier,
     ctx: &TierCtx,
     state_root: &Path,
-    codex_home: Option<&Path>,
+    codex_home: &[&Path],
 ) -> Option<CodexTierArgs> {
     if ctx.kerja {
         return None;
@@ -867,7 +882,7 @@ pub fn probe_args(port: u16, canary: Option<&str>, cwd: &Path) -> Vec<String> {
             &format!("{}_probe", profile_name(t)),
             &ctx,
             &state,
-            Some(&home),
+            &[home.as_path()],
         ) {
             if !config.contains(&c) {
                 config.push(c);
@@ -1599,11 +1614,11 @@ mod tests {
                 ..Default::default()
             };
             assert!(
-                codex_args_with(Tier::T1, &ctx, state, None).is_none(),
+                codex_args_with(Tier::T1, &ctx, state, &[]).is_none(),
                 "{bad}"
             );
             assert!(
-                codex_args_with(Tier::T3, &ctx, state, None).is_some(),
+                codex_args_with(Tier::T3, &ctx, state, &[]).is_some(),
                 "{bad}"
             );
         }
@@ -1612,12 +1627,12 @@ mod tests {
             attachments: vec![PathBuf::from("/a/x*")],
             ..Default::default()
         };
-        assert!(codex_args_with(Tier::T0, &ctx, state, None).is_none());
+        assert!(codex_args_with(Tier::T0, &ctx, state, &[]).is_none());
         let ctx = TierCtx {
             workdir: PathBuf::from("/w/ok"),
             ..Default::default()
         };
-        assert!(codex_args_with(Tier::T0, &ctx, state, None).is_some());
+        assert!(codex_args_with(Tier::T0, &ctx, state, &[]).is_some());
     }
 
     #[test]
