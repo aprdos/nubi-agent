@@ -215,6 +215,7 @@ touched.
 | `opencode` | `opencode run` | `AGENTS.md` | `instructions` | per room (`--session`) | provider `baseURL` / `apiKey`; needs `--model provider/model` |
 | `amp` | `amp -x` | `AGENTS.md` | leads the prompt | — | not supported / `AMP_API_KEY` |
 | `copilot` | `copilot -p` | `AGENTS.md` | leads the prompt | — | `COPILOT_PROVIDER_BASE_URL` / `COPILOT_PROVIDER_API_KEY` |
+| `agy` | `agy --no-server -p` | `AGENTS.md` | leads the prompt | per room (`--conversation`) | `GOOGLE_GEMINI_BASE_URL` / `GEMINI_API_KEY` (with `modelProvider: gemini`) |
 
 <details>
 <summary><b>Notes per harness</b></summary>
