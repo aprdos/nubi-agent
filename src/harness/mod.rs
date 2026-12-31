@@ -33,6 +33,25 @@ pub fn claude_invocation(settings: &Settings, prompt: &str) -> Invocation {
     claude::Claude.invocation(settings, "", prompt, None)
 }
 
+/// The exact Codex argv and env a local agent's turn gets (headless
+/// acceptance, K-MULTIHARNESS WS-2): `settings.local_run` carries the
+/// tier's [`crate::local::tier::TierArgs::Codex`].
+pub fn codex_invocation(settings: &Settings, system_prompt: &str, prompt: &str) -> Invocation {
+    codex::Codex.invocation(settings, system_prompt, prompt, None)
+}
+
+/// The nonce-only MCP file a local Codex turn gets (see
+/// [`Harness::local_mcp`]).
+pub fn codex_local_mcp(mcp: &LocalMcp<'_>, run_dir: &Path) -> anyhow::Result<PathBuf> {
+    codex::Codex.local_mcp(mcp, run_dir)
+}
+
+/// The part of this process's env a Codex run inherits, filtered exactly
+/// like production.
+pub fn codex_inherited_env(pass_env: &[String]) -> Vec<(OsString, OsString)> {
+    inherited_env(std::env::vars_os(), &codex::Codex, pass_env)
+}
+
 /// One variable of the env `harness` would start with (this process's,
 /// filtered exactly like a run's), for deciding its auth mode from what the
 /// CLI gets rather than from what the service happens to have (A3: a key

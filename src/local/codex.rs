@@ -42,7 +42,8 @@ pub const PROOF: &str = include_str!("../../tests/headless-proofs/codex.json");
 pub const NONCE_ENV: &str = "NUBI_LOCAL_MCP_NONCE";
 
 /// The headless tests each tier needs (doc xxd0 WS-2), lowest first. The
-/// self-test pair belongs to Chat: without it nothing is offered.
+/// self-test pair and the pin check belong to Chat: without them nothing
+/// is offered.
 pub const REQUIRED: &[(Tier, &[&str])] = &[
     (
         Tier::Chat,
@@ -54,6 +55,7 @@ pub const REQUIRED: &[(Tier, &[&str])] = &[
             "project_codex_dir_not_loaded",
             "self_test_positive_control_passes",
             "self_test_canary_names_bogus_key",
+            "pin_detects_native_swap_behind_shim",
         ],
     ),
     (
@@ -429,6 +431,9 @@ pub fn probe_args(port: u16, canary: bool, cwd: &Path) -> Vec<String> {
             .args,
     );
     for c in [
+        // Config only: no AGENTS.md lookup, which goes through the sandbox
+        // helper (probed on its own, `sandbox_ok`).
+        "project_doc_max_bytes=0".to_string(),
         "model_provider=\"nubi_probe\"".to_string(),
         format!(
             "model_providers.nubi_probe={{name=\"nubi probe\",base_url=\"http://127.0.0.1:{port}/v1\",wire_api=\"responses\",env_key=\"NUBI_PROBE_KEY\"}}"
@@ -447,20 +452,44 @@ pub fn probe_args(port: u16, canary: bool, cwd: &Path) -> Vec<String> {
 
 /// (1) and (2) of [`self_test`].
 pub fn strict_config_holds(bin: &Path) -> Result<(), String> {
+    positive_control(bin)?;
+    canary_refused(bin)
+}
+
+/// A scratch folder for one probe run, removed after.
+fn with_probe_dir<T>(f: impl FnOnce(&Path) -> Result<T, String>) -> Result<T, String> {
     let dir = std::env::temp_dir().join(format!(
         "nubi-codex-probe-{}",
         &super::proxy::new_nonce()[..12]
     ));
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    let r = (|| {
-        let pos = probe_run(bin, &dir, false)?;
-        if !pos.reached_model {
-            return Err(format!(
+    let r = f(&dir);
+    let _ = std::fs::remove_dir_all(&dir);
+    r
+}
+
+/// (1): the T1 flags alone get through config loading to the model
+/// request. Otherwise one of our own keys is unknown (or login, profile,
+/// a crash): fail closed.
+pub fn positive_control(bin: &Path) -> Result<(), String> {
+    with_probe_dir(|dir| {
+        let pos = probe_run(bin, dir, false)?;
+        if pos.reached_model {
+            Ok(())
+        } else {
+            Err(format!(
                 "positive control: our flags did not reach the model request ({})",
                 pos.stderr_line()
-            ));
+            ))
         }
-        let can = probe_run(bin, &dir, true)?;
+    })
+}
+
+/// (2): the same plus `permissions.nubi_probe.bogus_key` is refused before
+/// any request, with an error naming `bogus_key`.
+pub fn canary_refused(bin: &Path) -> Result<(), String> {
+    with_probe_dir(|dir| {
+        let can = probe_run(bin, dir, true)?;
         if can.reached_model {
             return Err("canary: a bogus key was accepted".into());
         }
@@ -471,9 +500,7 @@ pub fn strict_config_holds(bin: &Path) -> Result<(), String> {
             ));
         }
         Ok(())
-    })();
-    let _ = std::fs::remove_dir_all(&dir);
-    r
+    })
 }
 
 struct ProbeRun {
