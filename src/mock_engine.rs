@@ -70,6 +70,15 @@ pub struct MockState {
     pub storage_auth: Vec<Option<String>>,
     /// Where `/content` redirects to; set by `start`.
     pub storage_base: String,
+    /// Body of `GET /agents/{agent}/local-settings`; None answers 404.
+    pub local_settings: Option<Value>,
+    /// `GET /rooms/{room}` bodies by room id; unknown rooms 404.
+    pub room_details: HashMap<String, Value>,
+    /// Every `POST /rooms` body, in order.
+    pub created_works: Vec<Value>,
+    /// What the next `POST /rooms` answers instead of `201 {"id":
+    /// "work-N"}`: status and body.
+    pub create_failures: Vec<(u16, Value)>,
 }
 
 pub struct MockEngine {
@@ -86,7 +95,15 @@ impl MockEngine {
     pub async fn start(state: MockState) -> Self {
         let state = Arc::new(Mutex::new(state));
         let app = Router::new()
-            .route("/v1/spaces/{space}/rooms", get(list_rooms))
+            .route(
+                "/v1/spaces/{space}/rooms",
+                get(list_rooms).post(create_room),
+            )
+            .route("/v1/spaces/{space}/rooms/{room}", get(room_detail))
+            .route(
+                "/v1/spaces/{space}/agents/{agent}/local-settings",
+                get(local_settings),
+            )
             .route("/v1/spaces/{space}/skills/{room}/prompt", get(skill_prompt))
             .route("/v1/spaces/{space}/agents/{agent}/mandate", get(mandate))
             .route("/v1/spaces/{space}/agents/{agent}", get(agent_card))
@@ -131,6 +148,31 @@ async fn list_rooms(State(s): Shared, Query(q): Query<HashMap<String, String>>) 
     let mut s = s.lock().unwrap();
     s.room_queries.push(q);
     Json(Value::Array(s.skill_rooms.clone()))
+}
+
+async fn create_room(State(s): Shared, Json(body): Json<Value>) -> Response {
+    let mut s = s.lock().unwrap();
+    s.created_works.push(body);
+    if !s.create_failures.is_empty() {
+        let (code, body) = s.create_failures.remove(0);
+        return (StatusCode::from_u16(code).unwrap(), Json(body)).into_response();
+    }
+    let id = format!("work-{}", s.created_works.len());
+    (StatusCode::CREATED, Json(json!({"id": id}))).into_response()
+}
+
+async fn room_detail(State(s): Shared, Path((_space, room)): Path<(String, String)>) -> Response {
+    match s.lock().unwrap().room_details.get(&room) {
+        Some(v) => Json(v.clone()).into_response(),
+        None => (StatusCode::NOT_FOUND, Json(json!({"error": "not found"}))).into_response(),
+    }
+}
+
+async fn local_settings(State(s): Shared) -> Response {
+    match s.lock().unwrap().local_settings.clone() {
+        Some(v) => Json(v).into_response(),
+        None => (StatusCode::NOT_FOUND, Json(json!({"error": "not found"}))).into_response(),
+    }
 }
 
 async fn skill_prompt(State(s): Shared, Path((_space, room)): Path<(String, String)>) -> Response {

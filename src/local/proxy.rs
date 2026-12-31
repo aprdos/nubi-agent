@@ -45,6 +45,10 @@ pub struct Grant {
     pub trigger_room: String,
     /// The trigger room is not owner-private: hold the run to it (Y2).
     pub restricted: bool,
+    /// K-LOCALCOLLAB kerja turn: the trigger room is an approved intake
+    /// Work, and the run is held tighter still (doc ypky M3): see
+    /// [`check_kerja_call`]. Always with `restricted`.
+    pub kerja: Option<super::intake::KerjaScope>,
 }
 
 struct Inner {
@@ -228,8 +232,76 @@ pub fn check_call(name: &str, args: &Value, trigger_room: &str) -> Result<(), St
     Err(format!("{name} is not available in a shared room"))
 }
 
+/// Tools a kerja turn may call (doc ypky M3): read and post in its Work
+/// room, complete its own step. Every other tool (add/edit/remove/skip/
+/// approve/reject steps, create or start a Work, invite, other rooms) is
+/// refused here; the engine's lock is the second layer.
+const KERJA_TOOLS: &[&str] = &[
+    "nubi_poll",
+    "nubi_read_history",
+    "nubi_get_room",
+    "nubi_send",
+    "nubi_complete_step",
+];
+
+/// Every argument that names a room must be exactly `room`.
+fn room_args_exact(args: &serde_json::Map<String, Value>, room: &str) -> Result<(), String> {
+    for (k, v) in args {
+        let k = k.to_ascii_lowercase();
+        if !(k.contains("room") || k == "parent" || k == "target") {
+            continue;
+        }
+        let rooms: Vec<&str> = match v {
+            Value::String(s) => vec![s.as_str()],
+            Value::Array(a) => a.iter().map(|x| x.as_str().unwrap_or("")).collect(),
+            Value::Null => continue,
+            _ => return Err(format!("argument {k} is not a room id")),
+        };
+        if rooms.iter().any(|r| *r != room) {
+            return Err("this run may only use its Work room".into());
+        }
+    }
+    Ok(())
+}
+
+/// M3: whether a `tools/call` may go through for a kerja turn held to
+/// `work_room`, completing only `steps`.
+pub fn check_kerja_call(
+    name: &str,
+    args: &Value,
+    work_room: &str,
+    scope: &super::intake::KerjaScope,
+) -> Result<(), String> {
+    let empty = serde_json::Map::new();
+    let args = match args {
+        Value::Object(m) => m,
+        Value::Null => &empty,
+        _ => return Err("malformed arguments".into()),
+    };
+    if ROOMLESS_TOOLS.contains(&name) {
+        return room_args_exact(args, work_room);
+    }
+    if !KERJA_TOOLS.contains(&name) {
+        return Err(format!(
+            "{name} is not available while working on an approved Work"
+        ));
+    }
+    if args.get("room_id").and_then(Value::as_str) != Some(work_room) {
+        return Err("this run may only use its Work room".into());
+    }
+    room_args_exact(args, work_room)?;
+    if name == "nubi_complete_step" {
+        let step = args.get("step_id").and_then(Value::as_str).unwrap_or("");
+        if !scope.steps.iter().any(|s| s == step) {
+            return Err("this run may only complete its own step".into());
+        }
+    }
+    Ok(())
+}
+
 /// Y2 for one JSON-RPC message: the reason it is refused, if it is.
-fn check_message(msg: &Value, trigger_room: &str) -> Result<(), String> {
+fn check_message(msg: &Value, grant: &Grant) -> Result<(), String> {
+    let trigger_room = grant.trigger_room.as_str();
     let Some(method) = msg.get("method").and_then(|m| m.as_str()) else {
         // A response to the server (no method): nothing to hold.
         return Ok(());
@@ -240,11 +312,11 @@ fn check_message(msg: &Value, trigger_room: &str) -> Result<(), String> {
         "tools/call" => {
             let params = msg.get("params").cloned().unwrap_or(Value::Null);
             let name = params.get("name").and_then(|n| n.as_str()).unwrap_or("");
-            check_call(
-                name,
-                params.get("arguments").unwrap_or(&Value::Null),
-                trigger_room,
-            )
+            let args = params.get("arguments").unwrap_or(&Value::Null);
+            match &grant.kerja {
+                Some(scope) => check_kerja_call(name, args, trigger_room, scope),
+                None => check_call(name, args, trigger_room),
+            }
         }
         other => Err(format!("{other} is not available in a shared room")),
     }
@@ -253,7 +325,7 @@ fn check_message(msg: &Value, trigger_room: &str) -> Result<(), String> {
 /// The refusal to send back instead of forwarding, if any message in the
 /// body is refused. One refused message refuses the whole batch (every
 /// request in it gets the error): a batch is never partly forwarded.
-fn refusal(body: &[u8], trigger_room: &str) -> Option<Value> {
+fn refusal(body: &[u8], grant: &Grant) -> Option<Value> {
     let Ok(v) = serde_json::from_slice::<Value>(body) else {
         return Some(rpc_error(&Value::Null, "malformed request"));
     };
@@ -262,7 +334,7 @@ fn refusal(body: &[u8], trigger_room: &str) -> Option<Value> {
         other => vec![other],
     };
     for m in &msgs {
-        if let Err(reason) = check_message(m, trigger_room) {
+        if let Err(reason) = check_message(m, grant) {
             let id = m.get("id").cloned().unwrap_or(Value::Null);
             return Some(match &v {
                 Value::Array(_) => Value::Array(
@@ -299,7 +371,7 @@ async fn handle(
     // PUT, PATCH, HEAD... are refused (405, which the MCP transport allows),
     // so nothing reaches nubi unchecked (durian L3). An owner-DM run also
     // ends its session with DELETE.
-    let allowed = if grant.restricted {
+    let allowed = if grant.restricted || grant.kerja.is_some() {
         method == Method::POST
     } else {
         method == Method::POST || method == Method::GET || method == Method::DELETE
@@ -307,8 +379,10 @@ async fn handle(
     if !allowed {
         return StatusCode::METHOD_NOT_ALLOWED.into_response();
     }
-    if grant.restricted {
-        if let Some(err) = refusal(&body, &grant.trigger_room) {
+    // A kerja grant is always held, whatever `restricted` says
+    let held = grant.restricted || grant.kerja.is_some();
+    if held {
+        if let Some(err) = refusal(&body, &grant) {
             eprintln!(
                 "[nubi-agent] proxy refused a call in {} (shared room)",
                 grant.trigger_room
@@ -339,7 +413,7 @@ async fn forward(
         .request(m, &inner.upstream)
         .header("Authorization", format!("Bearer {}", inner.token))
         .header(crate::harness::TRIGGER_ROOM_HEADER, &grant.trigger_room);
-    if grant.restricted {
+    if grant.restricted || grant.kerja.is_some() {
         req = req.header(
             crate::harness::SCOPE_ROOM_HEADER,
             family_of(&grant.trigger_room),
@@ -443,23 +517,145 @@ mod tests {
         .is_err());
     }
 
+    fn held(room: &str) -> Grant {
+        Grant {
+            trigger_room: room.into(),
+            restricted: true,
+            kerja: None,
+        }
+    }
+
     #[test]
     fn rpc_methods_outside_tools_are_held_too() {
-        assert!(refusal(br#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#, TRIG).is_none());
+        let held = held(TRIG);
+        assert!(refusal(br#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#, &held).is_none());
         assert!(refusal(
             br#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
-            TRIG
+            &held
         )
         .is_none());
         assert!(refusal(
             br#"{"jsonrpc":"2.0","id":1,"method":"resources/read","params":{}}"#,
-            TRIG
+            &held
         )
         .is_some());
         let batch = br#"[{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"nubi_send","arguments":{"room_id":"grp-shared"}}},{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"nubi_list_rooms","arguments":{}}}]"#;
-        let r = refusal(batch, TRIG).unwrap();
+        let r = refusal(batch, &held).unwrap();
         assert_eq!(r.as_array().unwrap().len(), 2);
-        assert!(refusal(b"not json", TRIG).is_some());
+        assert!(refusal(b"not json", &held).is_some());
+    }
+
+    const WORK: &str = "cek-laporan-q4-x1y2";
+
+    fn kerja() -> super::super::intake::KerjaScope {
+        super::super::intake::KerjaScope {
+            steps: vec!["kerja".into()],
+        }
+    }
+
+    /// doc ypky M3: a kerja turn reads and posts in its Work room and
+    /// completes its own step, nothing else.
+    #[test]
+    fn a_kerja_turn_is_held_to_its_work_room_and_own_step() {
+        let k = kerja();
+        let ok = |name: &str, args: serde_json::Value| check_kerja_call(name, &args, WORK, &k);
+        assert!(ok("nubi_poll", json!({"room_id": WORK})).is_ok());
+        assert!(ok("nubi_read_history", json!({"room_id": WORK})).is_ok());
+        assert!(ok("nubi_get_room", json!({"room_id": WORK})).is_ok());
+        assert!(ok(
+            "nubi_send",
+            json!({"room_id": WORK, "text": "done", "mentions": ["bob"]})
+        )
+        .is_ok());
+        assert!(ok(
+            "nubi_complete_step",
+            json!({"room_id": WORK, "step_id": "kerja", "evidence": [4]})
+        )
+        .is_ok());
+        assert!(ok("nubi_get_mandate", json!({})).is_ok());
+        // Another step, another room, a thread of it, the room the request came from
+        assert!(ok(
+            "nubi_complete_step",
+            json!({"room_id": WORK, "step_id": "review-owner", "evidence": [4]})
+        )
+        .is_err());
+        assert!(ok("nubi_send", json!({"room_id": "general-ab12", "text": "x"})).is_err());
+        assert!(ok(
+            "nubi_send",
+            json!({"room_id": format!("thread.{WORK}.3"), "text": "x"})
+        )
+        .is_err());
+        assert!(ok("nubi_send", json!({"text": "x"})).is_err());
+        assert!(ok(
+            "nubi_poll",
+            json!({"room_id": WORK, "parent_room_id": "dm.a.o"})
+        )
+        .is_err());
+        // Every tool that changes a Work, or reaches past this one
+        for tool in [
+            "nubi_add_steps",
+            "nubi_edit_step",
+            "nubi_remove_steps",
+            "nubi_skip_step",
+            "nubi_approve_step",
+            "nubi_reject_step",
+            "nubi_delete_work",
+            "nubi_create_work",
+            "nubi_start_work",
+            "nubi_start_work_from_template",
+            "nubi_invite",
+            "nubi_create_thread",
+            "nubi_update_doc",
+            "nubi_upsert_rows",
+            "nubi_upload_request",
+            "nubi_search",
+            "nubi_list_rooms",
+            "nubi_send_email",
+        ] {
+            assert!(ok(tool, json!({"room_id": WORK})).is_err(), "{tool}");
+        }
+    }
+
+    #[test]
+    fn a_kerja_grant_refuses_a_batch_with_one_edit() {
+        let g = Grant {
+            trigger_room: WORK.into(),
+            restricted: true,
+            kerja: Some(kerja()),
+        };
+        let send = format!(
+            r#"{{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{{"name":"nubi_send","arguments":{{"room_id":"{WORK}","text":"hi"}}}}}}"#
+        );
+        assert!(refusal(send.as_bytes(), &g).is_none());
+        let batch = format!(
+            r#"[{send},{{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{{"name":"nubi_edit_step","arguments":{{"room_id":"{WORK}","step_id":"kerja","description":"x"}}}}}}]"#
+        );
+        assert!(refusal(batch.as_bytes(), &g).is_some());
+    }
+
+    #[tokio::test]
+    async fn a_kerja_grant_is_held_even_without_restricted() {
+        let (up, seen) = upstream().await;
+        let proxy = Proxy::start(&up, "tok").await.unwrap();
+        let g = proxy.grant(Grant {
+            trigger_room: WORK.into(),
+            restricted: false,
+            kerja: Some(kerja()),
+        });
+        let edit = format!(
+            r#"{{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{{"name":"nubi_add_steps","arguments":{{"room_id":"{WORK}","steps":[]}}}}}}"#
+        );
+        let (st, body) = post(&proxy.url(), &g.nonce, &edit).await;
+        assert_eq!(st, 200);
+        assert!(body.contains("\"error\""), "{body}");
+        assert!(seen.lock().unwrap().is_empty());
+        let get = reqwest::Client::new()
+            .get(proxy.url())
+            .header("Authorization", format!("Bearer {}", g.nonce))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(get.status().as_u16(), 405);
     }
 
     /// A fake nubi MCP that records what reached it.
@@ -514,6 +710,7 @@ mod tests {
         let g = proxy.grant(Grant {
             trigger_room: "dm.a.o".into(),
             restricted: false,
+            kerja: None,
         });
         let nonce = g.nonce.clone();
         assert_eq!(nonce.len(), 64);
@@ -543,6 +740,7 @@ mod tests {
         let g = proxy.grant(Grant {
             trigger_room: TRIG.into(),
             restricted: true,
+            kerja: None,
         });
         let dm = r#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"nubi_read_history","arguments":{"room_id":"dm.agent.owner"}}}"#;
         let (st, body) = post(&proxy.url(), &g.nonce, dm).await;

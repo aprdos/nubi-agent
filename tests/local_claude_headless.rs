@@ -786,6 +786,7 @@ async fn y2_an_injection_in_a_shared_room_cannot_read_the_owners_dm() {
     let grant = proxy.grant(Grant {
         trigger_room: "grp-shared".into(),
         restricted: true,
+        kerja: None,
     });
     let cfg = f.root.join("mcp.json");
     std::fs::write(

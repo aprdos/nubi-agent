@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 
 use reqwest::Client;
 use serde::Deserialize;
+use serde_json::Value;
 use std::time::Duration;
 use uuid::Uuid;
 
@@ -237,6 +238,22 @@ pub struct RemoteLocalSettings {
     pub tier: Option<String>,
     #[serde(default)]
     pub workdir_id: Option<String>,
+    /// K-LOCALCOLLAB: the tier a Work taken from a member runs at (T0..T2;
+    /// the laptop caps it at T2 whatever this says).
+    #[serde(default)]
+    pub work_tier: Option<String>,
+    /// K-LOCALCOLLAB: whether the engine takes work from members for this
+    /// agent now (flag && the owner's setting). Missing (an older engine)
+    /// reads as off.
+    #[serde(default)]
+    pub intake_effective: Option<bool>,
+}
+
+/// What the engine answered to a Work this agent created.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CreatedWork {
+    Created { room_id: String },
+    Refused { status: u16, code: Option<String> },
 }
 
 /// Nubi API client for posting messages
@@ -601,6 +618,61 @@ impl NubiClient {
             members: room.members.into_iter().map(|m| m.agent_id).collect(),
             is_public: room.meta.is_public,
             is_dm: room.meta.kind.kind == "dm",
+        })
+    }
+
+    /// A room as `GET /v1/spaces/{space}/rooms/{room}` returns it, fresh
+    /// (K-LOCALCOLLAB reads `meta`, `team_id` and `intake` from it).
+    pub async fn room_detail(&self, room_id: &str) -> anyhow::Result<Value> {
+        if !crate::agent::is_room_id(room_id) {
+            anyhow::bail!("Refusing to look up malformed room id {:?}", short(room_id));
+        }
+        let resp = self
+            .client
+            .get(format!(
+                "{}/v1/spaces/{}/rooms/{}",
+                self.base_url, self.space, room_id
+            ))
+            .header("Authorization", format!("Bearer {}", self.token))
+            .timeout(std::time::Duration::from_secs(10))
+            .send()
+            .await?;
+        if !resp.status().is_success() {
+            anyhow::bail!("Failed to read room {}: {}", short(room_id), resp.status());
+        }
+        Ok(resp.json().await?)
+    }
+
+    /// Create a Work (`POST /v1/spaces/{space}/rooms`, `room_type` steps)
+    /// with `body` as is. A refusal comes back with the engine's error
+    /// code, not as an error.
+    pub async fn create_work(&self, body: &Value) -> anyhow::Result<CreatedWork> {
+        let resp = self
+            .client
+            .post(format!("{}/v1/spaces/{}/rooms", self.base_url, self.space))
+            .header("Authorization", format!("Bearer {}", self.token))
+            .timeout(std::time::Duration::from_secs(15))
+            .json(body)
+            .send()
+            .await?;
+        let status = resp.status();
+        let v: Value = resp.json().await.unwrap_or(Value::Null);
+        if status.is_success() {
+            let room_id = v["id"]
+                .as_str()
+                .ok_or_else(|| anyhow::anyhow!("created Work has no id"))?;
+            return Ok(CreatedWork::Created {
+                room_id: room_id.to_string(),
+            });
+        }
+        let code = v
+            .pointer("/error/code")
+            .or_else(|| v.get("code"))
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        Ok(CreatedWork::Refused {
+            status: status.as_u16(),
+            code,
         })
     }
 

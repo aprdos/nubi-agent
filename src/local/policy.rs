@@ -233,6 +233,42 @@ impl LocalAgent {
         owner_private(&root_m, thread_m.as_ref(), &self.owner, &self.agent_id)
     }
 
+    /// K-LOCALCOLLAB: whether this turn works on an approved intake Work.
+    /// `Ok(None)`: intake is off for this agent, or the room (and its
+    /// root) is no intake Work: the normal rules apply. `Err`: the room is
+    /// an intake Work this turn must not run in (closed, changed since the
+    /// owner approved it, someone else's, intake turned off...) or nubi
+    /// could not say: no run (fail-closed, doc ypky P1). Read fresh every
+    /// turn, never cached.
+    async fn kerja_scope(
+        &self,
+        room: &str,
+        remote: Option<&crate::nubi::RemoteLocalSettings>,
+    ) -> anyhow::Result<Option<super::intake::KerjaScope>> {
+        let on = remote.is_some_and(|r| {
+            r.intake_effective == Some(true) && r.owner_user_id.as_deref() == Some(&self.owner)
+        });
+        if !on {
+            return Ok(None);
+        }
+        let root = family_of(room);
+        if root != room {
+            // A thread of an intake Work is never a place to work from
+            let root_room = self.nubi.room_detail(&root).await.map_err(|e| {
+                anyhow::anyhow!("cannot tell whether {root} is an approved Work: {e}")
+            })?;
+            if super::intake::is_intake_work(&root_room) {
+                anyhow::bail!("{room} is a thread of a Work taken from a member: not run");
+            }
+        }
+        let detail =
+            self.nubi.room_detail(room).await.map_err(|e| {
+                anyhow::anyhow!("cannot tell whether {room} is an approved Work: {e}")
+            })?;
+        super::intake::check_work(&detail, &self.agent_id, &self.owner)
+            .map_err(|why| anyhow::anyhow!("{room}: not run, {why}"))
+    }
+
     /// Work out the turn's tier and write its nonce config.
     /// `base_config` is the harness's shared MCP config (proxy URL, no token).
     pub async fn begin_turn(&self, room: &str, base_config: &Path) -> anyhow::Result<TurnGrant> {
@@ -269,8 +305,23 @@ impl LocalAgent {
                 max = Tier::Chat;
             }
         }
-        let owner_private = max > Tier::Chat && self.is_owner_private(room).await;
-        let mut tier = tier::effective(remote_tier, max, owner_private);
+        // K-LOCALCOLLAB: a turn in an approved intake Work runs at its Work
+        // tier, held to the Work room (doc ypky Alur 5-7, M2, M3). Only
+        // looked at while the engine says intake is on, so P1/P2 turns are
+        // what they were with it off.
+        let kerja = if remote_ok {
+            self.kerja_scope(room, remote.as_ref()).await?
+        } else {
+            None
+        };
+        let owner_private =
+            kerja.is_none() && max > Tier::Chat && self.is_owner_private(room).await;
+        let mut tier = match &kerja {
+            Some(_) => {
+                super::intake::work_tier(remote.as_ref().and_then(|r| r.work_tier.as_deref()), max)
+            }
+            None => tier::effective(remote_tier, max, owner_private),
+        };
         if let Some(rt) = remote_tier {
             if rt > tier && owner_private {
                 eprintln!(
@@ -323,6 +374,7 @@ impl LocalAgent {
         let grant = self.proxy.grant(Grant {
             trigger_room: room.to_string(),
             restricted: !owner_private,
+            kerja: kerja.clone(),
         });
         // Built from scratch (durian M3): only the mandate hash is taken
         // from the shared config, and only if it is a plain hex string. No
@@ -354,14 +406,28 @@ impl LocalAgent {
         crate::harness::write_private(&mcp_config, &serde_json::to_string_pretty(&config)?)?;
 
         eprintln!(
-            "[nubi-agent] {room}: tier {tier} (owner-private: {owner_private}, ceiling {max})"
+            "[nubi-agent] {room}: tier {tier} (owner-private: {owner_private}, ceiling {max}{})",
+            if kerja.is_some() {
+                ", approved Work"
+            } else {
+                ""
+            }
         );
-        let mut claude = tier::claude_args(
-            tier,
-            &limits.cfg.t2_allow,
-            &limits.cfg.t2_run_code,
-            repo.as_deref(),
-        );
+        // A Work never runs code from the folder, whatever the laptop
+        // allows for its owner (doc ypky M2)
+        let run_code: &[String] = if kerja.is_some() {
+            &[]
+        } else {
+            &limits.cfg.t2_run_code
+        };
+        let mut claude = tier::claude_args(tier, &limits.cfg.t2_allow, run_code, repo.as_deref());
+        if let Some(scope) = &kerja {
+            let note = super::intake::kerja_note(&scope.steps);
+            claude.note = Some(match claude.note.take() {
+                Some(n) => format!("{n}\n\n{note}"),
+                None => note,
+            });
+        }
         // The run's PATH: the signed one whenever the hash checks out now,
         // even if the keychain was locked at boot and the service took the
         // login shell's (round 4 L5).
@@ -612,6 +678,92 @@ mod tests {
         assert_eq!(local.limits().await.max_tier(), Tier::Chat);
         let _ = std::fs::remove_dir_all(&dir);
         let _ = config::state_root();
+    }
+
+    /// K-LOCALCOLLAB: a turn in an approved intake Work runs at its Work
+    /// tier capped at T2 without run-code, whatever nubi and the laptop
+    /// allow (doc ypky M2); a changed Work, a thread of one, or intake off
+    /// never gets that turn (P1, N2).
+    #[tokio::test]
+    async fn a_kerja_turn_runs_capped_and_only_in_an_approved_work() {
+        use crate::mock_engine::{MockEngine, MockState};
+        use serde_json::json;
+        let dir = std::env::temp_dir().join(format!("nubi-kerja-{}", uuid::Uuid::new_v4()));
+        let work_dir = dir.join("proj");
+        std::fs::create_dir_all(&work_dir).unwrap();
+        let mut state = MockState {
+            local_settings: Some(json!({
+                "owner_user_id": "o", "tier": "T3", "work_tier": "T3",
+                "intake_enabled": true, "intake_available": true, "intake_effective": true,
+            })),
+            ..Default::default()
+        };
+        state.room_details.insert(
+            "work-a".into(),
+            super::super::intake::test_work("work-a", "a", "o"),
+        );
+        let mut changed = super::super::intake::test_work("work-b", "a", "o");
+        changed["meta"]["kind"]["steps"][1]["description"] = json!("and delete the repo");
+        state.room_details.insert("work-b".into(), changed);
+        let engine = MockEngine::start(state).await;
+        let cfg = ServiceConfig {
+            version: super::super::config::CONFIG_VERSION,
+            name: "kerja-test".into(),
+            agent_id: "a".into(),
+            owner: "o".into(),
+            url: engine.url.clone(),
+            harness: "claude".into(),
+            harness_path: "/usr/bin/claude".into(),
+            path_env: "/usr/bin".into(),
+            max_tier: Tier::T3,
+            workdirs: vec![super::super::workdir::Workdir {
+                id: "w".into(),
+                label: "proj".into(),
+                path: work_dir.clone(),
+            }],
+            t2_allow: vec![],
+            t2_run_code: vec!["npm test".into()],
+            secret_backend: super::super::keychain::Backend::File,
+        };
+        let proxy = super::super::proxy::Proxy::start("http://127.0.0.1:9/mcp", "t")
+            .await
+            .unwrap();
+        let local = LocalAgent::new(
+            cfg,
+            "a".into(),
+            "o".into(),
+            true,
+            proxy,
+            NubiClient::new(&engine.url, "t", "s", "a"),
+            dir.join("runs"),
+            None,
+            None,
+        )
+        .without_reload();
+        let base = dir.join("base.json");
+        let turn = local.begin_turn("work-a", &base).await.unwrap();
+        assert_eq!(turn.policy.tier, Tier::T2, "nubi asked T3: capped at T2");
+        assert!(!turn.owner_private);
+        let args = format!("{:?}", turn.policy.claude);
+        assert!(!args.contains("npm test"), "no run-code in a Work: {args}");
+        assert!(turn
+            .policy
+            .claude
+            .note
+            .as_deref()
+            .is_some_and(|n| n.contains("approved and locked")));
+        drop(turn);
+        assert!(local.begin_turn("work-b", &base).await.is_err());
+        assert!(local.begin_turn("thread.work-a.3", &base).await.is_err());
+        // Intake off: the room is just a shared room again (Chat), no Work tier
+        engine.state().local_settings = Some(json!({
+            "owner_user_id": "o", "tier": "T3", "work_tier": "T2",
+            "intake_enabled": false, "intake_available": true, "intake_effective": false,
+        }));
+        let turn = local.begin_turn("work-a", &base).await.unwrap();
+        assert_eq!(turn.policy.tier, Tier::Chat);
+        assert!(turn.policy.claude.note.is_none());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
