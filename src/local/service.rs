@@ -246,6 +246,10 @@ async fn install(
     let (path_env, _) = super::detect::login_path().await;
     let harness_path = super::detect::which("claude", &path_env)
         .ok_or_else(|| anyhow::anyhow!("Harness not found: install Claude Code and log in once"))?;
+    // e2e F1: an old CLI would install fine and fail on the first request
+    super::detect::claude_supported(&harness_path, &path_env)
+        .await
+        .map_err(anyhow::Error::msg)?;
     let mut cfg = ServiceConfig {
         version: CONFIG_VERSION,
         name: name.to_string(),
@@ -1267,6 +1271,24 @@ async fn run_locked(name: &str) -> anyhow::Result<()> {
             "Harness not found at {} (run detect again)",
             cfg.harness_path.display()
         )));
+    }
+    // e2e F1: the CLI the runs will use (service.json's when it checks out,
+    // else the one on PATH) must take `--restricted`; an older one is
+    // updated by its owner, not fixed by restarting
+    let path_env = std::env::var("PATH").unwrap_or_default();
+    let harness = if integrity_ok {
+        Some(cfg.harness_path.clone())
+    } else {
+        super::detect::which("claude", &path_env)
+    };
+    let Some(harness) = harness else {
+        return Err(permanent(
+            "Harness not found: install Claude Code and log in once",
+        ));
+    };
+    match super::detect::claude_supported(&harness, &path_env).await {
+        Ok(v) => eprintln!("[nubi-agent] Claude Code {v} at {}", harness.display()),
+        Err(why) => return Err(permanent(why)),
     }
     let nubi = match crate::nubi::NubiClient::connect(&secret.url, &secret.token).await {
         Ok(n) => n,

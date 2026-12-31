@@ -794,6 +794,9 @@ enum Outcome {
     Posted,
     /// The model answered through tools and asked for nothing to be posted.
     Tools,
+    /// A kerja run delivered through a tool (its step was completed while
+    /// it ran), so its final reply was not posted (e2e F2).
+    Delivered,
     Failed,
 }
 
@@ -802,6 +805,7 @@ impl Outcome {
         match self {
             Outcome::Posted => "posted",
             Outcome::Tools => "tools",
+            Outcome::Delivered => "delivered",
             Outcome::Failed => "failed",
         }
     }
@@ -1862,6 +1866,15 @@ impl Shared {
     /// Whether a local agent's note of `kind` is due in `room_id`: once per
     /// room an hour apart. Records it as said when it is.
     fn local_note_due(&self, kind: &str, room_id: &str) -> bool {
+        self.local_note_check(kind, room_id, true)
+    }
+
+    /// [`Self::local_note_due`] without recording it as said.
+    fn local_note_pending(&self, kind: &str, room_id: &str) -> bool {
+        self.local_note_check(kind, room_id, false)
+    }
+
+    fn local_note_check(&self, kind: &str, room_id: &str, record: bool) -> bool {
         const NOTE_EVERY_MS: u64 = 3600 * 1000;
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -1872,7 +1885,9 @@ impl Shared {
         match notes.get(&key) {
             Some(&at) if now.saturating_sub(at) < NOTE_EVERY_MS => false,
             _ => {
-                notes.insert(key, now);
+                if record {
+                    notes.insert(key, now);
+                }
                 true
             }
         }
@@ -1903,7 +1918,12 @@ impl Shared {
                     "[nubi-agent] {room_id}: not run, {} is not the owner",
                     entry.sender
                 );
-                if self.local_note_due("owner", room_id) {
+                // e2e F5: a bot hears nothing (no bot-to-bot chatter); a
+                // card that cannot be read keeps the note, as before
+                if self.local_note_pending("owner", room_id)
+                    && !matches!(self.nubi.is_bot(&entry.sender).await, Ok(true))
+                    && self.local_note_due("owner", room_id)
+                {
                     self.post_note(
                         room_id,
                         "I'm a local agent on my owner's computer and only take requests from them.",
@@ -3289,6 +3309,8 @@ impl Shared {
         // A Work taken from a member that may not run now: final and
         // silent, never tried again or apologised for (durian #85 L7)
         let mut refused = false;
+        let mut delivered = false;
+        let mut mandate_changed = false;
         let outcome: Result<RunOutput, String> = loop {
             runs += 1;
             if runs > 1 {
@@ -3393,8 +3415,13 @@ impl Shared {
                 // only cost money.
                 Ok(out) if !out.is_error => break Err("the model produced no reply twice".into()),
                 Ok(out) => out.error.unwrap_or_else(|| "the run failed".into()),
+                Err(e) if crate::local::intake::is_delivered(&e) => {
+                    delivered = true;
+                    break Err(e.to_string());
+                }
                 Err(e) if crate::local::intake::is_refused(&e) => {
                     refused = true;
+                    mandate_changed = crate::local::intake::is_mandate_changed(&e);
                     break Err(e.to_string());
                 }
                 Err(e) => e.to_string(),
@@ -3438,8 +3465,33 @@ impl Shared {
 
         let out = match outcome {
             Ok(out) => out,
+            Err(cause) if delivered => {
+                steering.give_back(all.split_off(triggers.len()));
+                self.buffer.lock().unwrap().mark_responded(room_id);
+                self.journal_append(
+                    room_id,
+                    &format!(
+                        "#{} from {}: answered via tools: {}",
+                        newest.index, newest.sender, cause
+                    ),
+                );
+                self.log_turn(
+                    room_id,
+                    newest.index,
+                    Outcome::Delivered,
+                    runs,
+                    started.elapsed().as_millis() as u64,
+                    None,
+                    session_kind,
+                );
+                self.status_end(room_id, "answered via tools");
+                return Ok(TurnEnd::Answered);
+            }
             Err(cause) if refused => {
                 eprintln!("[nubi-agent] Not run in {}: {}", room_id, cause);
+                if mandate_changed {
+                    self.mandate_notice(room_id).await;
+                }
                 steering.give_back(all.split_off(triggers.len()));
                 self.buffer.lock().unwrap().mark_responded(room_id);
                 self.journal_append(
@@ -3637,12 +3689,17 @@ impl Shared {
                         &per_model_usage(&out, self.config.llm_model.as_deref()),
                     ),
                 });
-                let posted = self.nubi.send(room_id, &msg).await;
+                let posted = self.nubi.send_indexed(room_id, &msg).await;
                 // The room took a turn whether or not the post landed, so
                 // the cooldown applies either way.
                 self.buffer.lock().unwrap().mark_responded(room_id);
                 match posted {
-                    Ok(()) => format!("replied: {}", short(&text, 160)),
+                    Ok(index) => {
+                        if let Some(index) = index {
+                            self.close_left_open_kerja(room_id, index).await;
+                        }
+                        format!("replied: {}", short(&text, 160))
+                    }
                     // Refused for good: sending it again would not help.
                     Err(e) if e.downcast_ref::<Refused>().is_some() => {
                         self.status_end(room_id, "failed: the reply was refused");
@@ -4190,7 +4247,7 @@ impl Shared {
                     out = run => out,
                     why = watch => {
                         eprintln!("[nubi-agent] {room_id}: run stopped, {why}");
-                        Err(crate::local::intake::Refused(format!("{room_id}: stopped, {why}")).into())
+                        Err(self.kerja_stopped(room_id, turn.kerja.as_ref(), "stopped", &why).await)
                     }
                 };
                 // The answer is posted by the agent after the run, outside
@@ -4200,13 +4257,9 @@ impl Shared {
                 match out {
                     Ok(o) => match recheck.run().await {
                         Ok(()) => Ok(o),
-                        Err(why) => {
-                            eprintln!("[nubi-agent] {room_id}: answer dropped, {why}");
-                            Err(crate::local::intake::Refused(format!(
-                                "{room_id}: answer dropped, {why}"
-                            ))
-                            .into())
-                        }
+                        Err(why) => Err(self
+                            .kerja_stopped(room_id, turn.kerja.as_ref(), "answer dropped", &why)
+                            .await),
                     },
                     err => err,
                 }
@@ -4219,6 +4272,132 @@ impl Shared {
         }
         drop(turn);
         out
+    }
+
+    /// Why a kerja run did not post its answer, as the turn loop tells it
+    /// apart: [`Delivered`](crate::local::intake::Delivered) when its own
+    /// steps were completed meanwhile (it answered through a tool, e2e F2),
+    /// [`MandateChanged`](crate::local::intake::MandateChanged) when the
+    /// mandate changed under it (F4), else a plain refusal.
+    async fn kerja_stopped(
+        &self,
+        room_id: &str,
+        scope: Option<&crate::local::intake::KerjaScope>,
+        what: &str,
+        why: &str,
+    ) -> anyhow::Error {
+        use crate::local::intake;
+        let done = match scope {
+            Some(scope) => match self.nubi.room_detail(room_id).await {
+                Ok(detail) => intake::steps_done(&detail, &scope.steps),
+                Err(_) => false,
+            },
+            None => false,
+        };
+        if done {
+            eprintln!(
+                "[nubi-agent] {room_id}: delivered through a tool, the final reply is not posted"
+            );
+            return intake::Delivered(format!("{room_id}: delivered through a tool")).into();
+        }
+        eprintln!("[nubi-agent] {room_id}: {what}, {why}");
+        let msg = format!("{room_id}: {what}, {why}");
+        if why.ends_with(intake::MANDATE_CHANGED) {
+            intake::MandateChanged(msg).into()
+        } else {
+            intake::Refused(msg).into()
+        }
+    }
+
+    /// e2e F4: tell an intake Work once that it stopped because the
+    /// agent's mandate changed after the owner approved it, naming the
+    /// owner and who asked. Once per Work: remembered here, and looked up
+    /// in the room's recent messages after a restart.
+    async fn mandate_notice(&self, room_id: &str) {
+        use crate::local::intake;
+        let key = format!("mandate-notice:{room_id}");
+        if self.local_notes.lock().unwrap().contains_key(&key) {
+            return;
+        }
+        let me = self.config.agent_id.as_str();
+        if let Ok(recent) = self.nubi.history(room_id, 100).await {
+            if recent
+                .iter()
+                .any(|e| e.sender == me && e.text().contains(intake::MANDATE_NOTICE))
+            {
+                self.local_notes.lock().unwrap().insert(key, 0);
+                return;
+            }
+        }
+        let detail = self.nubi.room_detail(room_id).await.ok();
+        let mut mentions: Vec<String> = Vec::new();
+        for k in ["local_owner_user_id", "requested_by"] {
+            if let Some(who) = detail
+                .as_ref()
+                .and_then(|d| d["intake"][k].as_str())
+                .filter(|w| is_room_id(w) && *w != me)
+            {
+                if !mentions.iter().any(|m| m == who) {
+                    mentions.push(who.to_string());
+                }
+            }
+        }
+        let named: Vec<String> = mentions.iter().map(|m| format!("@{m}")).collect();
+        let text = format!(
+            "{} {}{}",
+            intake::MANDATE_NOTICE,
+            intake::MANDATE_NOTICE_NEXT,
+            if named.is_empty() {
+                String::new()
+            } else {
+                format!(" ({})", named.join(", "))
+            }
+        );
+        let out = Outgoing {
+            text: &text,
+            mentions: &mentions,
+            cc: &[],
+            mandate_hash: None,
+            usage: None,
+        };
+        match self.nubi.post(room_id, out).await {
+            Ok(()) => {
+                self.local_notes.lock().unwrap().insert(key, 0);
+            }
+            Err(e) => eprintln!("[nubi-agent] {room_id}: cannot post notice: {e}"),
+        }
+    }
+
+    /// e2e F3: a kerja turn posted its answer (often "I can't do this") but
+    /// left its step open, so the Work would wait on the owner to skip it.
+    /// The step is completed with that answer as its evidence, after the
+    /// same fresh check as a run's own writes. Nothing for any other room.
+    async fn close_left_open_kerja(&self, room_id: &str, index: u64) {
+        let Some(local) = self.config.local.as_ref() else {
+            return;
+        };
+        if is_dm(room_id) {
+            return;
+        }
+        let remote = match self.nubi.local_settings().await {
+            Ok(r) => r,
+            Err(_) => return,
+        };
+        let mandate = self.runtime.mandate_hash();
+        let Ok(Some(scope)) = local
+            .kerja_scope(room_id, remote.as_ref(), mandate.as_deref())
+            .await
+        else {
+            return;
+        };
+        for step in &scope.steps {
+            match self.nubi.complete_step(room_id, step, index).await {
+                Ok(()) => eprintln!(
+                    "[nubi-agent] {room_id}: step {step} was left open; completed with the answer (#{index})"
+                ),
+                Err(e) => eprintln!("[nubi-agent] {room_id}: cannot complete step {step}: {e}"),
+            }
+        }
     }
 
     async fn run_with_typing(
@@ -5464,6 +5643,46 @@ mod tests {
         assert_eq!(notes.len(), 1, "one note per room, not per mention");
     }
 
+    /// e2e F5: a bot naming a local agent hears no owner-only note; a
+    /// person after it in the same room still does.
+    #[tokio::test]
+    async fn a_bot_never_hears_the_owner_only_note() {
+        let mut state = MockState::default();
+        state.agent_types.insert("helper-bot".into(), "ai".into());
+        state.agent_types.insert("alice".into(), "user".into());
+        let engine = MockEngine::start(state).await;
+        let config = AgentConfig {
+            owner: Some("owner".into()),
+            ..AgentConfig::default()
+        };
+        let (agent, fake) = agent(&engine, config).await;
+        let now = now_ms();
+        for (i, who) in [(1, "helper-bot"), (2, "helper-bot")] {
+            agent
+                .shared
+                .ingest(&sse_from("general", i, who, now, "@support-bot do it"))
+                .await
+                .unwrap();
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(
+            posted_texts(&engine).is_empty(),
+            "{:?}",
+            posted_texts(&engine)
+        );
+        agent
+            .shared
+            .ingest(&sse_from("general", 3, "alice", now, "@support-bot do it"))
+            .await
+            .unwrap();
+        posts_reach(&engine, 1).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(fake.runs.load(Ordering::SeqCst), 0);
+        let texts = posted_texts(&engine);
+        assert_eq!(texts.len(), 1, "{texts:?}");
+        assert!(texts[0].contains("only take requests"));
+    }
+
     // -----------------------------------------------------------------
     // K-LOCALCOLLAB (doc ypky): intake and kerja on the laptop
     // -----------------------------------------------------------------
@@ -6039,21 +6258,155 @@ mod tests {
     }
 
     /// palm #93: an edited skill set changes the agent's mandate: the
-    /// approved Work does not run under it, and says nothing.
+    /// approved Work does not run under it. e2e F4: the Work hears why,
+    /// once, naming the owner and who asked; not again on the next notice,
+    /// nor after a restart (the notice is found in the room).
     #[tokio::test]
-    async fn an_approved_work_does_not_run_under_another_mandate() {
+    async fn an_approved_work_does_not_run_under_another_mandate_and_says_why_once() {
         let engine = kerja_engine().await;
         engine.state().room_details.get_mut("work-a").unwrap()["intake"]["locked_mandate_hash"] =
             "sha256:other".into();
+        let (agent, fake) = kerja_agent(&engine, None).await;
+        for i in [4, 6] {
+            agent
+                .shared
+                .ingest(&kerja_notice("work-a", i))
+                .await
+                .unwrap();
+            for _ in 0..300 {
+                if committable(&agent, "work-a") >= i {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(fake.runs.load(Ordering::SeqCst), 0);
+        let posts = engine.state().posts.clone();
+        assert_eq!(posts.len(), 1, "{:?}", posted_texts(&engine));
+        assert_eq!(posts[0].0, "work-a");
+        let text = posts[0].1["parts"][0]["text"].as_str().unwrap().to_string();
+        assert!(
+            text.starts_with(crate::local::intake::MANDATE_NOTICE),
+            "{text}"
+        );
+        assert_eq!(posts[0].1["mentions"], json!(["owner", "bob"]));
+
+        // A restart: the notice is in the room already
+        let entry = json!({
+            "global_index": 5, "sender": ME, "timestamp_ms": now_ms(),
+            "payload": {"type": "message", "parts": [{"kind": "text", "text": text}]},
+        });
+        engine.state().history.insert("work-a".into(), vec![entry]);
+        engine.state().posts.clear();
+        let (again, fake) = kerja_agent(&engine, None).await;
+        again
+            .shared
+            .ingest(&kerja_notice("work-a", 7))
+            .await
+            .unwrap();
+        for _ in 0..300 {
+            if committable(&again, "work-a") >= 7 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(fake.runs.load(Ordering::SeqCst), 0);
+        assert!(
+            posted_texts(&engine).is_empty(),
+            "{:?}",
+            posted_texts(&engine)
+        );
+    }
+
+    /// e2e F2: the run completed its own step through a tool while it ran
+    /// (it posted its result with nubi_send): the final reply is not posted
+    /// again, and the turn ends as delivered, not failed.
+    #[tokio::test]
+    async fn a_kerja_run_that_delivered_through_a_tool_is_not_a_failure() {
+        let engine = kerja_engine().await;
+        let (agent, fake) = kerja_agent(&engine, Some(60_000)).await;
+        fake.run_ms.store(1_000, Ordering::SeqCst);
+        agent
+            .shared
+            .ingest(&kerja_notice("work-a", 4))
+            .await
+            .unwrap();
+        for _ in 0..300 {
+            if fake.runs.load(Ordering::SeqCst) == 1 && !fake.live.lock().unwrap().is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(!fake.live.lock().unwrap().is_empty(), "still running");
+        // What the engine shows once the run's own complete went through
+        engine.state().room_details.get_mut("work-a").unwrap()["meta"]["kind"]["steps"][1]
+            ["status"] = "verified".into();
+        wait_until(|| committable(&agent, "work-a") >= 4).await;
+        wait_until(|| {
+            statuses(&engine)
+                .iter()
+                .any(|s| s.starts_with("idle work-a"))
+        })
+        .await;
+        assert!(
+            statuses(&engine)
+                .iter()
+                .any(|s| s == "idle work-a answered via tools"),
+            "{:?}",
+            statuses(&engine)
+        );
+        assert!(
+            posted_texts(&engine).is_empty(),
+            "{:?}",
+            posted_texts(&engine)
+        );
+        assert!(engine.state().completed_steps.is_empty());
+        assert_eq!(fake.runs.load(Ordering::SeqCst), 1, "not tried again");
+    }
+
+    /// e2e F3: the run answered ("I can't do that from here") but left its
+    /// step open: the step is completed with that answer as evidence, so
+    /// the owner does not have to skip it. A reply in any other room
+    /// completes nothing.
+    #[tokio::test]
+    async fn a_kerja_answer_that_left_the_step_open_completes_it() {
+        let engine = kerja_engine().await;
         let (agent, fake) = kerja_agent(&engine, None).await;
         agent
             .shared
             .ingest(&kerja_notice("work-a", 4))
             .await
             .unwrap();
-        tokio::time::sleep(Duration::from_millis(300)).await;
-        assert_eq!(fake.runs.load(Ordering::SeqCst), 0);
-        assert!(posted_texts(&engine).is_empty(), "no apology (L7)");
+        runs_reach(&fake, 1).await;
+        wait_until(|| !engine.state().completed_steps.is_empty()).await;
+        let done = engine.state().completed_steps.clone();
+        assert_eq!(done.len(), 1);
+        assert_eq!(done[0].0, "work-a");
+        assert_eq!(done[0].1, "kerja");
+        assert_eq!(
+            done[0].2,
+            json!({"evidence": [{"room_id": "work-a", "index": 1}]})
+        );
+        assert_eq!(engine.state().posts.len(), 1);
+        assert_eq!(engine.state().posts[0].0, "work-a");
+
+        // The owner's own room: an answer, no step
+        agent
+            .shared
+            .ingest(&sse_from(
+                "general",
+                9,
+                "owner",
+                now_ms(),
+                "@support-bot hi",
+            ))
+            .await
+            .unwrap();
+        posts_reach(&engine, 2).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(engine.state().completed_steps.len(), 1);
     }
 
     /// durian #85 L5: intake turned off between the notice and the turn
