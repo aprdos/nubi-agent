@@ -4305,7 +4305,18 @@ impl Shared {
                     }
                     Err(crate::local::intake::Refused(format!("{room_id}: {why}")).into())
                 }
-                None => Err(e),
+                // The CLI failed its last check before the run (OpenCode's
+                // resolved config, K-MULTIHARNESS WS-3): like a refusal at
+                // turn start, said once an hour, never retried.
+                None => match e.downcast_ref::<crate::local::policy::TurnRefused>() {
+                    Some(r) => {
+                        if self.local_note_due("refused", room_id) {
+                            self.post_note(room_id, &r.0).await;
+                        }
+                        Err(crate::local::intake::Refused(format!("{room_id}: {r}")).into())
+                    }
+                    None => Err(e),
+                },
             },
             ok => ok,
         };

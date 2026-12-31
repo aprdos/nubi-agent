@@ -1,0 +1,5 @@
+{
+  "cli": "opencode",
+  "note": "D7 proof record. Written by tests/local_opencode_headless.rs with NUBI_LOCAL_HEADLESS=1 NUBI_LOCAL_HEADLESS_RECORD=1; never by hand.",
+  "records": []
+}

@@ -1,10 +1,12 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use super::claude::add_usage;
+use super::opencode_local as local;
 use super::{
     pass_mcp_token, write_private, Harness, Invocation, Parsed, Settings, MCP_TOKEN_ENV,
     MCP_TYPING_HEADER,
 };
+use crate::local::tier::{Tier, TierArgs};
 use crate::runtime::{Session, TokenUsage};
 
 /// OpenCode: `opencode run`.
@@ -39,6 +41,72 @@ impl OpenCode {
 
     fn instructions_path(settings: &Settings) -> PathBuf {
         settings.state_dir().join("opencode-instructions.md")
+    }
+
+    /// The mandate hash `prepare` was given, in the shape a local turn
+    /// reads it from (`mcpServers.nubi.headers`, palm #93).
+    fn mandate_path(settings: &Settings) -> PathBuf {
+        settings.state_dir().join("opencode-mandate.json")
+    }
+
+    /// A local agent's run (K-MULTIHARNESS WS-3): the tier's argv and env,
+    /// and a config of ours only. Anything missing makes the config
+    /// unparsable, so OpenCode refuses to start (fail closed); the
+    /// preflight refuses the turn before that.
+    fn local_invocation(
+        settings: &Settings,
+        local: &crate::local::policy::RunPolicy,
+        prompt: &str,
+        session: Option<&Session>,
+    ) -> Invocation {
+        let mut inv = Invocation::default();
+        let Some(TierArgs::OpenCode(ref a)) = local.harness_args else {
+            inv.arg("run");
+            inv.env("OPENCODE_CONFIG_CONTENT", "{");
+            return inv;
+        };
+        inv.args.extend(a.args.iter().cloned());
+        if let Some(s) = session.filter(|s| s.resume) {
+            inv.arg("--session").arg(&s.id);
+        }
+        if let Some(ref model) = settings.model {
+            inv.arg("--model").arg(model);
+        }
+        for (k, v) in &a.env {
+            inv.env(k, v);
+        }
+        // The signed PATH (and nubi-git at T2) the turn builder chose.
+        for (k, v) in &local.claude.env {
+            inv.env(k, v);
+        }
+        inv.env(
+            "OPENCODE_CONFIG_CONTENT",
+            Self::local_config(settings, local, a).unwrap_or_else(|e| {
+                eprintln!("[nubi-agent] opencode local config: {e}");
+                "{".into()
+            }),
+        );
+        inv.stdin = Some(prompt.to_string());
+        inv
+    }
+
+    fn local_config(
+        settings: &Settings,
+        local: &crate::local::policy::RunPolicy,
+        a: &crate::local::tier::OpenCodeTierArgs,
+    ) -> Result<String, String> {
+        let mcp: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(&local.mcp_config).map_err(|e| format!("mcp config: {e}"))?,
+        )
+        .map_err(|e| format!("mcp config: {e}"))?;
+        let instructions = [
+            Self::instructions_path(settings)
+                .to_string_lossy()
+                .into_owned(),
+            a.note_file.to_string_lossy().into_owned(),
+        ];
+        let provider = Self::config(settings).get("provider").cloned();
+        local::config_content(&instructions, Some(&mcp), provider.as_ref(), &a.rules)
     }
 
     /// Inline config merged over the user's own, so nothing global changes.
@@ -131,8 +199,16 @@ impl Harness for OpenCode {
         &self,
         settings: &Settings,
         system_prompt: &str,
-        _mandate_hash: Option<&str>,
+        mandate_hash: Option<&str>,
     ) -> anyhow::Result<()> {
+        // Only a plain hash, in the shape the local turn reads (palm #93).
+        let mandate = match mandate_hash {
+            Some(h) => {
+                serde_json::json!({"mcpServers": {"nubi": {"headers": {"X-Nubi-Mandate-Hash": h}}}})
+            }
+            None => serde_json::json!({}),
+        };
+        write_private(&Self::mandate_path(settings), &mandate.to_string())?;
         let has_provider = Self::provider_and_model(settings).is_some();
         if (settings.llm_base_url.is_some() || settings.llm_api_key.is_some()) && !has_provider {
             anyhow::bail!(
@@ -168,6 +244,9 @@ impl Harness for OpenCode {
         prompt: &str,
         session: Option<&Session>,
     ) -> Invocation {
+        if let Some(ref local) = settings.local_run {
+            return Self::local_invocation(settings, local, prompt, session);
+        }
         let mut inv = Invocation::default();
         inv.arg("run").arg("--format").arg("json");
         if let Some(s) = session.filter(|s| s.resume) {
@@ -192,6 +271,67 @@ impl Harness for OpenCode {
         // Read from stdin when it is not a terminal.
         inv.stdin = Some(prompt.to_string());
         inv
+    }
+
+    // K-MULTIHARNESS WS-3 (doc xxd0, see `opencode_local`).
+
+    /// The tiers the headless proof record shows passed on this OS at the
+    /// pinned version; none recorded: not offered.
+    fn local_tiers(&self, _probe: &crate::local::tier::LocalProbe) -> Option<Vec<Tier>> {
+        local::proven_tiers(local::PROOF_RECORD, std::env::consts::OS)
+    }
+
+    fn tier_args(&self, tier: Tier, ctx: &crate::local::tier::TierCtx) -> Option<TierArgs> {
+        local::tier_args(tier, ctx, &super::child_env(self, &[]))
+    }
+
+    /// The pin or newer: a newer OpenCode runs only because every turn's
+    /// preflight reads the config it resolved (D3).
+    fn self_test(&self, bin: &Path, _ctx: &crate::local::tier::TierCtx) -> Result<(), String> {
+        let out = crate::local::proc::output_timeout(
+            std::process::Command::new(bin)
+                .arg("--version")
+                .stdin(std::process::Stdio::null()),
+            None,
+            std::time::Duration::from_secs(30),
+        )
+        .map_err(|e| format!("opencode --version: {e}"))?;
+        local::version_ok(&String::from_utf8_lossy(&out.stdout))
+    }
+
+    /// The realpath of `opencode` (1.19.6's npm postinstall copies the
+    /// native binary over `bin/opencode.exe`), or behind a node shim its
+    /// platform package's native binary (N1).
+    fn executed_binaries(&self, resolved: &Path) -> Result<Vec<PathBuf>, String> {
+        crate::local::pin::executed_binaries(resolved, &local::natives())
+    }
+
+    fn local_mcp(&self, mcp: &super::LocalMcp<'_>, run_dir: &Path) -> anyhow::Result<PathBuf> {
+        local::local_mcp(mcp.url, mcp.nonce, mcp.mandate_hash, run_dir)
+    }
+
+    /// Always a subscription (doc xxd0 v6 L3): nubi never reads
+    /// `auth.json` (D11), and no build injects a provider key yet. No
+    /// tripwire either, so a member's Work never starts on OpenCode.
+    fn auth_mode(&self, _env: &dyn Fn(&str) -> Option<String>) -> crate::local::auth::AuthMode {
+        crate::local::auth::AuthMode::Subscription
+    }
+
+    fn local_base_mcp_config(&self, settings: &Settings) -> Option<PathBuf> {
+        Some(Self::mandate_path(settings))
+    }
+
+    /// Writes the run's empty config folders and note, then has OpenCode
+    /// print the config and the agent's ruleset it resolved with exactly
+    /// the run's env and folder: anything not ours refuses the turn (H2).
+    fn local_preflight(
+        &self,
+        program: &std::ffi::OsStr,
+        env: &[(std::ffi::OsString, std::ffi::OsString)],
+        inv: &Invocation,
+        policy: &crate::local::policy::RunPolicy,
+    ) -> Result<(), String> {
+        local::preflight(program, env, inv, policy)
     }
 
     /// JSON lines; the answer is the text of the last `text` event. Earlier
