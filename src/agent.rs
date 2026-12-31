@@ -1981,9 +1981,12 @@ impl Shared {
         let root = intake::root_of(room_id);
         let detail = match self.nubi.room_detail(&root).await {
             Ok(d) => d,
+            // Nothing runs for someone else's message either way: the
+            // owner-only rule, as before intake (the turn start reads the
+            // room again for the owner's mentions)
             Err(e) => {
-                eprintln!("[nubi-agent] {room_id}: not run, room unreadable ({e})");
-                return LocalIntake::Handled;
+                eprintln!("[nubi-agent] {room_id}: room unreadable ({e})");
+                return LocalIntake::NotIntake;
             }
         };
         if intake::is_intake_work(&detail) {
@@ -2111,6 +2114,11 @@ impl Shared {
                     entry.sender,
                     code.as_deref().unwrap_or("-")
                 );
+                // A server error may have made the Work: asked again on
+                // replay, the engine answers with the same one
+                if status >= 500 {
+                    answering.keep();
+                }
                 intake::refusal_note(status, code.as_deref())
             }
             Err(e) => {
@@ -4309,6 +4317,8 @@ mod tests {
         sessions_supported: AtomicBool,
         /// How long each run takes, to make turns overlap.
         run_ms: AtomicU64,
+        /// Tier of each local run (K-LOCALCOLLAB tests).
+        local_tiers: Mutex<Vec<crate::local::tier::Tier>>,
         /// Rooms running right now, and every pair that ran at once.
         live: Mutex<Vec<String>>,
         overlaps: Mutex<Vec<(String, String)>>,
@@ -4379,6 +4389,15 @@ mod tests {
                 prompt.push_str("(resumed)\n");
             }
             prompt
+        }
+        async fn run_local(
+            &self,
+            prompt: &str,
+            session: Option<&Session>,
+            policy: &crate::local::policy::RunPolicy,
+        ) -> anyhow::Result<RunOutput> {
+            self.0.local_tiers.lock().unwrap().push(policy.tier);
+            self.run(prompt, session).await
         }
         async fn run(&self, prompt: &str, session: Option<&Session>) -> anyhow::Result<RunOutput> {
             self.0.runs.fetch_add(1, Ordering::SeqCst);
@@ -5390,14 +5409,29 @@ mod tests {
     fn intake_engine_state(on: bool) -> MockState {
         let mut state = MockState {
             local_settings: Some(intake_settings(on)),
+            // The engine (nubi#279) shows `intake` on the Work it made
+            created_intake: Some(serde_json::json!({
+                "intake_of": ME, "local_owner_user_id": "owner", "closed_at_ms": null,
+                "requested_by": "bob", "locked_mandate_hash": null,
+            })),
             ..Default::default()
         };
         state.agent_types.insert("bob".into(), "user".into());
         state.agent_types.insert("helper-bot".into(), "ai".into());
-        state.room_details.insert(
-            "general".into(),
-            serde_json::json!({"team_id": "default", "members": [], "meta": {"id": "general", "kind": {"type": "group"}}}),
-        );
+        state.agent_types.insert("carol-mac".into(), "ai".into());
+        let room = |id: &str, kind: &str, public: bool, team: &str| {
+            serde_json::json!({"team_id": team, "members": [],
+                "meta": {"id": id, "is_public": public, "kind": {"type": kind}}})
+        };
+        for (id, kind, public, team) in [
+            ("general", "group", true, "finance"),
+            ("secret", "group", false, "finance"),
+            ("dm.bob.support-bot", "dm", false, "default"),
+        ] {
+            state
+                .room_details
+                .insert(id.into(), room(id, kind, public, team));
+        }
         state
     }
 
@@ -5426,6 +5460,12 @@ mod tests {
         );
         let created = engine.state().created_works.clone();
         assert_eq!(created.len(), 1);
+        // durian #85 M1, palm #93: the asking room's team, and the message
+        assert_eq!(created[0]["team_id"], "finance");
+        assert_eq!(
+            created[0]["intake_from"],
+            serde_json::json!({"room_id": "general", "message_index": 3})
+        );
         let steps = &created[0]["steps"]["steps"];
         assert_eq!(steps[0]["id"], "review-owner");
         assert_eq!(steps[0]["assignees"], serde_json::json!(["owner"]));
@@ -5440,20 +5480,77 @@ mod tests {
         assert_eq!(texts.len(), 1);
         assert!(texts[0].contains("work-1") && texts[0].contains("owner reviews"));
         assert_eq!(engine.state().posts[0].0, "general");
+        assert_eq!(committable(&agent, "general"), 3, "answered: offset moves");
+    }
+
+    /// palm #93: a request in a DM, a private room or a thread of one files
+    /// nothing; the room hears once where to ask.
+    #[tokio::test]
+    async fn a_request_outside_a_public_room_files_nothing_and_says_where_to_ask() {
+        let engine = MockEngine::start(intake_engine_state(true)).await;
+        let (agent, fake) = agent(&engine, intake_config()).await;
+        let now = now_ms();
+        for (room, i) in [
+            ("secret", 1),
+            ("secret", 2),
+            ("thread.secret.1", 3),
+            ("dm.bob.support-bot", 4),
+        ] {
+            agent
+                .shared
+                .ingest(&sse_request(room, i, "bob", now, true))
+                .await
+                .unwrap();
+        }
+        posts_reach(&engine, 3).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(engine.state().created_works.is_empty());
+        assert_eq!(fake.runs.load(Ordering::SeqCst), 0);
+        let posts = engine.state().posts.clone();
+        let rooms: Vec<&str> = posts.iter().map(|(r, _)| r.as_str()).collect();
+        assert_eq!(
+            rooms,
+            ["secret", "thread.secret.1", "dm.bob.support-bot"],
+            "once per room"
+        );
+        assert!(posted_texts(&engine)
+            .iter()
+            .all(|t| t.contains("public room")));
+        // The engine's own refusal reads the same
+        let mut state = intake_engine_state(true);
+        let not_public = serde_json::json!({"error": {"code": "intake_room_not_public"}});
+        state.create_failures = vec![(409, not_public)];
+        let engine = MockEngine::start(state).await;
+        let (second, _) = self::agent(&engine, intake_config()).await;
+        second
+            .shared
+            .ingest(&sse_request("general", 5, "bob", now_ms(), true))
+            .await
+            .unwrap();
+        posts_reach(&engine, 1).await;
+        assert!(posted_texts(&engine)[0].contains("public room"));
     }
 
     #[tokio::test]
-    async fn a_bot_an_unmarked_message_or_intake_off_stays_owner_only() {
-        // palm #68 N1: a bot or agent never files a request
+    async fn a_bot_an_agent_an_outside_person_an_unmarked_message_or_intake_off_stays_owner_only() {
+        // palm #68 N1: a bot, another owner's local agent, a WhatsApp or
+        // email sender (no card) never files a request
         let engine = MockEngine::start(intake_engine_state(true)).await;
         let (on, fake) = agent(&engine, intake_config()).await;
-        on.shared
-            .ingest(&sse_request("general", 1, "helper-bot", now_ms(), true))
-            .await
-            .unwrap();
+        for (i, who) in [
+            (1, "helper-bot"),
+            (2, "carol-mac"),
+            (3, "wa-6281234"),
+            (4, "em-x1"),
+        ] {
+            on.shared
+                .ingest(&sse_request("general", i, who, now_ms(), true))
+                .await
+                .unwrap();
+        }
         // L1/N3: without the engine's mark (cc, @here, rate limited)
         on.shared
-            .ingest(&sse_request("general", 2, "bob", now_ms(), false))
+            .ingest(&sse_request("general", 5, "bob", now_ms(), false))
             .await
             .unwrap();
         posts_reach(&engine, 1).await;
@@ -5462,18 +5559,24 @@ mod tests {
         assert_eq!(fake.runs.load(Ordering::SeqCst), 0);
         assert!(posted_texts(&engine)[0].contains("only take requests"));
 
-        // Intake off: exactly the P1 behaviour, even with the mark
-        let engine = MockEngine::start(intake_engine_state(false)).await;
-        let (off, fake) = agent(&engine, intake_config()).await;
-        off.shared
-            .ingest(&sse_request("general", 1, "bob", now_ms(), true))
-            .await
-            .unwrap();
-        posts_reach(&engine, 1).await;
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        assert!(engine.state().created_works.is_empty());
-        assert_eq!(fake.runs.load(Ordering::SeqCst), 0);
-        assert!(posted_texts(&engine)[0].contains("only take requests"));
+        // Intake off, or its settings unreadable: exactly the P1
+        // behaviour, even with the mark
+        for unreadable in [false, true] {
+            let mut state = intake_engine_state(false);
+            state.local_settings_fail = unreadable;
+            let engine = MockEngine::start(state).await;
+            let (off, fake) = agent(&engine, intake_config()).await;
+            off.shared
+                .ingest(&sse_request("general", 1, "bob", now_ms(), true))
+                .await
+                .unwrap();
+            posts_reach(&engine, 1).await;
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert!(engine.state().created_works.is_empty());
+            assert_eq!(fake.runs.load(Ordering::SeqCst), 0);
+            assert_eq!(posted_texts(&engine).len(), 1);
+            assert!(posted_texts(&engine)[0].contains("only take requests"));
+        }
     }
 
     #[tokio::test]
@@ -5499,6 +5602,96 @@ mod tests {
         assert!(texts[0].contains("waiting for review"));
     }
 
+    /// durian #85 L1: intake went off between the settings read and the
+    /// create, so the engine made a plain Work: it is deleted again and the
+    /// asker is not told the owner reviews it.
+    #[tokio::test]
+    async fn a_work_made_without_intake_is_deleted_and_the_asker_told() {
+        let mut state = intake_engine_state(true);
+        state.created_intake = None;
+        let engine = MockEngine::start(state).await;
+        let (agent, _) = agent(&engine, intake_config()).await;
+        agent
+            .shared
+            .ingest(&sse_request("general", 3, "bob", now_ms(), true))
+            .await
+            .unwrap();
+        posts_reach(&engine, 1).await;
+        assert_eq!(engine.state().deleted_rooms, vec!["work-1".to_string()]);
+        let texts = posted_texts(&engine);
+        assert!(
+            texts[0].contains("can't take requests") && !texts[0].contains("work-1"),
+            "{texts:?}"
+        );
+    }
+
+    /// durian #85 L6: a create the engine never answered keeps the offset
+    /// back; the replay after a restart files the same message again and
+    /// the engine answers with the same Work, never a second one.
+    #[tokio::test]
+    async fn a_request_cut_off_mid_create_is_filed_once_after_a_restart() {
+        let mut state = intake_engine_state(true);
+        state.create_drops = 1;
+        // A room read before: a replay after the restart is not cut off
+        state.offsets.insert("general".into(), 1);
+        let engine = MockEngine::start(state).await;
+        let at = now_ms();
+        let (before, _) = agent(&engine, intake_config()).await;
+        before
+            .shared
+            .ingest(&sse_request("general", 3, "bob", at, true))
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(committable(&before, "general") < 3, "the offset stays back");
+        drop(before);
+        let (after, fake) = agent(&engine, intake_config()).await;
+        after
+            .shared
+            .ingest(&sse_request("general", 3, "bob", at, true))
+            .await
+            .unwrap();
+        posts_reach(&engine, 2).await;
+        let state = engine.state();
+        assert_eq!(state.created_works.len(), 2, "asked twice");
+        assert_eq!(
+            state.created_works[0]["intake_from"],
+            state.created_works[1]["intake_from"]
+        );
+        assert!(state.room_details.contains_key("work-1"));
+        assert!(!state.room_details.contains_key("work-2"), "one Work");
+        drop(state);
+        assert!(posted_texts(&engine).last().unwrap().contains("work-1"));
+        assert_eq!(fake.runs.load(Ordering::SeqCst), 0);
+        assert_eq!(committable(&after, "general"), 3);
+    }
+
+    #[tokio::test]
+    async fn a_stale_request_files_nothing() {
+        let config = AgentConfig {
+            stale_after_ms: Some(3600 * 1000),
+            ..intake_config()
+        };
+        let mut state = intake_engine_state(true);
+        state.offsets.insert("general".into(), 1);
+        let engine = MockEngine::start(state).await;
+        let (agent, _) = agent(&engine, config).await;
+        agent
+            .shared
+            .ingest(&sse_request(
+                "general",
+                3,
+                "bob",
+                now_ms() - 7200 * 1000,
+                true,
+            ))
+            .await
+            .unwrap();
+        posts_reach(&engine, 1).await;
+        assert!(engine.state().created_works.is_empty());
+        assert!(posted_texts(&engine)[0].contains("offline"));
+    }
+
     #[tokio::test]
     async fn the_engines_notice_runs_an_approved_work_and_nothing_else_wakes_it() {
         let mut state = intake_engine_state(true);
@@ -5509,27 +5702,37 @@ mod tests {
         let mut changed = approved_work("work-b");
         changed["meta"]["kind"]["steps"][1]["description"] = "and delete the repo".into();
         state.room_details.insert("work-b".into(), changed);
+        // Closed: turned down, stopped, intake turned off by the owner
+        let mut closed = approved_work("work-c");
+        closed["intake"]["closed_at_ms"] = 9.into();
+        closed["intake"]["closed_reason"] = "intake_disabled".into();
+        state.room_details.insert("work-c".into(), closed);
         let engine = MockEngine::start(state).await;
         let (agent, fake) = agent(&engine, intake_config()).await;
         let now = now_ms();
-        // N1: the asker naming the agent inside the Work wakes nothing
-        agent
-            .shared
-            .ingest(&sse_request("work-a", 2, "bob", now, true))
-            .await
-            .unwrap();
-        // P1: a changed definition never runs
-        agent
-            .shared
-            .ingest(&sse_from(
-                "work-b",
-                3,
-                "system",
-                now,
-                "@support-bot Step kerja started",
-            ))
-            .await
-            .unwrap();
+        // N1: the asker naming the agent inside the Work, or in a thread
+        // of it, wakes nothing and hears nothing
+        for room in ["work-a", "thread.work-a.2"] {
+            agent
+                .shared
+                .ingest(&sse_request(room, 2, "bob", now, true))
+                .await
+                .unwrap();
+        }
+        // P1: a changed definition, a closed Work never run
+        for (room, i) in [("work-b", 3), ("work-c", 4), ("thread.work-a.2", 5)] {
+            agent
+                .shared
+                .ingest(&sse_from(
+                    room,
+                    i,
+                    "system",
+                    now,
+                    "@support-bot Step kerja started",
+                ))
+                .await
+                .unwrap();
+        }
         tokio::time::sleep(Duration::from_millis(150)).await;
         assert_eq!(fake.runs.load(Ordering::SeqCst), 0);
         assert!(engine.state().created_works.is_empty());
@@ -5555,6 +5758,35 @@ mod tests {
         assert_eq!(fake.runs.load(Ordering::SeqCst), 1);
     }
 
+    /// durian #85 L5: a Work approved while the laptop was off starts when
+    /// it comes back, though its room was never read and the notice is
+    /// older than the process (the Work is read fresh, so age is no risk).
+    #[tokio::test]
+    async fn a_kerja_notice_from_before_a_restart_still_starts_the_work() {
+        let config = AgentConfig {
+            stale_after_ms: Some(3600 * 1000),
+            ..intake_config()
+        };
+        let mut state = intake_engine_state(true);
+        state
+            .room_details
+            .insert("work-a".into(), approved_work("work-a"));
+        let engine = MockEngine::start(state).await;
+        let (agent, fake) = agent(&engine, config).await;
+        agent
+            .shared
+            .ingest(&sse_from(
+                "work-a",
+                4,
+                "system",
+                now_ms() - 7200 * 1000,
+                "@support-bot Step kerja started",
+            ))
+            .await
+            .unwrap();
+        runs_reach(&fake, 1).await;
+    }
+
     #[tokio::test]
     async fn intake_turned_off_stops_the_work_on_the_laptop_too() {
         // N2: the engine still names the Work, but intake is off now
@@ -5578,6 +5810,213 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(150)).await;
         assert_eq!(fake.runs.load(Ordering::SeqCst), 0);
         assert!(engine.state().created_works.is_empty());
+        assert!(posted_texts(&engine).is_empty(), "silent (L7)");
+    }
+
+    // ---- K-LOCALCOLLAB through the turn start (durian #85 L9) ----
+
+    /// A local agent's policy against the mock engine, as `service run`
+    /// builds it: laptop ceiling T3, one work folder.
+    async fn local_policy(engine: &MockEngine) -> Arc<crate::local::policy::LocalAgent> {
+        use crate::local::{config::ServiceConfig, keychain, tier::Tier, workdir::Workdir};
+        let dir = std::env::temp_dir().join(format!("nubi-collab-{}", uuid::Uuid::new_v4()));
+        let work = dir.join("proj");
+        std::fs::create_dir_all(&work).unwrap();
+        let cfg = ServiceConfig {
+            version: crate::local::config::CONFIG_VERSION,
+            name: "collab-test".into(),
+            agent_id: ME.into(),
+            owner: "owner".into(),
+            url: engine.url.clone(),
+            harness: "claude".into(),
+            harness_path: "/usr/bin/claude".into(),
+            path_env: "/usr/bin".into(),
+            max_tier: Tier::T3,
+            workdirs: vec![Workdir {
+                id: "w".into(),
+                label: "proj".into(),
+                path: work,
+            }],
+            t2_allow: vec![],
+            t2_run_code: vec!["npm test".into()],
+            secret_backend: keychain::Backend::File,
+        };
+        let proxy = crate::local::proxy::Proxy::start("http://127.0.0.1:9/mcp", "t")
+            .await
+            .unwrap();
+        Arc::new(
+            crate::local::policy::LocalAgent::new(
+                cfg,
+                ME.into(),
+                "owner".into(),
+                true,
+                proxy,
+                NubiClient::new(&engine.url, "tok", "s1", ME),
+                dir.join("runs"),
+                None,
+                None,
+            )
+            .without_reload(),
+        )
+    }
+
+    /// An engine with a mandate and `work-a` approved under it.
+    async fn kerja_engine() -> MockEngine {
+        let body = resolve_body(&fixture());
+        let mut state = intake_engine_state(true);
+        let mut work = approved_work("work-a");
+        work["intake"]["locked_mandate_hash"] = body["hash"].clone();
+        state.room_details.insert("work-a".into(), work);
+        state.mandate = Some(body);
+        MockEngine::start(state).await
+    }
+
+    async fn kerja_agent(engine: &MockEngine, recheck_ms: Option<u64>) -> (Agent, Arc<FakeState>) {
+        let config = AgentConfig {
+            local: Some(local_policy(engine).await),
+            kerja_recheck_ms: recheck_ms,
+            ..intake_config()
+        };
+        agent(engine, config).await
+    }
+
+    fn kerja_notice(room: &str, index: u64) -> String {
+        sse_from(
+            room,
+            index,
+            "system",
+            now_ms(),
+            "@support-bot Step kerja started",
+        )
+    }
+
+    #[tokio::test]
+    async fn an_approved_work_runs_at_its_work_tier_through_the_turn_start() {
+        let engine = kerja_engine().await;
+        let (agent, fake) = kerja_agent(&engine, None).await;
+        agent
+            .shared
+            .ingest(&kerja_notice("work-a", 4))
+            .await
+            .unwrap();
+        runs_reach(&fake, 1).await;
+        assert_eq!(
+            *fake.local_tiers.lock().unwrap(),
+            vec![crate::local::tier::Tier::T1],
+            "work_tier T1 from nubi"
+        );
+    }
+
+    /// palm #93: an edited skill set changes the agent's mandate: the
+    /// approved Work does not run under it, and says nothing.
+    #[tokio::test]
+    async fn an_approved_work_does_not_run_under_another_mandate() {
+        let engine = kerja_engine().await;
+        engine.state().room_details.get_mut("work-a").unwrap()["intake"]["locked_mandate_hash"] =
+            "sha256:other".into();
+        let (agent, fake) = kerja_agent(&engine, None).await;
+        agent
+            .shared
+            .ingest(&kerja_notice("work-a", 4))
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(fake.runs.load(Ordering::SeqCst), 0);
+        assert!(posted_texts(&engine).is_empty(), "no apology (L7)");
+    }
+
+    /// durian #85 L5: intake turned off between the notice and the turn
+    /// start: no Chat turn instead, no retry, no apology.
+    #[tokio::test]
+    async fn intake_off_between_the_notice_and_the_turn_start_runs_nothing() {
+        let engine = kerja_engine().await;
+        let (agent, fake) = kerja_agent(&engine, None).await;
+        // The turn start waits on the mandate check; turn intake off then
+        engine.state().mandate_delay_ms = 300;
+        agent
+            .shared
+            .ingest(&kerja_notice("work-a", 4))
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        engine.state().local_settings = Some(intake_settings(false));
+        tokio::time::sleep(Duration::from_millis(800)).await;
+        assert_eq!(fake.runs.load(Ordering::SeqCst), 0);
+        assert!(
+            posted_texts(&engine).is_empty(),
+            "{:?}",
+            posted_texts(&engine)
+        );
+    }
+
+    /// durian #85 M2: with intake off, the owner's own mention in a Work
+    /// taken from a member does not start a turn that reads the request.
+    #[tokio::test]
+    async fn the_owner_mention_in_an_intake_work_runs_nothing_when_intake_is_off() {
+        let engine = kerja_engine().await;
+        engine.state().local_settings = Some(intake_settings(false));
+        // A pending Work: the request not approved yet
+        let mut pending = approved_work("work-p");
+        pending["intake"]["verified_by"] = serde_json::Value::Null;
+        pending["intake"]["intake_locked_at_ms"] = serde_json::Value::Null;
+        engine.state().room_details.insert("work-p".into(), pending);
+        let (agent, fake) = kerja_agent(&engine, None).await;
+        for (room, i) in [("work-p", 6), ("work-a", 7)] {
+            agent
+                .shared
+                .ingest(&sse_from(room, i, "owner", now_ms(), "@support-bot go"))
+                .await
+                .unwrap();
+        }
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        assert_eq!(fake.runs.load(Ordering::SeqCst), 0);
+        assert!(
+            posted_texts(&engine).is_empty(),
+            "{:?}",
+            posted_texts(&engine)
+        );
+    }
+
+    /// durian #85 L3: the owner stops the Work while it runs: the run is
+    /// cut short within the recheck period, nothing is apologised for.
+    #[tokio::test]
+    async fn a_running_kerja_turn_stops_when_the_work_is_closed() {
+        let engine = kerja_engine().await;
+        let (agent, fake) = kerja_agent(&engine, Some(50)).await;
+        fake.run_ms.store(5_000, Ordering::SeqCst);
+        agent
+            .shared
+            .ingest(&kerja_notice("work-a", 4))
+            .await
+            .unwrap();
+        for _ in 0..200 {
+            if fake.runs.load(Ordering::SeqCst) == 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(fake.runs.load(Ordering::SeqCst), 1);
+        let started = std::time::Instant::now();
+        engine.state().room_details.get_mut("work-a").unwrap()["intake"]["closed_at_ms"] = 9.into();
+        // The turn is over once its notice counts as answered
+        for _ in 0..300 {
+            if committable(&agent, "work-a") >= 4 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(committable(&agent, "work-a"), 4);
+        assert!(
+            started.elapsed() < Duration::from_millis(2_000),
+            "stopped early"
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(fake.runs.load(Ordering::SeqCst), 1, "not tried again");
+        assert!(
+            posted_texts(&engine).is_empty(),
+            "{:?}",
+            posted_texts(&engine)
+        );
     }
 
     #[tokio::test]
