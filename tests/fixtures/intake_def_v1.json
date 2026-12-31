@@ -1,0 +1,98 @@
+{
+  "_comment": "K-LOCALCOLLAB golden vector (doc ypky Q1). The same file lives in nubi and nubi-agent; change both in linked PRs. `meta` + `team_id` are what GET /v1/spaces/{space}/rooms/{room} returns; `canonical` is the exact UTF-8 the hash is taken over; `locked_def_hash` = sha256 hex of it.",
+  "version": 1,
+  "meta": {
+    "id": "cek-laporan-q4-x1y2",
+    "space_id": "acme",
+    "kind": {
+      "type": "steps",
+      "status": "active",
+      "steps": [
+        {
+          "id": "lapor",
+          "assignees": [
+            "alice-mac"
+          ],
+          "completion_mode": "all",
+          "description": "Post hasil ke bob",
+          "completion": "post",
+          "verifier": "none",
+          "depends_on": [
+            "kerja",
+            "review-owner"
+          ],
+          "status": "pending",
+          "deliverable_messages": [],
+          "completed_by": [],
+          "verifying": false,
+          "verifier_gen": 0,
+          "transition_gen": 0
+        },
+        {
+          "id": "review-owner",
+          "assignees": [
+            "alice"
+          ],
+          "completion_mode": "any",
+          "description": "Review: bob asks \"cek laporan Q4 — tolong\" (from room general-ab12)",
+          "completion": "post",
+          "verifier": {
+            "custom": {
+              "agent": {
+                "reviewer": "alice"
+              }
+            }
+          },
+          "depends_on": [],
+          "status": "verified",
+          "deliverable_messages": [],
+          "evidence": [
+            {
+              "room_id": "cek-laporan-q4-x1y2",
+              "index": 3,
+              "by": "alice",
+              "at_ms": 1798700000500
+            }
+          ],
+          "started_at_ms": 1798700000000,
+          "completed_by": [
+            "alice"
+          ],
+          "verifying": false,
+          "verifier_gen": 0,
+          "transition_gen": 2
+        },
+        {
+          "id": "kerja",
+          "assignees": [
+            "alice-mac"
+          ],
+          "completion_mode": "any",
+          "description": "Baca laporan Q4 di repo dan rangkum. Café ☕ ok.",
+          "completion": "post",
+          "verifier": "none",
+          "depends_on": [
+            "review-owner"
+          ],
+          "status": "in_progress",
+          "deliverable_messages": [],
+          "timeout_ms": 3600000,
+          "started_at_ms": 1798700001000,
+          "completed_by": [],
+          "verifying": false,
+          "verifier_gen": 0,
+          "transition_gen": 1
+        }
+      ],
+      "owner": "alice-mac",
+      "edit_policy": "owner_only"
+    },
+    "name": "Cek laporan Q4 untuk bob",
+    "status": "active",
+    "created_at_ms": 1798700000000,
+    "is_public": true
+  },
+  "team_id": "default",
+  "canonical": "{\"edit_policy\":\"owner_only\",\"name\":\"Cek laporan Q4 untuk bob\",\"owner\":\"alice-mac\",\"steps\":[{\"assignees\":[\"alice-mac\"],\"completion_mode\":\"any\",\"depends_on\":[\"review-owner\"],\"description\":\"Baca laporan Q4 di repo dan rangkum. Café ☕ ok.\",\"id\":\"kerja\",\"timeout_ms\":3600000,\"verifier\":\"none\"},{\"assignees\":[\"alice-mac\"],\"completion_mode\":\"all\",\"depends_on\":[\"kerja\",\"review-owner\"],\"description\":\"Post hasil ke bob\",\"id\":\"lapor\",\"timeout_ms\":null,\"verifier\":\"none\"},{\"assignees\":[\"alice\"],\"completion_mode\":\"any\",\"depends_on\":[],\"description\":\"Review: bob asks \\\"cek laporan Q4 — tolong\\\" (from room general-ab12)\",\"id\":\"review-owner\",\"timeout_ms\":null,\"verifier\":{\"custom\":{\"agent\":{\"reviewer\":\"alice\"}}}}],\"team\":\"default\"}",
+  "locked_def_hash": "4025389ff16f28cde43dd85cc0ef0564c9a8bae8ec5d0c1d749b344919ab086d"
+}

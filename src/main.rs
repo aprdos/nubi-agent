@@ -571,6 +571,7 @@ async fn async_main() -> anyhow::Result<()> {
         // Service mode only (`nubi-agent service run`)
         owner: None,
         stale_after_ms: None,
+        kerja_recheck_ms: None,
         offline_since_ms: None,
         clock_skew_ms: 0,
         local: None,
