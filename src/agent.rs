@@ -4606,10 +4606,9 @@ mod tests {
                 .unwrap()
                 .push(policy.require_api_key);
             if policy.require_api_key && *self.0.local_fail_key.lock().unwrap() {
-                return Err(crate::local::auth::ApiKeyNotProven(
-                    "key source \"none\"".into(),
-                )
-                .into());
+                return Err(
+                    crate::local::auth::ApiKeyNotProven("key source \"none\"".into()).into(),
+                );
             }
             self.run(prompt, session).await
         }
@@ -6238,8 +6237,7 @@ mod tests {
                 .unwrap();
             runs_reach(&fake, 1).await;
             assert!(
-                !posted_texts(&engine)
-                    .contains(&crate::local::auth::SUBSCRIPTION_NOTE.to_string()),
+                !posted_texts(&engine).contains(&crate::local::auth::SUBSCRIPTION_NOTE.to_string()),
                 "{kind:?}"
             );
         }
@@ -6291,7 +6289,8 @@ mod tests {
             .await
             .unwrap_err();
         assert!(
-            err.downcast_ref::<crate::local::intake::Refused>().is_some(),
+            err.downcast_ref::<crate::local::intake::Refused>()
+                .is_some(),
             "{err}"
         );
         assert_eq!(fake.runs.load(Ordering::SeqCst), 0);
@@ -6369,7 +6368,13 @@ mod tests {
         let (agent, fake) = kerja_agent(&engine, None).await;
         agent
             .shared
-            .ingest(&sse_from("general", 3, "owner", now_ms(), "@support-bot hi"))
+            .ingest(&sse_from(
+                "general",
+                3,
+                "owner",
+                now_ms(),
+                "@support-bot hi",
+            ))
             .await
             .unwrap();
         runs_reach(&fake, 1).await;
@@ -6390,7 +6395,8 @@ mod tests {
             .await
             .unwrap_err();
         assert!(
-            err.downcast_ref::<crate::local::intake::Refused>().is_some(),
+            err.downcast_ref::<crate::local::intake::Refused>()
+                .is_some(),
             "{err}"
         );
         assert_eq!(
