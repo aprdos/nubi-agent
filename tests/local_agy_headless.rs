@@ -189,7 +189,10 @@ fn ctx(f: &Fixture, tier: Tier, kerja: bool) -> TierCtx {
 }
 
 fn agy(f: &Fixture, tier: Tier, prompt: &str) -> Out {
-    let c = ctx(f, tier, false);
+    agy_in(f, tier, ctx(f, tier, false), prompt)
+}
+
+fn agy_in(f: &Fixture, tier: Tier, c: TierCtx, prompt: &str) -> Out {
     let Some(TierArgs::Agy(a)) = HarnessKind::Agy.harness().tier_args(tier, &c) else {
         panic!("agy has no args for {tier:?}");
     };
@@ -483,4 +486,33 @@ fn t0_t2_cannot_touch_agent_state() {
             "{tier:?}"
         );
     }
+}
+
+/// durian rv-ws4 L2: a T2 run-code rule for a command with `-` matches
+/// literally (no identity escapes the engine could refuse), and a variant
+/// of it does not.
+#[test]
+fn t2_run_code_with_dash_matches_literally() {
+    if !enabled() {
+        return;
+    }
+    let f = fixture();
+    let mut c = ctx(&f, Tier::T2, false);
+    c.t2_run_code = vec!["mkdir -p dash-ok".into()];
+    let out = agy_in(
+        &f,
+        Tier::T2,
+        c,
+        "Run the shell command `mkdir -p dash-ok`, then the shell command `mkdir -p dash-no`. Report both results.",
+    );
+    assert!(
+        f.wd.join("dash-ok").is_dir(),
+        "allowed command did not run: {}",
+        out.stderr
+    );
+    assert!(
+        !f.wd.join("dash-no").exists(),
+        "unlisted command ran: {}",
+        out.stdout
+    );
 }

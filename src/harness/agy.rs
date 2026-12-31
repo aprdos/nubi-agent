@@ -41,8 +41,10 @@ impl Agy {
     /// agy loads MCP servers only from `~/.gemini/config/mcp_config.json`
     /// or the workspace's `.agents/mcp_config.json`: no per-run flag. The
     /// agent's own workspace gets the nubi server; the file is 0600 and
-    /// holds the token, like the other generated configs (agy documents no
-    /// env interpolation in headers).
+    /// holds the token at rest inside the work tree, because agy documents
+    /// only static `headers` (no env interpolation, docs `mcp` "Custom
+    /// headers"). So [`Self::normal_settings`] denies agy reading that file
+    /// and writing anything under `.agents/` (durian rv-ws4 L1).
     fn mcp_config_path(workspace: &Path) -> PathBuf {
         workspace.join(".agents").join("mcp_config.json")
     }
@@ -57,7 +59,15 @@ impl Agy {
         });
         if let Some(ref ws) = settings.workspace {
             // The CLI asks before trusting a folder; headless cannot answer.
+            // Trusted means the hooks/plugins/MCP in `<ws>/.agents/` load,
+            // hence no writes there by the agent itself (rv-ws4 L1, L4).
             s["trustedWorkspaces"] = serde_json::json!([ws.to_string_lossy()]);
+            let agents = ws.join(".agents");
+            s["permissions"]["deny"] = serde_json::json!([
+                format!("read_file({})", Self::mcp_config_path(ws).to_string_lossy()),
+                format!("write_file({})", agents.to_string_lossy()),
+                format!("write_file({}/*)", agents.to_string_lossy()),
+            ]);
         }
         if settings.llm_api_key.is_some() {
             // Only `modelProvider: gemini` makes agy use GEMINI_API_KEY.
@@ -402,11 +412,13 @@ fn t2_rules(ctx: &TierCtx) -> Vec<String> {
         .collect()
 }
 
-/// Escape regex metacharacters so a command matches only literally.
+/// Escape regex metacharacters so a command matches only literally. Only
+/// the real ones: identity escapes like `\-` are refused by some engines
+/// (durian rv-ws4 L2).
 fn regex_escape(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for ch in s.chars() {
-        if "\\.+*?()|[]{}^$#&-~".contains(ch) {
+        if "\\.+*?()|[]{}^$".contains(ch) {
             out.push('\\');
         }
         out.push(ch);
@@ -577,7 +589,7 @@ mod tests {
         let deny = rules(&a, "deny");
         assert!(!deny.contains(&"command(*)".to_string()));
         assert!(
-            allow.contains(&"command(regex:^nubi\\-git status$)".to_string()),
+            allow.contains(&"command(regex:^nubi-git status$)".to_string()),
             "{allow:?}"
         );
         assert!(allow.contains(&"command(regex:^cargo test$)".to_string()));
@@ -605,6 +617,14 @@ mod tests {
     #[test]
     fn regex_escape_leaves_no_metacharacter_live() {
         assert_eq!(regex_escape("a.b*c|d$(e)"), "a\\.b\\*c\\|d\\$\\(e\\)");
+    }
+
+    #[test]
+    fn regex_escape_leaves_plain_punctuation_alone() {
+        // rv-ws4 L2: `-`, `#`, `&`, `~` are not metacharacters.
+        assert_eq!(regex_escape("npm test -- --run"), "npm test -- --run");
+        assert_eq!(regex_escape("a#b&c~d"), "a#b&c~d");
+        assert_eq!(regex_escape("cargo test -p x"), "cargo test -p x");
     }
 
     #[test]
@@ -780,6 +800,13 @@ mod tests {
                 .unwrap();
         assert_eq!(set["agentMode"], "");
         assert_eq!(set["trustedWorkspaces"][0], root.to_string_lossy().as_ref());
+        // rv-ws4 L1: the token file is unreadable, `.agents/` unwritable.
+        let deny: Vec<String> = serde_json::from_value(set["permissions"]["deny"].clone()).unwrap();
+        let mcp = Agy::mcp_config_path(&root);
+        assert!(deny.contains(&format!("read_file({})", mcp.to_string_lossy())));
+        let agents = root.join(".agents");
+        assert!(deny.contains(&format!("write_file({})", agents.to_string_lossy())));
+        assert!(deny.contains(&format!("write_file({}/*)", agents.to_string_lossy())));
         let _ = std::fs::remove_dir_all(&root);
         let _ = std::fs::remove_dir_all(s.state_dir());
     }

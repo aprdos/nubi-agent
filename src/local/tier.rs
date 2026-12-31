@@ -502,8 +502,12 @@ pub struct OpenCodeTierArgs {
 
 /// Antigravity (`agy`) tier args (WS-4): flags plus a session-only
 /// settings file (`--settings`, never saved by agy) holding the tier's
-/// permission rules. The run writes `settings_json` to `settings_file`
-/// (0600, under the run dir) before it spawns agy.
+/// permission rules. Nothing writes `settings_json` to `settings_file`
+/// yet: no local agy turn can run (`run_local` is Claude-only and agy has
+/// no proof record). Whoever lifts that gate for agy must write it (0600,
+/// under the run dir) before spawning, or agy would start without
+/// `--settings` rules; only the gated headless suite writes it today
+/// (durian rv-ws4 L3).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct AgyTierArgs {
     pub args: Vec<String>,
