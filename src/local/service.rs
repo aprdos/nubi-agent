@@ -304,6 +304,12 @@ async fn install(
     };
     let token = read_token_stdin()?;
     let nubi = crate::nubi::NubiClient::connect(url, &token).await?;
+    if config::harness_kind(harness) == Some(crate::harness::HarnessKind::Claude) {
+        // e2e F1: an old CLI would install fine and fail on the first request
+        super::detect::claude_supported(&harness_path, &path_env)
+            .await
+            .map_err(|e| anyhow::anyhow!("{}", e.message()))?;
+    }
     let mut cfg = ServiceConfig {
         version: CONFIG_VERSION,
         name: name.to_string(),
@@ -1373,6 +1379,29 @@ async fn run_locked(name: &str) -> anyhow::Result<()> {
             .map_err(|e| permanent(e.to_string()))?
             .map_err(permanent)?
     };
+    if harness == crate::harness::HarnessKind::Claude {
+        // e2e F1: the CLI the runs will use (service.json's when it checks out,
+        // else the one on PATH) must take `--restricted`; an older one is
+        // updated by its owner, not fixed by restarting
+        let path_env = std::env::var("PATH").unwrap_or_default();
+        let bin = if integrity_ok {
+            Some(cfg.harness_path.clone())
+        } else {
+            super::detect::which("claude", &path_env)
+        };
+        let Some(bin) = bin else {
+            return Err(permanent(
+                "Harness not found: install Claude Code and log in once",
+            ));
+        };
+        match super::detect::claude_supported(&bin, &path_env).await {
+            Ok(v) => eprintln!("[nubi-agent] Claude Code {v} at {}", bin.display()),
+            Err(super::detect::ClaudeRefusal::Permanent(why)) => return Err(permanent(why)),
+            // durian #87 L3: a probe that couldn't run is retried by the
+            // service manager; nothing runs before it passes
+            Err(super::detect::ClaudeRefusal::Retry(why)) => return Err(anyhow::anyhow!(why)),
+        }
+    }
     let nubi = match crate::nubi::NubiClient::connect(&secret.url, &secret.token).await {
         Ok(n) => n,
         Err(e) if is_token_refusal(&e) => return Err(permanent(e.to_string())),

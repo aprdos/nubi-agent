@@ -53,6 +53,8 @@ pub struct TurnGrant {
     /// rv-ws2 round 2 L5: the folder capped the turn below its tier; one
     /// line for the room (once an hour), so the owner knows why.
     pub capped_note: Option<String>,
+    /// A kerja run's steps (its own, in progress when it started).
+    pub kerja: Option<super::intake::KerjaScope>,
     _grant: GrantGuard,
     dir: PathBuf,
 }
@@ -436,7 +438,13 @@ async fn kerja_scope_at(
             Ok(None) => return Ok(None),
             Err(why) => return Err(Refused(format!("{room}: {why}")).into()),
         };
-        intake::check_mandate(&detail, mandate).map_err(|why| Refused(format!("{room}: {why}")))?;
+        intake::check_mandate(&detail, mandate).map_err(|why| -> anyhow::Error {
+            if why == intake::MANDATE_CHANGED {
+                intake::MandateChanged(format!("{room}: {why}")).into()
+            } else {
+                Refused(format!("{room}: {why}")).into()
+            }
+        })?;
         Ok(Some(scope))
     }
 }
@@ -779,6 +787,7 @@ ignores case.",
             owner_private,
             recheck,
             capped_note,
+            kerja,
             _grant: grant,
             dir,
         })
