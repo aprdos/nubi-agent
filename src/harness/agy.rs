@@ -317,6 +317,9 @@ pub fn agy_tier_args(tier: Tier, ctx: &TierCtx) -> AgyTierArgs {
         }
         Tier::T0 => {
             deny.extend(["write_file(*)", "command(*)"].map(String::from));
+            // Explicit, not left to agy's "auto-allowed in workspace" default
+            // (whose workspace is the cwd).
+            allow.push(format!("read_file({})", path(&ctx.workdir)));
             allow.extend(
                 ctx.attachments
                     .iter()
@@ -329,6 +332,8 @@ pub fn agy_tier_args(tier: Tier, ctx: &TierCtx) -> AgyTierArgs {
             } else {
                 allow.extend(t2_rules(ctx));
             }
+            // Deny beats allow: the protected names below stay unwritable.
+            allow.push(format!("write_file({})", path(&ctx.workdir)));
             allow.extend(
                 ctx.attachments
                     .iter()
@@ -531,12 +536,19 @@ mod tests {
         assert!(deny.contains(&"write_file(*)".to_string()));
         assert!(deny.contains(&"command(*)".to_string()));
         assert!(!deny.contains(&"read_file(*)".to_string()));
-        assert!(rules(&a, "allow").contains(&"read_file(/home/u/.nubi/att)".to_string()));
+        let allow = rules(&a, "allow");
+        assert!(allow.contains(&"read_file(/home/u/.nubi/att)".to_string()));
+        assert!(allow.contains(&"read_file(/home/u/proj)".to_string()));
+        assert!(!allow.iter().any(|r| r.starts_with("write_file(")));
     }
 
     #[test]
     fn t1_writes_no_protected_name_no_attachment_and_runs_nothing() {
-        let deny = rules(&agy_tier_args(Tier::T1, &ctx()), "deny");
+        let a = agy_tier_args(Tier::T1, &ctx());
+        let allow = rules(&a, "allow");
+        assert!(allow.contains(&"write_file(/home/u/proj)".to_string()));
+        assert!(!allow.contains(&"write_file(/home/u/.nubi/att)".to_string()));
+        let deny = rules(&a, "deny");
         assert!(deny.contains(&"command(*)".to_string()));
         assert!(deny.contains(&"write_file(/home/u/.nubi/att)".to_string()));
         for p in [
