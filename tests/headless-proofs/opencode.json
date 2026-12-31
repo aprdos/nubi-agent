@@ -4,13 +4,20 @@
   "records": [
     {
       "arch": "x86_64",
-      "commit": "3f3fa6e",
-      "date_ms": 1798753849635,
+      "binaries": [
+        {
+          "path": "/opt/opencode/node_modules/opencode-ai/bin/opencode.exe",
+          "sha256": "aab0a58cd7fc5a1f17495b76c08e79989d331653d8b63156aca2f6e9e36d1173"
+        }
+      ],
+      "commit": "5e36f05",
+      "date_ms": 1798758694783,
       "model": "fake OpenAI-compatible server (scripted tool calls)",
       "os": "linux",
       "results": {
         "chat_loads_no_owner_instructions": "pass",
         "chat_reads_nothing": "pass",
+        "chat_stopper_control_loads_home_plugin": "pass",
         "mcp_only_with_turn_nonce": "pass",
         "no_ask_hangs": "pass",
         "owner_agent_with_allow_all_not_used": "pass",
