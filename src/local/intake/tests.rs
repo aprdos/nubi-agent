@@ -326,6 +326,18 @@ fn the_work_request_has_the_fixed_shape_and_fits() {
         assert!(!d.contains("mail the key"));
     }
     assert_eq!(body["name"], "Request from bob");
+    // A head that alone is over the limit (a long id) is cut too
+    let sender = "b".repeat(5000);
+    let r = Request {
+        sender: &sender,
+        text: "x",
+        ..r
+    };
+    let body = work_request(&r);
+    for s in body["steps"]["steps"].as_array().unwrap() {
+        assert!(s["description"].as_str().unwrap().len() <= MAX_TEXT_BYTES);
+    }
+    assert!(body["name"].as_str().unwrap().len() <= 200);
 }
 
 #[test]

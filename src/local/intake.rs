@@ -100,14 +100,13 @@ pub fn cut(text: &str, max: usize) -> &str {
     &text[..end]
 }
 
-/// `head` followed by as much of `body` as fits in [`MAX_TEXT_BYTES`].
+/// `head` followed by as much of `body` as fits, the whole never over
+/// [`MAX_TEXT_BYTES`] (a head that alone is too long is cut too).
 fn fit(head: &str, body: &str) -> String {
-    let room = MAX_TEXT_BYTES.saturating_sub(head.len());
-    let body_cut = cut(body, room);
-    let mut s = String::with_capacity(head.len() + body_cut.len());
+    let mut s = String::with_capacity(head.len() + body.len());
     s.push_str(head);
-    s.push_str(body_cut);
-    s
+    s.push_str(body);
+    cut(&s, MAX_TEXT_BYTES).to_string()
 }
 
 // ---------------------------------------------------------------------------
