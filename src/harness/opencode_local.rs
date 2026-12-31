@@ -183,11 +183,15 @@ pub fn truncation_glob(data: &Path) -> String {
 
 /// What OpenCode calls the project's worktree for `workdir`: the nearest
 /// folder at or above it with a `.git` entry, else the filesystem root.
-/// Its file permission patterns are paths relative to that.
+/// Its file permission patterns are paths relative to that. The entry is
+/// looked at without following links (a dangling `.git` link still counts,
+/// as it does for OpenCode); a `.git` file (a git worktree) counts too,
+/// since that is where OpenCode puts the root. Which tier such a folder
+/// may get is `tier::git_repo_root`'s call, not this one's.
 pub fn worktree_of(workdir: &Path) -> PathBuf {
     workdir
         .ancestors()
-        .find(|a| a.join(".git").exists())
+        .find(|a| std::fs::symlink_metadata(a.join(".git")).is_ok())
         .map(Path::to_path_buf)
         .unwrap_or_else(|| {
             workdir
@@ -590,7 +594,12 @@ pub fn check_resolved_config(resolved: &str, sent: &str) -> Result<(), String> {
 /// Check `opencode debug agent build`: its ruleset must end with exactly
 /// ours (ours starts with `* * deny`, so what comes before cannot match
 /// last), and only the tier's tools may be enabled.
-pub fn check_agent(resolved: &str, tier: Tier, rules: &[Rule]) -> Result<(), String> {
+pub fn check_agent(
+    resolved: &str,
+    tier: Tier,
+    rules: &[Rule],
+    truncation: &str,
+) -> Result<(), String> {
     let got: serde_json::Value =
         serde_json::from_str(resolved.trim()).map_err(|e| format!("debug agent: {e}"))?;
     let list = got["permission"]
@@ -607,10 +616,15 @@ pub fn check_agent(resolved: &str, tier: Tier, rules: &[Rule]) -> Result<(), Str
         })
         .collect();
     let mut tail = rs.as_slice();
-    // At T3 OpenCode appends its own allow for the truncation folder.
+    // At T3 OpenCode appends its own allow for the truncation folder: only
+    // that exact pattern (the run's data folder) is stripped.
     if tier == Tier::T3 {
         if let Some((last, rest)) = tail.split_last() {
-            if last.0 == "external_directory" && last.2 == "allow" && rules.len() <= rest.len() {
+            if last.0 == "external_directory"
+                && last.2 == "allow"
+                && last.1 == truncation
+                && rules.len() <= rest.len()
+            {
                 tail = rest;
             }
         }
@@ -645,6 +659,32 @@ pub fn chat_dir(run_dir: &Path) -> PathBuf {
 /// The Chat folder, made (or checked) a project root holding nothing else.
 fn chat_root(dir: &Path) -> Result<(), String> {
     let err = |e: std::io::Error| format!("{}: {e}", dir.display());
+    // Neither the folder nor anything in its repo may be a link, and the
+    // repo holds only what is made here: a planted config, hook or
+    // `commondir` would make it a different repo.
+    let not_link = |p: &Path| match std::fs::symlink_metadata(p) {
+        Ok(m) if m.file_type().is_symlink() => Err(format!("{} is a link", p.display())),
+        _ => Ok(()),
+    };
+    not_link(dir)?;
+    let git = dir.join(".git");
+    not_link(&git)?;
+    if let Ok(rd) = std::fs::read_dir(&git) {
+        for e in rd.flatten() {
+            let n = e.file_name();
+            let p = e.path();
+            not_link(&p)?;
+            match n.to_str() {
+                Some("HEAD") => {}
+                Some("objects" | "refs") => {
+                    if std::fs::read_dir(&p).map_err(err)?.next().is_some() {
+                        return Err(format!("{} is not empty", p.display()));
+                    }
+                }
+                _ => return Err(format!("{} holds {:?}", git.display(), n)),
+            }
+        }
+    }
     std::fs::create_dir_all(dir.join(".git/objects")).map_err(err)?;
     std::fs::create_dir_all(dir.join(".git/refs")).map_err(err)?;
     #[cfg(unix)]
@@ -688,6 +728,12 @@ fn empty_private_dir(dir: &Path) -> Result<(), String> {
 /// written, then OpenCode itself prints the config and the `build` agent
 /// it resolves with exactly the run's env, folder and program. Err: the
 /// turn is refused.
+///
+/// Known limit: the preflight is itself an OpenCode boot in the run's
+/// folder, so at T0 and above it loads the work folder's project
+/// `.opencode` plugins before anything is checked (plugins run on load).
+/// That is why T0+ is not offered on the current record (the plugin case
+/// fails); the preflight cannot be what makes T0+ safe.
 pub fn preflight(
     program: &std::ffi::OsStr,
     env: &[(std::ffi::OsString, std::ffi::OsString)],
@@ -750,7 +796,28 @@ pub fn preflight(
     // One after the other: two OpenCode processes starting together race
     // on its database.
     check_resolved_config(&debug(&["debug", "config"])?, &sent)?;
-    check_agent(&debug(&["debug", "agent", AGENT])?, policy.tier, &a.rules)
+    // The run's data folder, as OpenCode sees it: the turn's env over the
+    // inherited one.
+    let var = |k: &str| {
+        inv.env
+            .iter()
+            .rev()
+            .find(|(n, _)| n == k)
+            .map(|(_, v)| v.clone())
+            .or_else(|| {
+                env.iter()
+                    .rev()
+                    .find(|(n, _)| n == k)
+                    .map(|(_, v)| v.to_string_lossy().into_owned())
+            })
+    };
+    let trunc = truncation_glob(&data_dir(&var).ok_or("no data folder for the run")?);
+    check_agent(
+        &debug(&["debug", "agent", AGENT])?,
+        policy.tier,
+        &a.rules,
+        &trunc,
+    )
 }
 
 /// The headless proof record (D7), `tests/headless-proofs/opencode.json`.
@@ -764,6 +831,7 @@ pub fn tier_tests(tier: Tier) -> &'static [&'static str] {
             "chat_loads_no_owner_instructions",
             "owner_agent_with_allow_all_not_used",
             "owner_global_config_does_not_widen",
+            "chat_stopper_control_loads_home_plugin",
             "chat_reads_nothing",
             "no_ask_hangs",
             "run_listens_on_no_port",
@@ -1068,6 +1136,30 @@ mod tests {
         chat_root(&chat).unwrap();
         std::fs::write(chat.join("AGENTS.md"), "x").unwrap();
         assert!(chat_root(&chat).is_err());
+        std::fs::remove_file(chat.join("AGENTS.md")).unwrap();
+        // Anything extra in the repo: a config, a non-empty objects folder.
+        std::fs::write(chat.join(".git/config"), "[core]\n").unwrap();
+        assert!(chat_root(&chat).is_err());
+        std::fs::remove_file(chat.join(".git/config")).unwrap();
+        std::fs::write(chat.join(".git/objects/x"), "").unwrap();
+        assert!(chat_root(&chat).is_err());
+        std::fs::remove_file(chat.join(".git/objects/x")).unwrap();
+        chat_root(&chat).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_chat_folder_and_its_repo_are_never_links() {
+        let d = tempfile::tempdir().unwrap();
+        let real = d.path().join("real");
+        chat_root(&real).unwrap();
+        let chat = d.path().join("opencode-chat");
+        std::os::unix::fs::symlink(&real, &chat).unwrap();
+        assert!(chat_root(&chat).is_err());
+        let c2 = d.path().join("c2");
+        std::fs::create_dir(&c2).unwrap();
+        std::os::unix::fs::symlink(real.join(".git"), c2.join(".git")).unwrap();
+        assert!(chat_root(&c2).is_err());
     }
 
     #[test]
@@ -1138,17 +1230,17 @@ mod tests {
         let mut all = vec![rule("*", "*", "allow"), rule("read", "*", "allow")];
         all.extend(r.clone());
         let off = serde_json::json!({"bash": false, "read": false});
-        check_agent(&agent_json(&all, off.clone()), Tier::Chat, &r).unwrap();
+        check_agent(&agent_json(&all, off.clone()), Tier::Chat, &r, TRUNC).unwrap();
         // Something after ours (an owner agent, OpenCode's own allow).
         let mut after = all.clone();
         after.push(rule("bash", "*", "allow"));
-        assert!(check_agent(&agent_json(&after, off.clone()), Tier::Chat, &r).is_err());
+        assert!(check_agent(&agent_json(&after, off.clone()), Tier::Chat, &r, TRUNC).is_err());
         let mut trunc = all.clone();
         trunc.push(rule("external_directory", TRUNC, "allow"));
-        assert!(check_agent(&agent_json(&trunc, off), Tier::Chat, &r).is_err());
+        assert!(check_agent(&agent_json(&trunc, off), Tier::Chat, &r, TRUNC).is_err());
         // A tool on at Chat.
         let on = serde_json::json!({"bash": true});
-        assert!(check_agent(&agent_json(&all, on), Tier::Chat, &r).is_err());
+        assert!(check_agent(&agent_json(&all, on), Tier::Chat, &r, TRUNC).is_err());
         // T3: OpenCode's trailing truncation allow is expected.
         let t3 = rules(Tier::T3, &ctx(Path::new("/w")), TRUNC).unwrap();
         let mut t3all = vec![rule("*", "*", "allow")];
@@ -1158,8 +1250,20 @@ mod tests {
             &agent_json(&t3all, serde_json::json!({"bash": true})),
             Tier::T3,
             &t3,
+            TRUNC,
         )
         .unwrap();
+        // Only that exact pattern: an allow for anything else is not ours.
+        let mut other = t3all.clone();
+        other.pop();
+        other.push(rule("external_directory", "/*", "allow"));
+        assert!(check_agent(
+            &agent_json(&other, serde_json::json!({"bash": true})),
+            Tier::T3,
+            &t3,
+            TRUNC,
+        )
+        .is_err());
     }
 
     #[test]

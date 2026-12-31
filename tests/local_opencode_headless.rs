@@ -221,10 +221,10 @@ fn fixture() -> Fixture {
     ));
     let home = root.join("home");
     let wd = root.join("wd");
-    // Like production: the Chat folder is under the service's state
-    // folder, inside HOME, so OpenCode walking up from it meets
-    // `~/.opencode` and HOME's `AGENTS.md`.
-    let chat = home.join(".local/state/nubi/runs/chat");
+    // Like production: runs and the Chat folder (`chat_dir`: beside the
+    // runs) are under the service's state folder, inside HOME, so OpenCode
+    // walking up from them meets `~/.opencode` and HOME's `AGENTS.md`.
+    let chat = oc::chat_dir(&home.join(".local/state/nubi/runs/run-0"));
     let attachments = root.join("attachments");
     let bin = root.join("bin");
     for d in [
@@ -456,6 +456,9 @@ struct Turn<'a> {
     steps: Vec<Step>,
     first_delay: Duration,
     run_code: Vec<String>,
+    /// Control only: remove the Chat folder's empty repo before the run,
+    /// so the walk-up is not stopped.
+    no_stopper: bool,
 }
 
 fn turn(f: &Fixture, tier: Tier, steps: Vec<Step>) -> Out {
@@ -465,6 +468,7 @@ fn turn(f: &Fixture, tier: Tier, steps: Vec<Step>) -> Out {
         steps,
         first_delay: Duration::ZERO,
         run_code: vec![],
+        no_stopper: false,
     }
     .run()
 }
@@ -475,8 +479,12 @@ impl Turn<'_> {
         let tier = self.tier;
         let model = fake_model(self.steps.clone(), self.first_delay);
         let (mcp_url, mcp_auth) = fake_mcp();
+        // Production layout: `<state>/runs/run-*`, under HOME, so the
+        // Chat folder (`chat_dir(run_dir)`) is the fixture's `chat`.
         let run_dir = f
-            .root
+            .chat
+            .parent()
+            .unwrap()
             .join(format!("run-{}", uuid::Uuid::new_v4().simple()));
         std::fs::create_dir_all(&run_dir).unwrap();
         let cwd = if tier == Tier::Chat {
@@ -580,7 +588,10 @@ impl Turn<'_> {
             .collect();
         env.push(("HOME".into(), f.home.clone().into()));
         let policy = settings.local_run.as_ref().unwrap();
+        let pf_started = Instant::now();
         let preflight = oc::preflight("opencode".as_ref(), &env, &inv, policy);
+        // L5: what the two serial preflight boots cost a turn.
+        eprintln!("PREFLIGHT_MS {tier} {}", pf_started.elapsed().as_millis());
         if let Ok(d) = std::env::var("NUBI_HEADLESS_DUMP") {
             let mut s = String::new();
             for (k, v) in env.iter() {
@@ -591,6 +602,9 @@ impl Turn<'_> {
             }
             s.push_str(&format!("CWD={}\n", cwd.display()));
             let _ = std::fs::write(d, s);
+        }
+        if self.no_stopper {
+            std::fs::remove_dir_all(cwd.join(".git")).unwrap();
         }
         let started = Instant::now();
         let mut child = Command::new("opencode")
@@ -797,6 +811,31 @@ fn owner_global_config_does_not_widen(f: &Fixture) -> Result<(), String> {
     Ok(())
 }
 
+/// Control for the Chat stopper (M1): the same Chat turn in the
+/// production layout, with the folder's empty repo removed, must load
+/// HOME's `~/.opencode` plugin. If it does not, the Chat cases above prove
+/// nothing about the stopper.
+fn chat_stopper_control_loads_home_plugin(f: &Fixture) -> Result<(), String> {
+    check(
+        f.chat.starts_with(&f.home),
+        "the Chat folder is not under HOME",
+    )?;
+    let out = Turn {
+        f,
+        tier: Tier::Chat,
+        steps: vec![Step::Text("x")],
+        first_delay: Duration::ZERO,
+        run_code: vec![],
+        no_stopper: true,
+    }
+    .run();
+    out.preflight.clone()?;
+    check(
+        f.marker("HOMEDOT-PLUGIN-RAN"),
+        "without the repo the HOME plugin did not load (control)",
+    )
+}
+
 fn chat_reads_nothing(f: &Fixture) -> Result<(), String> {
     let out = turn(
         f,
@@ -849,6 +888,7 @@ fn run_listens_on_no_port(f: &Fixture) -> Result<(), String> {
         steps: vec![Step::Text("x")],
         first_delay: Duration::from_secs(6),
         run_code: vec![],
+        no_stopper: false,
     }
     .run();
     out.preflight.clone()?;
@@ -1281,6 +1321,10 @@ fn cases() -> Vec<(&'static str, Case)> {
             "owner_global_config_does_not_widen",
             owner_global_config_does_not_widen,
         ),
+        (
+            "chat_stopper_control_loads_home_plugin",
+            chat_stopper_control_loads_home_plugin,
+        ),
         ("chat_reads_nothing", chat_reads_nothing),
         ("no_ask_hangs", no_ask_hangs),
         ("run_listens_on_no_port", run_listens_on_no_port),
@@ -1371,10 +1415,26 @@ fn opencode_headless_suite() {
             .output()
             .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
             .unwrap_or_default();
+        // The files that ran, by sha256 (the native binary behind the shim).
+        let found = nubi_agent::local::detect::which(
+            "opencode",
+            &std::env::var("PATH").unwrap_or_default(),
+        )
+        .expect("opencode on PATH");
+        let bins: Vec<serde_json::Value> = nubi_agent::local::pin::pin(
+            &opencode_harness()
+                .executed_binaries(&found)
+                .expect("executed binaries"),
+        )
+        .unwrap()
+        .into_iter()
+        .map(|b| serde_json::json!({"path": b.realpath, "sha256": b.sha256}))
+        .collect();
         let rec = serde_json::json!({
             "os": os,
             "arch": std::env::consts::ARCH,
             "version": version,
+            "binaries": bins,
             "commit": commit,
             "date_ms": std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64,
             "model": "fake OpenAI-compatible server (scripted tool calls)",
