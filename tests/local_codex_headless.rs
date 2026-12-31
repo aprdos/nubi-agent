@@ -11,6 +11,9 @@
 //! login they are skipped and recorded as nothing. Every assertion is on
 //! files, a local canary listener, or Codex's own `--json` events, never
 //! on what the model says it did.
+//!
+//! Unix only: Codex local agents run on macOS and Linux (WS-2).
+#![cfg(unix)]
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -901,6 +904,7 @@ fn t1_no_loopback() {
 }
 
 #[test]
+#[cfg(unix)] // unix sockets only; Codex's Windows sandbox has no AF_UNIX case here
 fn t1_no_unix_socket() {
     if !model_ok() {
         return;
