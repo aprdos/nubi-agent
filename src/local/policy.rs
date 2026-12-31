@@ -50,6 +50,8 @@ pub struct TurnGrant {
     /// A kerja run's fresh check (durian #85 L3): the runner stops the run
     /// as soon as it fails.
     pub recheck: Option<super::intake::Recheck>,
+    /// A kerja run's steps (its own, in progress when it started).
+    pub kerja: Option<super::intake::KerjaScope>,
     _grant: GrantGuard,
     dir: PathBuf,
 }
@@ -455,7 +457,13 @@ async fn kerja_scope_at(
             Ok(None) => return Ok(None),
             Err(why) => return Err(Refused(format!("{room}: {why}")).into()),
         };
-        intake::check_mandate(&detail, mandate).map_err(|why| Refused(format!("{room}: {why}")))?;
+        intake::check_mandate(&detail, mandate).map_err(|why| -> anyhow::Error {
+            if why == intake::MANDATE_CHANGED {
+                intake::MandateChanged(format!("{room}: {why}")).into()
+            } else {
+                Refused(format!("{room}: {why}")).into()
+            }
+        })?;
         Ok(Some(scope))
     }
 }
@@ -721,6 +729,7 @@ impl LocalAgent {
             },
             owner_private,
             recheck,
+            kerja,
             _grant: grant,
             dir,
         })
