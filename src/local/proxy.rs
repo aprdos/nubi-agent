@@ -1,0 +1,580 @@
+//! The loopback MCP proxy of a local agent (X2, Y2).
+//!
+//! The harness never holds the agent's token. Each run gets a random
+//! 256-bit nonce that only this proxy accepts, and only while the run lasts;
+//! the proxy swaps it for the token and forwards to the nubi MCP server,
+//! nothing else. In a room that is not owner-private the run is held to its
+//! trigger room: tool calls naming another room, cross-room listings and
+//! tools the proxy does not know are refused here and never reach nubi.
+
+use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::sync::{Arc, Mutex};
+
+use axum::body::{Body, Bytes};
+use axum::extract::State;
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode};
+use axum::response::{IntoResponse, Response};
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+
+use crate::agent::family_of;
+
+/// Path the harness is pointed at.
+pub const MCP_PATH: &str = "/mcp";
+
+/// Request headers passed on from the harness. Anything else (a forged
+/// `Authorization`, `X-Nubi-Scope-Room`) is dropped.
+const FORWARD_REQUEST: &[&str] = &[
+    "content-type",
+    "accept",
+    "mcp-session-id",
+    "mcp-protocol-version",
+    "last-event-id",
+    "x-nubi-mandate-hash",
+    "x-nubi-typing",
+];
+
+const FORWARD_RESPONSE: &[&str] = &["content-type", "mcp-session-id", "cache-control"];
+
+const MAX_BODY: usize = 8 * 1024 * 1024;
+
+/// What one run may do through the proxy.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Grant {
+    pub trigger_room: String,
+    /// The trigger room is not owner-private: hold the run to it (Y2).
+    pub restricted: bool,
+}
+
+struct Inner {
+    upstream: String,
+    token: String,
+    client: reqwest::Client,
+    grants: Mutex<HashMap<[u8; 32], Grant>>,
+}
+
+#[derive(Clone)]
+pub struct Proxy {
+    addr: SocketAddr,
+    inner: Arc<Inner>,
+}
+
+impl std::fmt::Debug for Proxy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Proxy").field("addr", &self.addr).finish()
+    }
+}
+
+/// A run's nonce; dropping it revokes the nonce.
+pub struct GrantGuard {
+    inner: Arc<Inner>,
+    key: [u8; 32],
+    pub nonce: String,
+}
+
+impl Drop for GrantGuard {
+    fn drop(&mut self) {
+        self.inner.grants.lock().unwrap().remove(&self.key);
+    }
+}
+
+/// The grant table is keyed by the nonce's sha256, so finding one never
+/// compares the secret byte by byte.
+fn key_of(nonce: &str) -> [u8; 32] {
+    Sha256::digest(nonce.as_bytes()).into()
+}
+
+pub fn new_nonce() -> String {
+    let mut b = [0u8; 32];
+    getrandom::getrandom(&mut b).expect("OS randomness");
+    hex::encode(b)
+}
+
+impl Proxy {
+    /// Listen on 127.0.0.1, a port the OS picks.
+    pub async fn start(upstream: &str, token: &str) -> anyhow::Result<Proxy> {
+        let inner = Arc::new(Inner {
+            upstream: upstream.to_string(),
+            token: token.to_string(),
+            client: reqwest::Client::builder().build()?,
+            grants: Mutex::new(HashMap::new()),
+        });
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await?;
+        let addr = listener.local_addr()?;
+        let app = axum::Router::new()
+            .route(MCP_PATH, axum::routing::any(handle))
+            .fallback(|| async { StatusCode::NOT_FOUND })
+            .with_state(inner.clone());
+        tokio::spawn(async move {
+            if let Err(e) = axum::serve(listener, app).await {
+                eprintln!("[nubi-agent] MCP proxy stopped: {e}");
+            }
+        });
+        Ok(Proxy { addr, inner })
+    }
+
+    pub fn url(&self) -> String {
+        format!("http://{}{}", self.addr, MCP_PATH)
+    }
+
+    pub fn grant(&self, grant: Grant) -> GrantGuard {
+        let nonce = new_nonce();
+        let key = key_of(&nonce);
+        self.inner.grants.lock().unwrap().insert(key, grant);
+        GrantGuard {
+            inner: self.inner.clone(),
+            key,
+            nonce,
+        }
+    }
+
+    pub fn live_grants(&self) -> usize {
+        self.inner.grants.lock().unwrap().len()
+    }
+}
+
+fn rpc_error(id: &Value, msg: &str) -> Value {
+    serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "error": { "code": -32001, "message": msg }
+    })
+}
+
+/// Tools a held run may call, each with its room argument(s) checked.
+const ROOM_TOOLS: &[&str] = &[
+    "nubi_poll",
+    "nubi_read_history",
+    "nubi_get_room",
+    "nubi_send",
+    "nubi_create_thread",
+    "nubi_get_doc",
+    "nubi_update_doc",
+    "nubi_get_sheet",
+    "nubi_get_sheet_changes",
+    "nubi_query_sheet",
+    "nubi_upsert_rows",
+    "nubi_delete_rows",
+    "nubi_upload_request",
+    "nubi_upload_complete",
+    "nubi_complete_step",
+];
+
+/// Tools a held run may call that name no room and read nothing of one.
+const ROOMLESS_TOOLS: &[&str] = &["nubi_get_mandate"];
+
+fn in_family(room: &str, trigger: &str) -> bool {
+    !room.is_empty() && family_of(room) == family_of(trigger)
+}
+
+/// Every argument that names a room must be the trigger room's family.
+/// Any key containing "room" counts as one: a false match can only refuse
+/// more, never let another room through.
+fn room_args_in_family(
+    args: &serde_json::Map<String, Value>,
+    trigger: &str,
+) -> Result<usize, String> {
+    let mut seen = 0;
+    for (k, v) in args {
+        let k = k.to_ascii_lowercase();
+        if !(k.contains("room") || k == "parent" || k == "target") {
+            continue;
+        }
+        let rooms: Vec<&str> = match v {
+            Value::String(s) => vec![s.as_str()],
+            Value::Array(a) => a.iter().map(|x| x.as_str().unwrap_or("")).collect(),
+            Value::Null => continue,
+            _ => return Err(format!("argument {k} is not a room id")),
+        };
+        for r in rooms {
+            if !in_family(r, trigger) {
+                return Err("this run may only use the room it was mentioned in".into());
+            }
+            seen += 1;
+        }
+    }
+    Ok(seen)
+}
+
+/// Y2: whether a `tools/call` may go through for a held run.
+pub fn check_call(name: &str, args: &Value, trigger_room: &str) -> Result<(), String> {
+    let empty = serde_json::Map::new();
+    let args = match args {
+        Value::Object(m) => m,
+        Value::Null => &empty,
+        _ => return Err("malformed arguments".into()),
+    };
+    if ROOMLESS_TOOLS.contains(&name) {
+        room_args_in_family(args, trigger_room)?;
+        return Ok(());
+    }
+    if name == "nubi_search" {
+        // Only with room_ids, all of them the trigger room's family.
+        let ids = args.get("room_ids").and_then(|v| v.as_array());
+        if ids.is_none_or(|a| a.is_empty()) {
+            return Err("search across rooms is not available here".into());
+        }
+        room_args_in_family(args, trigger_room)?;
+        return Ok(());
+    }
+    if ROOM_TOOLS.contains(&name) {
+        if !args.contains_key("room_id") {
+            return Err("this tool needs a room_id here".into());
+        }
+        room_args_in_family(args, trigger_room)?;
+        return Ok(());
+    }
+    Err(format!("{name} is not available in a shared room"))
+}
+
+/// Y2 for one JSON-RPC message: the reason it is refused, if it is.
+fn check_message(msg: &Value, trigger_room: &str) -> Result<(), String> {
+    let Some(method) = msg.get("method").and_then(|m| m.as_str()) else {
+        // A response to the server (no method): nothing to hold.
+        return Ok(());
+    };
+    match method {
+        "initialize" | "ping" | "tools/list" => Ok(()),
+        m if m.starts_with("notifications/") => Ok(()),
+        "tools/call" => {
+            let params = msg.get("params").cloned().unwrap_or(Value::Null);
+            let name = params.get("name").and_then(|n| n.as_str()).unwrap_or("");
+            check_call(
+                name,
+                params.get("arguments").unwrap_or(&Value::Null),
+                trigger_room,
+            )
+        }
+        other => Err(format!("{other} is not available in a shared room")),
+    }
+}
+
+/// The refusal to send back instead of forwarding, if any message in the
+/// body is refused. One refused message refuses the whole batch (every
+/// request in it gets the error): a batch is never partly forwarded.
+fn refusal(body: &[u8], trigger_room: &str) -> Option<Value> {
+    let Ok(v) = serde_json::from_slice::<Value>(body) else {
+        return Some(rpc_error(&Value::Null, "malformed request"));
+    };
+    let msgs: Vec<&Value> = match &v {
+        Value::Array(a) => a.iter().collect(),
+        other => vec![other],
+    };
+    for m in &msgs {
+        if let Err(reason) = check_message(m, trigger_room) {
+            let id = m.get("id").cloned().unwrap_or(Value::Null);
+            return Some(match &v {
+                Value::Array(_) => Value::Array(
+                    msgs.iter()
+                        .filter_map(|m| m.get("id").map(|id| rpc_error(id, &reason)))
+                        .collect(),
+                ),
+                _ => rpc_error(&id, &reason),
+            });
+        }
+    }
+    None
+}
+
+async fn handle(
+    State(inner): State<Arc<Inner>>,
+    method: Method,
+    headers: HeaderMap,
+    body: Body,
+) -> Response {
+    let grant = headers
+        .get("authorization")
+        .and_then(|h| h.to_str().ok())
+        .and_then(|h| h.strip_prefix("Bearer "))
+        .and_then(|n| inner.grants.lock().unwrap().get(&key_of(n.trim())).cloned());
+    let Some(grant) = grant else {
+        return StatusCode::UNAUTHORIZED.into_response();
+    };
+    let body = match axum::body::to_bytes(body, MAX_BODY).await {
+        Ok(b) => b,
+        Err(_) => return StatusCode::PAYLOAD_TOO_LARGE.into_response(),
+    };
+    // A held run speaks JSON-RPC over POST only: the GET stream, DELETE,
+    // PUT, PATCH, HEAD... are refused (405, which the MCP transport allows),
+    // so nothing reaches nubi unchecked (durian L3). An owner-DM run also
+    // ends its session with DELETE.
+    let allowed = if grant.restricted {
+        method == Method::POST
+    } else {
+        method == Method::POST || method == Method::GET || method == Method::DELETE
+    };
+    if !allowed {
+        return StatusCode::METHOD_NOT_ALLOWED.into_response();
+    }
+    if grant.restricted {
+        if let Some(err) = refusal(&body, &grant.trigger_room) {
+            eprintln!(
+                "[nubi-agent] proxy refused a call in {} (shared room)",
+                grant.trigger_room
+            );
+            return (
+                StatusCode::OK,
+                [("content-type", "application/json")],
+                err.to_string(),
+            )
+                .into_response();
+        }
+    }
+    forward(&inner, &grant, method, &headers, body).await
+}
+
+async fn forward(
+    inner: &Inner,
+    grant: &Grant,
+    method: Method,
+    headers: &HeaderMap,
+    body: Bytes,
+) -> Response {
+    let Ok(m) = reqwest::Method::from_bytes(method.as_str().as_bytes()) else {
+        return StatusCode::METHOD_NOT_ALLOWED.into_response();
+    };
+    let mut req = inner
+        .client
+        .request(m, &inner.upstream)
+        .header("Authorization", format!("Bearer {}", inner.token))
+        .header(crate::harness::TRIGGER_ROOM_HEADER, &grant.trigger_room);
+    if grant.restricted {
+        req = req.header(
+            crate::harness::SCOPE_ROOM_HEADER,
+            family_of(&grant.trigger_room),
+        );
+    }
+    for name in FORWARD_REQUEST {
+        if let Some(v) = headers.get(*name).and_then(|v| v.to_str().ok()) {
+            req = req.header(*name, v);
+        }
+    }
+    let resp = match req.body(body).send().await {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("[nubi-agent] proxy cannot reach nubi MCP: {e}");
+            return StatusCode::BAD_GATEWAY.into_response();
+        }
+    };
+    let status = StatusCode::from_u16(resp.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
+    let mut out = Response::builder().status(status);
+    for name in FORWARD_RESPONSE {
+        if let Some(v) = resp.headers().get(*name).and_then(|v| v.to_str().ok()) {
+            if let Ok(v) = HeaderValue::from_str(v) {
+                out = out.header(*name, v);
+            }
+        }
+    }
+    out.body(Body::from_stream(resp.bytes_stream()))
+        .unwrap_or_else(|_| StatusCode::BAD_GATEWAY.into_response())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    const TRIG: &str = "grp-shared";
+
+    #[test]
+    fn a_held_run_reads_and_writes_only_its_room_and_threads() {
+        assert!(check_call("nubi_read_history", &json!({"room_id": TRIG}), TRIG).is_ok());
+        assert!(check_call(
+            "nubi_poll",
+            &json!({"room_id": "thread.grp-shared.12"}),
+            TRIG
+        )
+        .is_ok());
+        assert!(check_call("nubi_send", &json!({"room_id": TRIG, "text": "hi"}), TRIG).is_ok());
+        // the owner's DM, another room
+        assert!(check_call(
+            "nubi_read_history",
+            &json!({"room_id": "dm.agent.owner"}),
+            TRIG
+        )
+        .is_err());
+        assert!(check_call("nubi_get_doc", &json!({"room_id": "secret-doc"}), TRIG).is_err());
+        assert!(check_call(
+            "nubi_send",
+            &json!({"room_id": "dm.agent.owner", "text": "x"}),
+            TRIG
+        )
+        .is_err());
+        assert!(check_call("nubi_send", &json!({"text": "x"}), TRIG).is_err());
+    }
+
+    #[test]
+    fn cross_room_tools_and_unknown_tools_are_refused() {
+        assert!(check_call("nubi_search", &json!({"query": "salary"}), TRIG).is_err());
+        assert!(check_call(
+            "nubi_search",
+            &json!({"query": "x", "room_ids": [TRIG, "dm.a.b"]}),
+            TRIG
+        )
+        .is_err());
+        assert!(check_call(
+            "nubi_search",
+            &json!({"query": "x", "room_ids": [TRIG]}),
+            TRIG
+        )
+        .is_ok());
+        for t in [
+            "nubi_list_rooms",
+            "nubi_list_docs",
+            "nubi_list_sheets",
+            "nubi_list_works",
+            "nubi_search_collections",
+            "nubi_open_dm",
+            "nubi_brand_new_tool",
+        ] {
+            assert!(check_call(t, &json!({}), TRIG).is_err(), "{t}");
+        }
+        assert!(check_call("nubi_get_mandate", &json!({}), TRIG).is_ok());
+    }
+
+    #[test]
+    fn a_second_room_argument_cannot_smuggle_another_room() {
+        assert!(check_call(
+            "nubi_create_thread",
+            &json!({"room_id": TRIG, "parent_room_id": "dm.a.b"}),
+            TRIG
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn rpc_methods_outside_tools_are_held_too() {
+        assert!(refusal(br#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#, TRIG).is_none());
+        assert!(refusal(
+            br#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
+            TRIG
+        )
+        .is_none());
+        assert!(refusal(
+            br#"{"jsonrpc":"2.0","id":1,"method":"resources/read","params":{}}"#,
+            TRIG
+        )
+        .is_some());
+        let batch = br#"[{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"nubi_send","arguments":{"room_id":"grp-shared"}}},{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"nubi_list_rooms","arguments":{}}}]"#;
+        let r = refusal(batch, TRIG).unwrap();
+        assert_eq!(r.as_array().unwrap().len(), 2);
+        assert!(refusal(b"not json", TRIG).is_some());
+    }
+
+    /// A fake nubi MCP that records what reached it.
+    async fn upstream() -> (String, Arc<Mutex<Vec<(String, String, String)>>>) {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let s2 = seen.clone();
+        let app = axum::Router::new().route(
+            "/mcp",
+            axum::routing::any(move |h: HeaderMap, b: Bytes| {
+                let seen = s2.clone();
+                async move {
+                    let get = |n: &str| {
+                        h.get(n)
+                            .and_then(|v| v.to_str().ok())
+                            .unwrap_or("")
+                            .to_string()
+                    };
+                    seen.lock().unwrap().push((
+                        get("authorization"),
+                        get("x-nubi-trigger-room"),
+                        String::from_utf8_lossy(&b).into_owned(),
+                    ));
+                    (
+                        [("content-type", "application/json")],
+                        r#"{"jsonrpc":"2.0","id":1,"result":{}}"#,
+                    )
+                }
+            }),
+        );
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+        (format!("http://{addr}/mcp"), seen)
+    }
+
+    async fn post(url: &str, nonce: &str, body: &str) -> (u16, String) {
+        let r = reqwest::Client::new()
+            .post(url)
+            .header("Authorization", format!("Bearer {nonce}"))
+            .header("content-type", "application/json")
+            .body(body.to_string())
+            .send()
+            .await
+            .unwrap();
+        (r.status().as_u16(), r.text().await.unwrap())
+    }
+
+    #[tokio::test]
+    async fn the_nonce_is_swapped_for_the_token_and_dies_with_the_run() {
+        let (up, seen) = upstream().await;
+        let proxy = Proxy::start(&up, "nubi_REAL_TOKEN").await.unwrap();
+        let g = proxy.grant(Grant {
+            trigger_room: "dm.a.o".into(),
+            restricted: false,
+        });
+        let nonce = g.nonce.clone();
+        assert_eq!(nonce.len(), 64);
+        let call = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"nubi_list_rooms","arguments":{}}}"#;
+        let (st, _) = post(&proxy.url(), &nonce, call).await;
+        assert_eq!(st, 200);
+        {
+            let seen = seen.lock().unwrap();
+            assert_eq!(seen[0].0, "Bearer nubi_REAL_TOKEN");
+            assert_eq!(seen[0].1, "dm.a.o");
+        }
+        assert_eq!(post(&proxy.url(), "wrong", call).await.0, 401);
+        drop(g);
+        assert_eq!(post(&proxy.url(), &nonce, call).await.0, 401);
+        assert_eq!(proxy.live_grants(), 0);
+        // nothing but the MCP path
+        let other = proxy
+            .url()
+            .replace("/mcp", "/v1/spaces/s/agents/a/local-settings");
+        assert_eq!(post(&other, &nonce, "{}").await.0, 404);
+    }
+
+    #[tokio::test]
+    async fn a_held_run_is_refused_before_nubi_sees_it() {
+        let (up, seen) = upstream().await;
+        let proxy = Proxy::start(&up, "tok").await.unwrap();
+        let g = proxy.grant(Grant {
+            trigger_room: TRIG.into(),
+            restricted: true,
+        });
+        let dm = r#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"nubi_read_history","arguments":{"room_id":"dm.agent.owner"}}}"#;
+        let (st, body) = post(&proxy.url(), &g.nonce, dm).await;
+        assert_eq!(st, 200);
+        assert!(
+            body.contains("\"error\"") && body.contains("\"id\":7"),
+            "{body}"
+        );
+        assert!(seen.lock().unwrap().is_empty());
+        let ok = r#"{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"nubi_send","arguments":{"room_id":"grp-shared","text":"hi"}}}"#;
+        post(&proxy.url(), &g.nonce, ok).await;
+        assert_eq!(seen.lock().unwrap().len(), 1);
+        let get = reqwest::Client::new()
+            .get(proxy.url())
+            .header("Authorization", format!("Bearer {}", g.nonce))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(get.status().as_u16(), 405);
+        for m in ["PUT", "PATCH", "DELETE", "HEAD"] {
+            let r = reqwest::Client::new()
+                .request(
+                    reqwest::Method::from_bytes(m.as_bytes()).unwrap(),
+                    proxy.url(),
+                )
+                .header("Authorization", format!("Bearer {}", g.nonce))
+                .body(dm)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(r.status().as_u16(), 405, "{m}");
+        }
+        assert_eq!(seen.lock().unwrap().len(), 1);
+    }
+}

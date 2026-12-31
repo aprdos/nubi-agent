@@ -440,12 +440,40 @@ fn check_mcp_room_scope(args: &Args) -> Result<(), String> {
     Ok(())
 }
 
-#[tokio::main]
-async fn main() -> anyhow::Result<()> {
+fn main() -> anyhow::Result<()> {
+    // `service run` sets PATH and TMPDIR while this process is still single
+    // threaded (K-LOCALAGENT durian L14): set_var with other threads running
+    // is unsound.
+    let argv: Vec<std::ffi::OsString> = std::env::args_os().collect();
+    // K-LOCALAGENT: `nubi-git` of a T2 run (round 4 M1/M2). No runtime.
+    if argv
+        .get(1)
+        .is_some_and(|a| a == nubi_agent::local::gitwrap::SUBCOMMAND)
+    {
+        std::process::exit(nubi_agent::local::gitwrap::main(&argv[2..]));
+    }
+    if argv.get(1).is_some_and(|a| a == "service") {
+        nubi_agent::local::service::before_runtime(&argv[1..]);
+    }
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?
+        .block_on(async_main())
+}
+
+async fn async_main() -> anyhow::Result<()> {
     nubi_agent::hardening::deny_same_user_inspection();
     let argv: Vec<std::ffi::OsString> = std::env::args_os().collect();
     if argv.get(1).is_some_and(|a| a == "hook") {
         std::process::exit(run_hook(argv[1..].to_vec()));
+    }
+    // K-LOCALAGENT: the background service on the owner's laptop, and the
+    // CLI detection the desktop app shows. Neither touches the flags below.
+    if argv.get(1).is_some_and(|a| a == "service") {
+        std::process::exit(nubi_agent::local::service::main(argv[1..].to_vec()).await);
+    }
+    if argv.get(1).is_some_and(|a| a == "detect") {
+        std::process::exit(nubi_agent::local::service::detect_main().await);
     }
     let args = Args::parse();
     if let Err(e) = check_mcp_room_scope(&args) {
@@ -540,6 +568,12 @@ async fn main() -> anyhow::Result<()> {
         harness: args.harness,
         mandate_strict: args.mandate_strict,
         no_local_skills: args.no_local_skills,
+        // Service mode only (`nubi-agent service run`)
+        owner: None,
+        stale_after_ms: None,
+        offline_since_ms: None,
+        clock_skew_ms: 0,
+        local: None,
     };
 
     let mut agent = Agent::connect(nubi, config).await;

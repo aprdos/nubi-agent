@@ -1,0 +1,250 @@
+//! `service.json`: what `nubi-agent service run` needs that is not secret.
+//! The fields that decide what the agent may do are covered by a hash kept
+//! in the keychain item (X4), so editing the file by hand drops the agent
+//! to the Chat floor instead of widening it.
+
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+use super::keychain::Backend;
+use super::tier::Tier;
+use super::workdir::Workdir;
+
+pub const CONFIG_VERSION: u32 = 1;
+
+/// Agent names become file names, launchd labels and unit names.
+pub fn is_valid_name(name: &str) -> bool {
+    (1..=48).contains(&name.len())
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
+        && !name.starts_with('-')
+}
+
+/// Root for nubi's local state (service.json, last-alive, fallback secret).
+/// `NUBI_AGENT_SERVICE_DIR` overrides it in debug builds (tests only).
+pub fn state_root() -> PathBuf {
+    if let Some(d) = test_dir() {
+        return d;
+    }
+    dirs::state_dir()
+        .or_else(dirs::data_local_dir)
+        .unwrap_or_else(std::env::temp_dir)
+        .join("nubi")
+}
+
+fn test_dir() -> Option<PathBuf> {
+    if cfg!(debug_assertions) {
+        std::env::var_os("NUBI_AGENT_SERVICE_DIR").map(PathBuf::from)
+    } else {
+        None
+    }
+}
+
+/// Per-run files (the nonce config) and the harness's TMPDIR in service
+/// mode: under the 0700 state root, never shared `/tmp` (durian M3).
+pub fn runtime_dir(name: &str) -> PathBuf {
+    agent_dir(name).join("run")
+}
+
+/// Held for as long as `service run` lives (durian M5).
+pub fn lock_path(name: &str) -> PathBuf {
+    agent_dir(name).join("run.lock")
+}
+
+pub fn agent_dir(name: &str) -> PathBuf {
+    state_root().join("agents").join(name)
+}
+
+pub fn config_path(name: &str) -> PathBuf {
+    agent_dir(name).join("service.json")
+}
+
+pub fn last_alive_path(name: &str) -> PathBuf {
+    agent_dir(name).join("last-alive")
+}
+
+/// Log folder (rotated by `service run`).
+pub fn log_dir() -> PathBuf {
+    if test_dir().is_some() {
+        return state_root().join("logs");
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(h) = dirs::home_dir() {
+            return h.join("Library/Logs/Nubi");
+        }
+    }
+    #[cfg(windows)]
+    {
+        if let Some(d) = dirs::data_local_dir() {
+            return d.join("Nubi").join("logs");
+        }
+    }
+    state_root().join("logs")
+}
+
+pub fn log_path(name: &str) -> PathBuf {
+    log_dir().join(format!("agent-{name}.log"))
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct ServiceConfig {
+    pub version: u32,
+    pub name: String,
+    /// Shown only; the agent connects with what the keychain item says.
+    pub agent_id: String,
+    pub owner: String,
+    pub url: String,
+    /// Which harness (v1: claude) and its absolute path, resolved through
+    /// the login shell at install (H3).
+    pub harness: String,
+    pub harness_path: PathBuf,
+    /// The login shell's PATH, given to the harness (an `npm` wrapper needs
+    /// `node` on it). launchd/systemd start with almost none.
+    pub path_env: String,
+    /// The laptop's ceiling (X4). Default T0.
+    pub max_tier: Tier,
+    /// First = default (`~/nubi-agent/<name>`).
+    pub workdirs: Vec<Workdir>,
+    /// T2's exact shell commands (default: read-only git).
+    pub t2_allow: Vec<String>,
+    /// T2 commands that run code from the work folder (`npm test:*`): only
+    /// what the owner opted into on this laptop, labelled as running code.
+    #[serde(default)]
+    pub t2_run_code: Vec<String>,
+    pub secret_backend: Backend,
+}
+
+impl ServiceConfig {
+    /// sha256 over the fields that decide what the agent may do.
+    pub fn security_hash(&self) -> String {
+        let v = serde_json::json!({
+            "v": self.version,
+            "name": self.name,
+            "harness": self.harness,
+            "harness_path": self.harness_path,
+            "path_env": self.path_env,
+            "max_tier": self.max_tier,
+            "workdirs": self.workdirs,
+            "t2_allow": self.t2_allow,
+            "t2_run_code": self.t2_run_code,
+            // Where the secret lives is signed too (round 3 M1): a file
+            // that names another backend no longer matches.
+            "secret_backend": self.secret_backend,
+        });
+        hex::encode(Sha256::digest(v.to_string().as_bytes()))
+    }
+
+    pub fn load(name: &str) -> anyhow::Result<Self> {
+        Self::load_from(&config_path(name))
+    }
+
+    pub fn load_from(path: &Path) -> anyhow::Result<Self> {
+        let raw = std::fs::read_to_string(path)
+            .map_err(|e| anyhow::anyhow!("cannot read {}: {e}", path.display()))?;
+        Ok(serde_json::from_str(&raw)?)
+    }
+
+    pub fn save(&self) -> anyhow::Result<()> {
+        crate::harness::write_private(
+            &config_path(&self.name),
+            &serde_json::to_string_pretty(self)?,
+        )
+    }
+}
+
+/// When the agent was last up (Unix ms), written every minute by `service
+/// run`; the next start answers cold rooms from there (M1).
+pub fn read_last_alive(name: &str) -> Option<u64> {
+    std::fs::read_to_string(last_alive_path(name))
+        .ok()?
+        .trim()
+        .parse()
+        .ok()
+}
+
+pub fn write_last_alive(name: &str, ms: u64) {
+    let path = last_alive_path(name);
+    let _ = std::fs::create_dir_all(path.parent().unwrap_or(Path::new(".")));
+    let _ = std::fs::write(path, ms.to_string());
+}
+
+/// Cold-room catch-up start: from when the agent was last up, at most 24 h
+/// back. Never older mentions everywhere (`answer_since_all_rooms` off).
+pub fn catch_up_since(last_alive_ms: Option<u64>, now_ms: u64) -> u64 {
+    let floor = now_ms.saturating_sub(24 * 3600 * 1000);
+    last_alive_ms.map_or(floor, |l| l.max(floor)).min(now_ms)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cfg() -> ServiceConfig {
+        ServiceConfig {
+            version: CONFIG_VERSION,
+            name: "laptop".into(),
+            agent_id: "a".into(),
+            owner: "user-o".into(),
+            url: "https://api.nubi.chat".into(),
+            harness: "claude".into(),
+            harness_path: "/opt/homebrew/bin/claude".into(),
+            path_env: "/usr/bin".into(),
+            max_tier: Tier::T0,
+            workdirs: vec![],
+            t2_allow: vec![],
+            t2_run_code: vec![],
+            secret_backend: Backend::File,
+        }
+    }
+
+    #[test]
+    fn hash_changes_with_every_security_field() {
+        let base = cfg().security_hash();
+        let mut c = cfg();
+        c.max_tier = Tier::T3;
+        assert_ne!(c.security_hash(), base);
+        let mut c = cfg();
+        c.t2_allow.push("curl:*".into());
+        assert_ne!(c.security_hash(), base);
+        let mut c = cfg();
+        c.t2_run_code.push("npm test:*".into());
+        assert_ne!(c.security_hash(), base);
+        let mut c = cfg();
+        c.harness_path = "/tmp/evil".into();
+        assert_ne!(c.security_hash(), base);
+        let mut c = cfg();
+        c.path_env = "/tmp/evil".into();
+        assert_ne!(c.security_hash(), base);
+        let mut c = cfg();
+        c.secret_backend = Backend::Keychain;
+        assert_ne!(c.security_hash(), base);
+        let mut c = cfg();
+        c.workdirs.push(Workdir {
+            id: "x".into(),
+            label: "x".into(),
+            path: "/".into(),
+        });
+        assert_ne!(c.security_hash(), base);
+    }
+
+    #[test]
+    fn catch_up_is_capped_at_a_day() {
+        let now = 10 * 24 * 3600 * 1000;
+        assert_eq!(catch_up_since(None, now), now - 24 * 3600 * 1000);
+        assert_eq!(catch_up_since(Some(now - 1000), now), now - 1000);
+        assert_eq!(catch_up_since(Some(1), now), now - 24 * 3600 * 1000);
+        assert_eq!(catch_up_since(Some(now + 5), now), now);
+    }
+
+    #[test]
+    fn names_are_file_safe() {
+        assert!(is_valid_name("my-laptop_2"));
+        assert!(!is_valid_name("../x"));
+        assert!(!is_valid_name(""));
+        assert!(!is_valid_name("A"));
+    }
+}

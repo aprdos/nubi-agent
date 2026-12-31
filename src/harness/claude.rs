@@ -166,7 +166,17 @@ impl Claude {
         }
         // Appended, not replacing: Claude Code's own prompt carries its tool
         // guidance for Bash/Edit/Read, which the agent uses as much as nubi.
-        inv.arg("--append-system-prompt").arg(system_prompt);
+        match settings
+            .local_run
+            .as_ref()
+            .and_then(|l| l.claude.note.as_deref())
+        {
+            // A local agent's tier: the exact commands it may run (K-LOCALAGENT round 4 L2)
+            Some(note) => inv
+                .arg("--append-system-prompt")
+                .arg(format!("{system_prompt}\n\n{note}")),
+            None => inv.arg("--append-system-prompt").arg(system_prompt),
+        };
         match session {
             Some(s) if s.resume => {
                 inv.arg("--resume").arg(&s.id);
@@ -207,12 +217,41 @@ impl Claude {
                     }
                 }
             }
+            // A local agent's tier adds its own (T1 Edit/Write, T2 Bash
+            // patterns), merged into the one flag rather than replacing it.
+            if let Some(ref local) = settings.local_run {
+                for a in &local.claude.allowed {
+                    allowed.push(',');
+                    allowed.push_str(a);
+                }
+            }
             inv.arg(format!("--allowedTools={allowed}"));
         } else {
             // No nubi tools at all, and none from a settings file either.
             inv.arg("--strict-mcp-config");
         }
-        inv.arg(format!("--disallowedTools={DISALLOWED_TOOLS}"));
+        let mut disallowed = DISALLOWED_TOOLS.to_string();
+        if let Some(ref local) = settings.local_run {
+            // T1/T2 also keep git's own files out of reach (K-LOCALAGENT M2)
+            for d in &local.claude.disallowed {
+                disallowed.push(',');
+                disallowed.push_str(d);
+            }
+        }
+        inv.arg(format!("--disallowedTools={disallowed}"));
+        if let Some(ref local) = settings.local_run {
+            // The tier (K-LOCALAGENT): --restricted, --tools, dontAsk
+            inv.args.extend(local.claude.args.iter().cloned());
+            for (k, v) in &local.claude.env {
+                inv.env(k, v);
+            }
+            for dir in &local.add_dirs {
+                inv.arg(format!("--add-dir={}", dir.to_string_lossy()));
+            }
+            if let Some(ref plugin) = local.plugin_dir {
+                inv.arg("--plugin-dir").arg(plugin.to_string_lossy());
+            }
+        }
         if let Some(pct) = settings.compact_at_pct {
             // Claude Code's own auto-compaction, as a share of the context
             // window; the default waits until the window is nearly full.
@@ -361,7 +400,11 @@ impl Harness for Claude {
         // Room-scoped, a one-shot run gets no nubi tools: it does not know
         // its room, and the shared config would reach every room. Its reply
         // still goes to the room through the runtime.
-        let mcp_config = (!settings.mcp_room_scope).then(|| Self::mcp_config_path(settings));
+        let mcp_config = match settings.local_run {
+            // A local agent's run: its own config, the nonce only
+            Some(ref local) => Some(local.mcp_config.clone()),
+            None => (!settings.mcp_room_scope).then(|| Self::mcp_config_path(settings)),
+        };
         Self::common(&mut inv, settings, system_prompt, session, mcp_config);
         inv
     }
@@ -378,6 +421,12 @@ impl Harness for Claude {
         send_scope: Option<&Path>,
         room: Option<&str>,
     ) -> Option<Invocation> {
+        // A local agent never runs live (its service sets live_sessions
+        // off): a live session's own `--settings` (the send guard's hooks)
+        // would meet the tier's `disableAllHooks` (K-LOCALAGENT round 4 L10).
+        if settings.local_run.is_some() {
+            return None;
+        }
         let mut inv = Invocation::default();
         let mcp_config = match room {
             Some(room) if settings.mcp.is_some() => {
@@ -504,7 +553,35 @@ impl Harness for Claude {
                         .collect()
                 })
                 .unwrap_or_default(),
+            denied: denials(&value),
         })
+    }
+}
+
+/// The tools Claude Code refused for want of permission (`dontAsk` +
+/// `--permission-prompts none`). The full calls go to the local log only;
+/// the room hears categories (K-LOCALAGENT v5 low (c)).
+fn denials(result: &serde_json::Value) -> Vec<String> {
+    let Some(list) = result["permission_denials"].as_array() else {
+        return Vec::new();
+    };
+    list.iter()
+        .filter_map(|d| {
+            let tool = d["tool_name"].as_str()?;
+            eprintln!(
+                "[nubi-agent] permission denied: {tool} {}",
+                short_input(&d["tool_input"])
+            );
+            Some(tool.to_string())
+        })
+        .collect()
+}
+
+fn short_input(v: &serde_json::Value) -> String {
+    let s = v.to_string();
+    match s.char_indices().nth(300) {
+        Some((i, _)) => format!("{}...", &s[..i]),
+        None => s,
     }
 }
 
@@ -1247,5 +1324,43 @@ mod tests {
             .find(|a| a.starts_with("--allowedTools="))
             .unwrap();
         assert_eq!(allowed, "--allowedTools=mcp__nubi");
+    }
+
+    /// K-LOCALAGENT round 4 L10, L2: a local run is never live (its tier's
+    /// `disableAllHooks` would meet the send guard's hook settings), and its
+    /// tier note reaches the system prompt.
+    #[test]
+    fn a_local_run_is_never_live_and_carries_its_tier_note() {
+        use crate::local::policy::RunPolicy;
+        use crate::local::tier::{claude_args, Tier};
+        let dir = tempfile::tempdir().unwrap();
+        let mut claude = claude_args(Tier::T2, &["git status".into()], &[], Some(dir.path()));
+        claude.note = Some("NOTE-91".into());
+        let settings = Settings {
+            local_run: Some(RunPolicy {
+                tier: Tier::T2,
+                claude,
+                mcp_config: dir.path().join("mcp.json"),
+                workdir: dir.path().to_path_buf(),
+                add_dirs: Vec::new(),
+                plugin_dir: None,
+            }),
+            ..test_settings(dir.path().to_path_buf())
+        };
+        assert!(Claude
+            .live_invocation(&settings, "SYS", None, None, Some("wa1"))
+            .is_none());
+        let inv = Claude.invocation(&settings, "SYS", "hi", None);
+        let i = inv
+            .args
+            .iter()
+            .position(|a| a == "--append-system-prompt")
+            .unwrap();
+        assert_eq!(inv.args[i + 1], "SYS\n\nNOTE-91");
+        assert_eq!(
+            inv.args.iter().filter(|a| *a == "--settings").count(),
+            1,
+            "only the no-hooks settings"
+        );
     }
 }

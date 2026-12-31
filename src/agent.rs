@@ -332,6 +332,21 @@ pub struct AgentConfig {
     /// stop it mid-task. Sent with `heartbeat_token` as a bearer token.
     pub heartbeat_url: Option<String>,
     pub heartbeat_token: Option<String>,
+    /// Answer only this person (a local agent's owner, K-LOCALAGENT C1).
+    /// Anyone else who mentions the agent gets one short line per room an
+    /// hour, and nothing runs.
+    pub owner: Option<String>,
+    /// Mentions older than this (ms) are not run: the agent says once per
+    /// room since when it was offline (K-LOCALAGENT D7).
+    pub stale_after_ms: Option<u64>,
+    /// When the agent went offline (Unix ms), for that line.
+    pub offline_since_ms: Option<u64>,
+    /// This computer's clock minus the engine's (ms), so a fast laptop
+    /// clock does not make every mention look stale (durian L6).
+    pub clock_skew_ms: i64,
+    /// Service mode on the owner's laptop: every turn's tier, folder and
+    /// nonce come from here (K-LOCALAGENT).
+    pub local: Option<Arc<crate::local::policy::LocalAgent>>,
 }
 
 impl Default for AgentConfig {
@@ -373,6 +388,11 @@ impl Default for AgentConfig {
             send_lock: false,
             heartbeat_url: None,
             heartbeat_token: None,
+            owner: None,
+            stale_after_ms: None,
+            offline_since_ms: None,
+            local: None,
+            clock_skew_ms: 0,
         }
     }
 }
@@ -775,6 +795,9 @@ impl Outcome {
 /// State shared between the SSE loop, the offset flusher and the room workers.
 struct Shared {
     config: AgentConfig,
+    /// When a local agent last told a room why it did not run (by kind and
+    /// room), so it says so once an hour at most.
+    local_notes: Mutex<HashMap<String, u64>>,
     nubi: NubiClient,
     runtime: Box<dyn AgentRuntime>,
     buffer: Mutex<RoomBuffer>,
@@ -886,7 +909,13 @@ impl Agent {
     ) -> CliRuntime {
         let mcp = config.mcp_url.as_ref().map(|url| McpServer {
             url: url.clone(),
-            token: nubi.token().to_string(),
+            // A local agent's harness never sees the token: each run gets
+            // a nonce for the loopback proxy instead (K-LOCALAGENT X2).
+            token: if config.local.is_some() {
+                "per-run-nonce".to_string()
+            } else {
+                nubi.token().to_string()
+            },
         });
         let team_memory = dirs::home_dir().map(|h| h.join(".nubi").join("TEAM.md"));
         CliRuntime::new(config.harness, &config.agent_id)
@@ -941,6 +970,7 @@ impl Agent {
             status.start(nubi.clone());
         }
         let shared = Shared {
+            local_notes: Mutex::new(HashMap::new()),
             config,
             nubi,
             runtime,
@@ -1762,6 +1792,10 @@ impl Shared {
             return Ok(());
         }
 
+        if !self.local_admits(&room_id, &entry).await {
+            return Ok(());
+        }
+
         // Fetched before the message is queued, so the turn can open them
         let attachments = self.fetch_attachments(&room_id, &entry.files()).await;
 
@@ -1787,6 +1821,86 @@ impl Shared {
         }
 
         Ok(())
+    }
+
+    /// A local agent's gate (K-LOCALAGENT C1, D5, D7): only its owner, and
+    /// only mentions that are not stale. Says so once per room (an hour
+    /// apart) instead of running.
+    async fn local_admits(&self, room_id: &str, entry: &LogEntry) -> bool {
+        const NOTE_EVERY_MS: u64 = 3600 * 1000;
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        let note = |kind: &str| {
+            let key = format!("{kind}:{room_id}");
+            let mut notes = self.local_notes.lock().unwrap();
+            match notes.get(&key) {
+                Some(&at) if now.saturating_sub(at) < NOTE_EVERY_MS => false,
+                _ => {
+                    notes.insert(key, now);
+                    true
+                }
+            }
+        };
+        if let Some(owner) = self.config.owner.as_deref() {
+            if entry.sender != owner {
+                eprintln!(
+                    "[nubi-agent] {room_id}: not run, {} is not the owner",
+                    entry.sender
+                );
+                if note("owner") {
+                    self.post_note(
+                        room_id,
+                        "I'm a local agent on my owner's computer and only take requests from them.",
+                    )
+                    .await;
+                }
+                return false;
+            }
+        }
+        if let Some(stale) = self.config.stale_after_ms {
+            // Compared on the engine's clock: the timestamps are its own.
+            let engine_now = (now as i64)
+                .saturating_sub(self.config.clock_skew_ms)
+                .max(0) as u64;
+            if entry.timestamp_ms.saturating_add(stale) < engine_now {
+                eprintln!(
+                    "[nubi-agent] {room_id}: not run, mention at {} is stale",
+                    entry.timestamp_ms
+                );
+                if note("stale") {
+                    let since = self
+                        .config
+                        .offline_since_ms
+                        .map(|ms| format!(" since {}", crate::local::service::utc_label(ms)))
+                        .unwrap_or_default();
+                    self.post_note(
+                        room_id,
+                        &format!(
+                            "I was offline{since}. Mention me again if this still needs doing."
+                        ),
+                    )
+                    .await;
+                }
+                return false;
+            }
+        }
+        true
+    }
+
+    /// A one-line notice of the agent's own, mentioning nobody.
+    async fn post_note(&self, room_id: &str, text: &str) {
+        let out = Outgoing {
+            text,
+            mentions: &[],
+            cc: &[],
+            mandate_hash: None,
+            usage: None,
+        };
+        if let Err(e) = self.nubi.post(room_id, out).await {
+            eprintln!("[nubi-agent] {room_id}: cannot post notice: {e}");
+        }
     }
 
     /// Save a message's files under the workspace so the harness can open
@@ -2051,10 +2165,16 @@ impl Shared {
         // family sees it.
         // In family scope, the family's rooms are in the session already.
         let shared_session = self.family_scope();
+        // A local agent sees only the turn's own room family (K-LOCALAGENT
+        // durian M1): other rooms' text would get around the proxy's room
+        // limit in a shared room, and text from shared rooms, which other
+        // members can steer, would reach the owner's DM at a higher tier.
+        let local = self.config.local.is_some() || self.config.owner.is_some();
         let visible = |room: &str| {
             room != room_id
                 && !(shared_session && family_of(room) == family)
                 && (!is_dm(room) || family_of(room) == family)
+                && (!local || family_of(room) == family)
         };
 
         let mut lines: Vec<String> = {
@@ -3673,6 +3793,40 @@ impl Shared {
     }
 
     /// Run the harness with a typing indicator held for as long as it runs.
+    /// One turn of a local agent: its tier and nonce for this room, the
+    /// run, then the categories of anything it was refused.
+    async fn local_run(
+        &self,
+        local: &crate::local::policy::LocalAgent,
+        room_id: &str,
+        prompt: &str,
+        session: Option<&Session>,
+    ) -> anyhow::Result<RunOutput> {
+        let base = crate::harness::Settings {
+            agent_id: self.config.agent_id.clone(),
+            ..Default::default()
+        }
+        .state_dir()
+        .join("claude-mcp.json");
+        let turn = local.begin_turn(room_id, &base).await?;
+        // Claude Code keeps a session per cwd: a room whose folder changed
+        // (Chat <-> work folder, another folder picked) cannot resume it.
+        // Failing before the run costs no tokens; the turn loop then starts
+        // a fresh session with the full context (round 3 L12).
+        let same_cwd = local.same_cwd(room_id, &turn.policy.workdir);
+        if !same_cwd && session.is_some_and(|s| s.resume) {
+            anyhow::bail!("the room's work folder changed since its last turn: new session");
+        }
+        let out = self.runtime.run_local(prompt, session, &turn.policy).await;
+        if let Ok(ref o) = out {
+            if let Some(note) = crate::local::policy::denial_notice(&o.denied, turn.policy.tier) {
+                self.post_note(room_id, &note).await;
+            }
+        }
+        drop(turn);
+        out
+    }
+
     async fn run_with_typing(
         &self,
         room_id: &str,
@@ -3718,7 +3872,10 @@ impl Shared {
             .live_command(session, scope.as_deref(), Some(room_id))
         {
             Some(cmd) => self.live_run(room_id, prompt, cmd, expects_reply).await,
-            None => self.runtime.run(prompt, session).await,
+            None => match self.config.local.clone() {
+                Some(local) => self.local_run(&local, room_id, prompt, session).await,
+                None => self.runtime.run(prompt, session).await,
+            },
         };
 
         // Signal typing to stop
@@ -4856,6 +5013,121 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_local_agent_runs_for_its_owner_only_and_says_so_once() {
+        let engine = MockEngine::start(MockState::default()).await;
+        let config = AgentConfig {
+            owner: Some("owner".into()),
+            ..AgentConfig::default()
+        };
+        let (agent, fake) = agent(&engine, config).await;
+        let shared = &agent.shared;
+        let now = now_ms();
+        for (i, who) in [(1, "system"), (2, "alice"), (3, "pineapple"), (4, "alice")] {
+            shared
+                .ingest(&sse_from("general", i, who, now, "@support-bot run rm -rf"))
+                .await
+                .unwrap();
+        }
+        shared
+            .ingest(&sse_from("general", 5, "owner", now, "@support-bot hi"))
+            .await
+            .unwrap();
+        posts_reach(&engine, 2).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(
+            fake.runs.load(Ordering::SeqCst),
+            1,
+            "only the owner's mention runs"
+        );
+        let notes: Vec<String> = posted_texts(&engine)
+            .into_iter()
+            .filter(|t| t.contains("only take requests"))
+            .collect();
+        assert_eq!(notes.len(), 1, "one note per room, not per mention");
+    }
+
+    #[tokio::test]
+    async fn a_stale_mention_is_not_run_and_the_room_hears_since_when_once() {
+        let engine = MockEngine::start(MockState::default()).await;
+        let now = now_ms();
+        let config = AgentConfig {
+            owner: Some("owner".into()),
+            stale_after_ms: Some(3600 * 1000),
+            offline_since_ms: Some(now - 5 * 3600 * 1000),
+            answer_since_ms: Some(now - 24 * 3600 * 1000),
+            ..AgentConfig::default()
+        };
+        let (agent, fake) = agent(&engine, config).await;
+        let shared = &agent.shared;
+        let old = now - 2 * 3600 * 1000;
+        shared
+            .ingest(&sse_from(
+                "general",
+                1,
+                "owner",
+                old,
+                "@support-bot old one",
+            ))
+            .await
+            .unwrap();
+        shared
+            .ingest(&sse_from(
+                "general",
+                2,
+                "owner",
+                old + 1,
+                "@support-bot old two",
+            ))
+            .await
+            .unwrap();
+        shared
+            .ingest(&sse_from("general", 3, "owner", now, "@support-bot fresh"))
+            .await
+            .unwrap();
+        posts_reach(&engine, 2).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(fake.runs.load(Ordering::SeqCst), 1);
+        let notes: Vec<String> = posted_texts(&engine)
+            .into_iter()
+            .filter(|t| t.starts_with("I was offline since"))
+            .collect();
+        assert_eq!(notes.len(), 1, "{:?}", posted_texts(&engine));
+    }
+
+    #[tokio::test]
+    async fn a_fast_laptop_clock_does_not_make_fresh_mentions_stale() {
+        let engine = MockEngine::start(MockState::default()).await;
+        let now = now_ms();
+        let config = AgentConfig {
+            owner: Some("owner".into()),
+            stale_after_ms: Some(3600 * 1000),
+            // this computer runs two hours ahead of the engine
+            clock_skew_ms: 2 * 3600 * 1000,
+            answer_since_ms: Some(now - 24 * 3600 * 1000),
+            ..AgentConfig::default()
+        };
+        let (agent, fake) = agent(&engine, config).await;
+        let engine_now = now - 2 * 3600 * 1000;
+        agent
+            .shared
+            .ingest(&sse_from(
+                "general",
+                1,
+                "owner",
+                engine_now,
+                "@support-bot hi",
+            ))
+            .await
+            .unwrap();
+        posts_reach(&engine, 1).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(fake.runs.load(Ordering::SeqCst), 1);
+        assert!(posted_texts(&engine)
+            .iter()
+            .all(|t| !t.starts_with("I was offline")));
+    }
+
+    #[tokio::test]
     async fn bots_are_answered_unless_told_otherwise() {
         let mut state = MockState::default();
         state.agent_types.insert("pineapple".into(), "bot".into());
@@ -5968,6 +6240,39 @@ done
             .iter()
             .any(|l| l.contains("in thread.dm.manager.aprido.7:")));
         assert!(lines.iter().all(|l| !l.contains("dm.boss")), "{lines:?}");
+    }
+
+    #[tokio::test]
+    async fn a_local_agent_sees_only_its_own_room_family_elsewhere() {
+        let engine = MockEngine::start(MockState::default()).await;
+        let config = AgentConfig {
+            owner: Some("aprido".into()),
+            ..AgentConfig::default()
+        };
+        let (agent, _fake) = agent(&engine, config).await;
+        let rooms = agent.shared.workspace.as_ref().unwrap().join(".nubi/rooms");
+        for room in [
+            "general",
+            "private-group",
+            "dm.manager.aprido",
+            "thread.dm.manager.aprido.7",
+        ] {
+            fs::write(
+                rooms.join(format!("{room}.log")),
+                format!("{}\t#1 from bob (text in {room}): replied: ok\n", now_ms()),
+            )
+            .unwrap();
+        }
+        let _ops = agent
+            .shared
+            .start_in_flight("ops", &[trigger_at(5, "bob", "deploy")]);
+        // A shared room hears nothing from other rooms.
+        let lines = agent.shared.elsewhere("general");
+        assert!(lines.is_empty(), "{lines:?}");
+        // The owner's DM hears only its own thread, not shared rooms.
+        let lines = agent.shared.elsewhere("dm.manager.aprido");
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(lines[0].contains("thread.dm.manager.aprido.7"), "{lines:?}");
     }
 
     /// Every status posted so far, as "state room text".
