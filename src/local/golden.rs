@@ -140,12 +140,9 @@ async fn claude_local_invocation_is_byte_identical_for_every_tier() {
             local_run: Some(turn.policy.clone()),
             ..Default::default()
         };
-        let inv = crate::harness::HarnessKind::Claude.harness().invocation(
-            &settings,
-            "SYS",
-            "hi",
-            None,
-        );
+        let inv = crate::harness::HarnessKind::Claude
+            .harness()
+            .invocation(&settings, "SYS", "hi", None);
         let subs = [
             (nonce, "<NONCE>"),
             (proxy_url.clone(), "<PROXY>"),

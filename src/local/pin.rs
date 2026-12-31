@@ -158,6 +158,21 @@ struct Stamp {
     ctime: i128,
 }
 
+impl Stamp {
+    /// Changed less than [`RACY`] ago (mtime or ctime).
+    fn racy(&self) -> bool {
+        let now = SystemTime::now();
+        let recent = |t: SystemTime| now.duration_since(t).map_or(true, |d| d < RACY);
+        let ctime = std::time::UNIX_EPOCH
+            + std::time::Duration::from_nanos(u64::try_from(self.ctime).unwrap_or(0));
+        self.mtime.is_none_or(recent) || (self.ctime > 0 && recent(ctime))
+    }
+}
+
+/// How old a file's last change must be before its stamp alone vouches
+/// for it.
+const RACY: std::time::Duration = std::time::Duration::from_secs(2);
+
 #[cfg(unix)]
 fn ctime_of(m: &std::fs::Metadata) -> i128 {
     use std::os::unix::fs::MetadataExt;
@@ -238,7 +253,10 @@ impl PinCache {
                     pin.realpath.display()
                 ));
             }
-            if let Some(st) = st {
+            // A file changed in the last moments can change again within
+            // the same timestamp tick, size unchanged: not trusted by its
+            // stamp until it is older than that (git's "racy clean").
+            if let Some(st) = st.filter(|s| !s.racy()) {
                 cache.insert(pin.realpath.clone(), st);
             }
         }
@@ -361,6 +379,9 @@ mod tests {
         let pins = pin(&paths).unwrap();
         let cache = PinCache::default();
         assert!(cache.verify(&pins, &paths).unwrap(), "first turn hashes");
+        assert!(cache.verify(&pins, &paths).unwrap(), "just written: racy");
+        std::thread::sleep(RACY + std::time::Duration::from_millis(100));
+        assert!(cache.verify(&pins, &paths).unwrap(), "old enough: stamped");
         assert!(
             !cache.verify(&pins, &paths).unwrap(),
             "then the stamp is enough"
