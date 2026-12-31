@@ -114,6 +114,20 @@ fn fit(head: &str, body: &str) -> String {
     cut(&s, MAX_TEXT_BYTES).to_string()
 }
 
+/// The longest run of backticks in `text`.
+fn longest_backtick_run(text: &str) -> usize {
+    let (mut best, mut run) = (0, 0);
+    for c in text.chars() {
+        if c == '`' {
+            run += 1;
+            best = best.max(run);
+        } else {
+            run = 0;
+        }
+    }
+    best
+}
+
 /// Said when the engine made a plain Work: intake went off meanwhile.
 pub const INTAKE_OFF_NOTE: &str = "I can't take requests from other members right now.";
 
@@ -192,10 +206,17 @@ pub fn work_request(r: &Request<'_>) -> Value {
     let heads = cut(&review_head, MAX_HEAD_BYTES)
         .len()
         .max(cut(&kerja_head, MAX_HEAD_BYTES).len());
-    let text = cut(text.trim(), MAX_TEXT_BYTES - heads);
+    // In a code block, so Markdown hides none of it from the owner (link
+    // reference definitions, raw HTML...): the fence is longer than any
+    // backtick run in the text, and counted in the 4 KB (durian #85 round
+    // 2 L2). Cutting the text only shortens its runs, so the fence holds.
+    let fence = "`".repeat(longest_backtick_run(&text).max(2) + 1);
+    let fenced_extra = 2 * fence.len() + "text\n\n".len();
+    let text = cut(text.trim(), MAX_TEXT_BYTES - heads - fenced_extra);
+    let body = format!("{fence}text\n{text}\n{fence}");
     let name = cut(&format!("Request from {sender}"), 200).to_string();
-    let review = fit(&review_head, text);
-    let kerja = fit(&kerja_head, text);
+    let review = fit(&review_head, &body);
+    let kerja = fit(&kerja_head, &body);
     serde_json::json!({
         "name": name,
         "room_type": "steps",
@@ -348,6 +369,9 @@ pub struct KerjaScope {
     pub steps: Vec<String>,
     /// Who asked (`intake.requested_by`): the result mentions them.
     pub requested_by: Option<String>,
+    /// The agent's owner: with the asker, the only one a kerja run's
+    /// message may name (durian #85 round 2 L6).
+    pub owner: String,
 }
 
 /// A turn an intake Work does not allow now (closed, changed, not
@@ -529,6 +553,7 @@ pub fn check_work(room: &Value, agent: &str, owner: &str) -> Result<Option<Kerja
     Ok(Some(KerjaScope {
         steps: mine,
         requested_by,
+        owner: owner.to_string(),
     }))
 }
 

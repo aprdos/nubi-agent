@@ -10,7 +10,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
 #[derive(Default)]
@@ -88,6 +88,10 @@ pub struct MockState {
     pub deleted_rooms: Vec<String>,
     /// `POST /rooms` answers with a dropped connection this many times.
     pub create_drops: usize,
+    /// Every `GET /rooms/{room}`, by room id, in order.
+    pub room_detail_reads: Vec<String>,
+    /// Rooms whose `GET /rooms/{room}` answers 500 (a transient failure).
+    pub room_detail_fail: HashSet<String>,
 }
 
 pub struct MockEngine {
@@ -205,7 +209,12 @@ async fn delete_room(State(s): Shared, Path((_space, room)): Path<(String, Strin
 }
 
 async fn room_detail(State(s): Shared, Path((_space, room)): Path<(String, String)>) -> Response {
-    match s.lock().unwrap().room_details.get(&room) {
+    let mut s = s.lock().unwrap();
+    s.room_detail_reads.push(room.clone());
+    if s.room_detail_fail.contains(&room) {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    }
+    match s.room_details.get(&room) {
         Some(v) => Json(v.clone()).into_response(),
         None => (StatusCode::NOT_FOUND, Json(json!({"error": "not found"}))).into_response(),
     }

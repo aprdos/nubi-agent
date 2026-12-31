@@ -154,6 +154,28 @@ impl LogEntry {
         nubi_agent_rules::mentions(agent_id, list, &self.text())
     }
 
+    /// Whether this entry names `agent_id` itself, in `mentions` or as
+    /// `@agent_id` in its text: `@here` does not count.
+    pub fn names(&self, agent_id: &str) -> bool {
+        if self.mention_list().iter().any(|m| m == agent_id) {
+            return true;
+        }
+        let text = self.text();
+        let is_name_char = |c: char| c.is_alphanumeric() || c == '-' || c == '_';
+        let pattern = format!("@{agent_id}");
+        text.match_indices(&pattern).any(|(pos, _)| {
+            let before_ok = text[..pos]
+                .chars()
+                .next_back()
+                .is_none_or(|c| !is_name_char(c) && c != '.');
+            let after_ok = text[pos + pattern.len()..]
+                .chars()
+                .next()
+                .is_none_or(|c| !is_name_char(c));
+            before_ok && after_ok
+        })
+    }
+
     /// Whether `agent_id` should answer this entry, posted in `room_id`: the
     /// rule nubi-managed also uses to decide whether to start a sandbox.
     pub fn wants_reply(&self, agent_id: &str, room_id: &str) -> bool {

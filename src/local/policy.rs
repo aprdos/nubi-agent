@@ -92,6 +92,10 @@ pub struct LocalAgent {
     /// The cwd each room's last run had: Claude Code keys sessions by cwd,
     /// so a room whose folder changed starts a new session (round 3 L12).
     last_cwd: std::sync::Mutex<std::collections::HashMap<String, PathBuf>>,
+    /// Root rooms already seen to be intake Works: a read of one that fails
+    /// later refuses the turn (silent) instead of failing it with an
+    /// apology in the Work room (durian #85 round 2 L4).
+    intake_rooms: std::sync::Mutex<std::collections::HashSet<String>>,
 }
 
 /// The laptop's limits for one turn.
@@ -148,6 +152,7 @@ impl LocalAgent {
             attachments_dir,
             reload: true,
             last_cwd: Default::default(),
+            intake_rooms: Default::default(),
         }
     }
 
@@ -251,7 +256,9 @@ impl LocalAgent {
         remote: Option<&crate::nubi::RemoteLocalSettings>,
         mandate: Option<&str>,
     ) -> anyhow::Result<Option<super::intake::KerjaScope>> {
-        kerja_scope_at(
+        use super::intake::{self, Refused};
+        let root = intake::root_of(room);
+        let out = kerja_scope_at(
             &self.nubi,
             &self.agent_id,
             &self.owner,
@@ -259,7 +266,25 @@ impl LocalAgent {
             remote,
             mandate,
         )
-        .await
+        .await;
+        let mut known = self.intake_rooms.lock().unwrap();
+        match &out {
+            // Both mean the root is an intake Work
+            Ok(Some(_)) => {
+                known.insert(root);
+            }
+            Err(e) if intake::is_refused(e) => {
+                known.insert(root);
+            }
+            // nubi could not say, but this room is known to be an intake
+            // Work: never the generic apology in it (durian #85 round 2 L4)
+            Err(e) if known.contains(&root) => {
+                return Err(Refused(format!("{room}: {e}")).into());
+            }
+            _ => {}
+        }
+        drop(known);
+        out
     }
 
     /// The [`Recheck`](super::intake::Recheck) of a kerja run in `room`:

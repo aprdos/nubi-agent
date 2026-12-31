@@ -333,6 +333,58 @@ pub fn check_kerja_call(
             return Err("this run may only complete its own step".into());
         }
     }
+    if name == "nubi_send" {
+        kerja_names_only(args, scope)?;
+    }
+    Ok(())
+}
+
+/// durian #85 round 2 L6: a kerja run's message may name (mention, cc, or
+/// `@name` in its text) only the asker and the owner, so it cannot wake
+/// anyone else into a chain (N5(b)).
+fn kerja_names_only(
+    args: &serde_json::Map<String, Value>,
+    scope: &super::intake::KerjaScope,
+) -> Result<(), String> {
+    let allowed = |who: &str| {
+        let who = who.trim_start_matches('@');
+        who == scope.owner || scope.requested_by.as_deref() == Some(who)
+    };
+    for key in ["mentions", "cc"] {
+        match args.get(key) {
+            None | Some(Value::Null) => {}
+            Some(Value::Array(list)) => {
+                for v in list {
+                    match v.as_str() {
+                        Some(who) if allowed(who) => {}
+                        _ => {
+                            return Err(format!(
+                                "this run may only name its asker and owner ({key})"
+                            ))
+                        }
+                    }
+                }
+            }
+            Some(_) => return Err(format!("malformed {key}")),
+        }
+    }
+    let text = args.get("text").and_then(Value::as_str).unwrap_or("");
+    let is_name_char = |c: char| c.is_alphanumeric() || c == '-' || c == '_';
+    for (pos, _) in text.match_indices('@') {
+        let before = text[..pos].chars().next_back();
+        if before.is_some_and(|c| is_name_char(c) || c == '.') {
+            continue; // an address, not a mention
+        }
+        let name: String = text[pos + 1..]
+            .chars()
+            .take_while(|c| is_name_char(*c))
+            .collect();
+        if !name.is_empty() && !allowed(&name) {
+            return Err(format!(
+                "this run may only name its asker and owner (@{name})"
+            ));
+        }
+    }
     Ok(())
 }
 
@@ -608,6 +660,7 @@ mod tests {
         super::super::intake::KerjaScope {
             steps: vec!["kerja".into()],
             requested_by: Some("bob".into()),
+            owner: "alice".into(),
         }
     }
 
@@ -631,6 +684,21 @@ mod tests {
         )
         .is_ok());
         assert!(ok("nubi_get_mandate", json!({})).is_ok());
+        // round 2 L6: it names only the asker and the owner
+        assert!(ok(
+            "nubi_send",
+            json!({"room_id": WORK, "text": "@bob done, @alice fyi; mail x@y.com", "cc": ["alice"]})
+        )
+        .is_ok());
+        for args in [
+            json!({"room_id": WORK, "text": "done", "mentions": ["carol"]}),
+            json!({"room_id": WORK, "text": "done", "cc": ["@carol"]}),
+            json!({"room_id": WORK, "text": "done @carol"}),
+            json!({"room_id": WORK, "text": "done @here"}),
+            json!({"room_id": WORK, "text": "done", "mentions": "bob"}),
+        ] {
+            assert!(ok("nubi_send", args.clone()).is_err(), "{args}");
+        }
         // Another step, another room, a thread of it, the room the request came from
         assert!(ok(
             "nubi_complete_step",

@@ -195,6 +195,17 @@ const OFFSET_FLUSH_SECS: u64 = 2;
 /// Harness runs one turn may take before giving up: the first, one retry
 /// after a failure, and possibly a fresh start when a resume failed.
 const MAX_RUNS_PER_TURN: u32 = 3;
+/// How one try at filing a request ended.
+enum Filed {
+    /// Filed or refused for good; the line for the asker, if any.
+    Done(Option<&'static str>),
+    /// The engine may not have answered: try again.
+    Retry,
+}
+
+/// Tries of one intake `create_work` the engine may not have answered
+/// (durian #85 round 2 L3), the agent's recheck period apart, doubling.
+const INTAKE_CREATE_TRIES: u32 = 3;
 const RETRY_BACKOFF: Duration = Duration::from_secs(2);
 
 /// A room's harness session is continued for this long after its last turn;
@@ -1791,8 +1802,12 @@ impl Shared {
         // A local agent's `system` notice is let through to its gate, which
         // reads the Work fresh: a Work approved while the laptop was off
         // starts when it comes back (K-LOCALCOLLAB, durian #85 L5).
-        let kerja_notice =
-            self.config.owner.is_some() && entry.sender == "system" && !is_dm(&room_id);
+        // Only one that names this agent: an old `@here` notice would cost
+        // a settings and a room read per cold room on connect (round 2 L5).
+        let kerja_notice = self.config.owner.is_some()
+            && entry.sender == "system"
+            && !is_dm(&room_id)
+            && entry.names(&self.config.agent_id);
         if entry.timestamp_ms < self.start_time_ms
             && !kerja_notice
             && (self.config.answer_since_all_rooms || self.is_cold(&room_id).await)
@@ -1870,7 +1885,7 @@ impl Shared {
     /// engine's notice for an approved Work runs it. In a Work taken from
     /// a member nothing but that notice is let through, and a `system`
     /// notice never hears the owner-only note (durian #85 M2, L7).
-    async fn local_admits(&self, room_id: &str, entry: &LogEntry) -> bool {
+    async fn local_admits(self: &Arc<Self>, room_id: &str, entry: &LogEntry) -> bool {
         if let Some(owner) = self.config.owner.as_deref() {
             if entry.sender != owner {
                 match self.local_intake(room_id, entry, owner).await {
@@ -1955,7 +1970,12 @@ impl Shared {
     ///
     /// Everything else: [`LocalIntake::NotIntake`], the owner-only rule as
     /// before. A DM is never a Work, so it is never looked up (L7).
-    async fn local_intake(&self, room_id: &str, entry: &LogEntry, owner: &str) -> LocalIntake {
+    async fn local_intake(
+        self: &Arc<Self>,
+        room_id: &str,
+        entry: &LogEntry,
+        owner: &str,
+    ) -> LocalIntake {
         use crate::local::intake;
         let agent = self.config.agent_id.as_str();
         let settings = self.nubi.local_settings().await;
@@ -2050,7 +2070,13 @@ impl Shared {
     /// intake (intake went off meanwhile, an older engine) is deleted
     /// again, never left as a plain Work the asker thinks is under review
     /// (L1).
-    async fn file_request(&self, room_id: &str, entry: &LogEntry, owner: &str, team_id: &str) {
+    async fn file_request(
+        self: &Arc<Self>,
+        room_id: &str,
+        entry: &LogEntry,
+        owner: &str,
+        team_id: &str,
+    ) {
         use crate::local::intake;
         self.offsets
             .lock()
@@ -2073,14 +2099,60 @@ impl Shared {
             text: &entry.text(),
             team_id,
         });
-        let note = match self.nubi.create_work(&body).await {
+        // A create the engine may not have answered (transport error, 5xx,
+        // made but unreadable) is asked again a few times with backoff, in
+        // the background: the engine answers a repeat with the same Work.
+        // The offset is held only while it is retried, and nobody hears a
+        // refusal for a try that will be repeated (durian #85 round 2 L3).
+        match self.try_file(room_id, &entry.sender, &body, false).await {
+            Filed::Done(note) => self.file_note(room_id, note, answering).await,
+            Filed::Retry => {
+                let shared = Arc::clone(self);
+                let (room_id, sender) = (room_id.to_string(), entry.sender.clone());
+                tokio::spawn(async move {
+                    let mut delay = shared.kerja_recheck_every;
+                    for tries in 2..=INTAKE_CREATE_TRIES {
+                        tokio::time::sleep(delay).await;
+                        delay *= 2;
+                        let last = tries == INTAKE_CREATE_TRIES;
+                        if let Filed::Done(note) =
+                            shared.try_file(&room_id, &sender, &body, last).await
+                        {
+                            shared.file_note(&room_id, note, answering).await;
+                            return;
+                        }
+                    }
+                });
+            }
+        }
+    }
+
+    /// The asker's one line after a request was filed or refused; the
+    /// request counts as answered from here.
+    async fn file_note(&self, room_id: &str, note: Option<&'static str>, answering: Answering) {
+        drop(answering);
+        if let Some(note) = note {
+            if self.local_note_due("intake", room_id) {
+                self.post_note(room_id, note).await;
+            }
+        }
+    }
+
+    /// One try at filing a request as a Work. `last`: no try follows, so
+    /// an unanswered create is given up on.
+    async fn try_file(
+        &self,
+        room_id: &str,
+        sender: &str,
+        body: &serde_json::Value,
+        last: bool,
+    ) -> Filed {
+        use crate::local::intake;
+        match self.nubi.create_work(body).await {
             Ok(crate::nubi::CreatedWork::Created { room_id: work }) => {
                 match self.nubi.room_detail(&work).await {
                     Ok(d) if intake::is_intake_work(&d) => {
-                        eprintln!(
-                            "[nubi-agent] {room_id}: request from {} is Work {work}",
-                            entry.sender
-                        );
+                        eprintln!("[nubi-agent] {room_id}: request from {sender} is Work {work}");
                         self.post_note(
                             room_id,
                             &format!(
@@ -2088,7 +2160,7 @@ impl Shared {
                             ),
                         )
                         .await;
-                        return;
+                        Filed::Done(None)
                     }
                     Ok(_) => {
                         eprintln!(
@@ -2097,38 +2169,42 @@ impl Shared {
                         if let Err(e) = self.nubi.delete_room(&work).await {
                             eprintln!("[nubi-agent] could not delete Work {work}: {e}");
                         }
-                        intake::INTAKE_OFF_NOTE
+                        Filed::Done(Some(intake::INTAKE_OFF_NOTE))
                     }
                     Err(e) => {
-                        // Unknown: keep the offset back so a replay asks the
-                        // engine again (it answers with the same Work)
                         eprintln!("[nubi-agent] {room_id}: cannot read Work {work}: {e}");
-                        answering.keep();
-                        return;
+                        if last {
+                            // It exists and its owner sees it: telling the
+                            // asker it failed could be wrong
+                            eprintln!("[nubi-agent] {room_id}: giving up on Work {work}");
+                            Filed::Done(None)
+                        } else {
+                            Filed::Retry
+                        }
                     }
                 }
             }
             Ok(crate::nubi::CreatedWork::Refused { status, code }) => {
                 eprintln!(
-                    "[nubi-agent] {room_id}: request from {} refused ({status} {})",
-                    entry.sender,
+                    "[nubi-agent] {room_id}: request from {sender} refused ({status} {})",
                     code.as_deref().unwrap_or("-")
                 );
-                // A server error may have made the Work: asked again on
-                // replay, the engine answers with the same one
-                if status >= 500 {
-                    answering.keep();
+                // A server error may have made the Work: asked again, the
+                // engine answers with the same one
+                if status < 500 || last {
+                    Filed::Done(Some(intake::refusal_note(status, code.as_deref())))
+                } else {
+                    Filed::Retry
                 }
-                intake::refusal_note(status, code.as_deref())
             }
             Err(e) => {
                 eprintln!("[nubi-agent] {room_id}: cannot create the Work: {e}");
-                answering.keep();
-                intake::refusal_note(0, None)
+                if last {
+                    Filed::Done(Some(intake::refusal_note(0, None)))
+                } else {
+                    Filed::Retry
+                }
             }
-        };
-        if self.local_note_due("intake", room_id) {
-            self.post_note(room_id, note).await;
         }
     }
 
@@ -4105,12 +4181,29 @@ impl Shared {
                         }
                     }
                 };
-                tokio::select! {
+                let out = tokio::select! {
                     out = run => out,
                     why = watch => {
                         eprintln!("[nubi-agent] {room_id}: run stopped, {why}");
                         Err(crate::local::intake::Refused(format!("{room_id}: stopped, {why}")).into())
                     }
+                };
+                // The answer is posted by the agent after the run, outside
+                // the proxy: checked once more first, so a Work stopped,
+                // closed or changed in the run's last seconds gets nothing
+                // (durian #85 round 2 L1)
+                match out {
+                    Ok(o) => match recheck.run().await {
+                        Ok(()) => Ok(o),
+                        Err(why) => {
+                            eprintln!("[nubi-agent] {room_id}: answer dropped, {why}");
+                            Err(crate::local::intake::Refused(format!(
+                                "{room_id}: answer dropped, {why}"
+                            ))
+                            .into())
+                        }
+                    },
+                    err => err,
                 }
             }
         };
@@ -5651,7 +5744,15 @@ mod tests {
             .ingest(&sse_request("general", 3, "bob", at, true))
             .await
             .unwrap();
-        posts_reach(&engine, 2).await;
+        posts_reach(&engine, 1).await;
+        // round 2 L3: the cut-off try said nothing, so no "couldn't" line
+        // contradicts the "Got it"
+        assert_eq!(
+            posted_texts(&engine).len(),
+            1,
+            "{:?}",
+            posted_texts(&engine)
+        );
         let state = engine.state();
         assert_eq!(state.created_works.len(), 2, "asked twice");
         assert_eq!(
@@ -6017,6 +6118,195 @@ mod tests {
             "{:?}",
             posted_texts(&engine)
         );
+    }
+
+    /// durian #85 round 2 L1: the Work is closed after the last recheck
+    /// tick but before the run ends: its answer is checked once more and
+    /// never posted. The same run on an open Work posts it.
+    #[tokio::test]
+    async fn an_answer_is_not_posted_when_the_work_closed_before_the_run_ended() {
+        for close in [false, true] {
+            let engine = kerja_engine().await;
+            // No tick during the run: only the check after it can catch it
+            let (agent, fake) = kerja_agent(&engine, Some(60_000)).await;
+            // Long enough that the close lands before the run ends, even on a
+            // loaded runner
+            fake.run_ms.store(1_500, Ordering::SeqCst);
+            agent
+                .shared
+                .ingest(&kerja_notice("work-a", 4))
+                .await
+                .unwrap();
+            // Started, still running
+            for _ in 0..300 {
+                if fake.runs.load(Ordering::SeqCst) == 1 && !fake.live.lock().unwrap().is_empty() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert_eq!(fake.runs.load(Ordering::SeqCst), 1);
+            assert!(!fake.live.lock().unwrap().is_empty(), "still running");
+            if close {
+                engine.state().room_details.get_mut("work-a").unwrap()["intake"]["closed_at_ms"] =
+                    9.into();
+            }
+            for _ in 0..600 {
+                if committable(&agent, "work-a") >= 4 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert_eq!(committable(&agent, "work-a"), 4, "close={close}");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert_eq!(fake.runs.load(Ordering::SeqCst), 1, "close={close}");
+            assert_eq!(
+                posted_texts(&engine).is_empty(),
+                close,
+                "close={close}: {:?}",
+                posted_texts(&engine)
+            );
+        }
+    }
+
+    /// durian #85 round 2 L3: a create the engine did not answer is asked
+    /// again in the background (the engine answers with the same Work):
+    /// the asker hears only "Got it", and the offset moves on.
+    #[tokio::test]
+    async fn a_dropped_create_is_retried_without_a_restart() {
+        let mut state = intake_engine_state(true);
+        state.create_drops = 1;
+        let engine = MockEngine::start(state).await;
+        let config = AgentConfig {
+            kerja_recheck_ms: Some(50),
+            ..intake_config()
+        };
+        let (agent, fake) = agent(&engine, config).await;
+        agent
+            .shared
+            .ingest(&sse_request("general", 3, "bob", now_ms(), true))
+            .await
+            .unwrap();
+        posts_reach(&engine, 1).await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let texts = posted_texts(&engine);
+        assert_eq!(texts.len(), 1, "{texts:?}");
+        assert!(texts[0].contains("Got it") && texts[0].contains("work-1"));
+        assert_eq!(engine.state().created_works.len(), 2, "asked twice");
+        assert_eq!(committable(&agent, "general"), 3);
+        assert_eq!(fake.runs.load(Ordering::SeqCst), 0);
+    }
+
+    /// L3: a create that keeps failing is given up on after a few tries:
+    /// one refusal line, and the room's offset is no longer held.
+    #[tokio::test]
+    async fn a_create_that_keeps_failing_is_given_up_on_and_said_once() {
+        let mut state = intake_engine_state(true);
+        state.create_failures = vec![(500, json!({"error": "boom"})); 5];
+        let engine = MockEngine::start(state).await;
+        let config = AgentConfig {
+            kerja_recheck_ms: Some(20),
+            ..intake_config()
+        };
+        let (agent, _) = agent(&engine, config).await;
+        agent
+            .shared
+            .ingest(&sse_request("general", 3, "bob", now_ms(), true))
+            .await
+            .unwrap();
+        assert!(committable(&agent, "general") < 3, "held while retried");
+        posts_reach(&engine, 1).await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let texts = posted_texts(&engine);
+        assert_eq!(texts.len(), 1, "{texts:?}");
+        assert!(
+            texts[0].contains("couldn't turn this into a Work"),
+            "{texts:?}"
+        );
+        assert_eq!(
+            engine.state().created_works.len(),
+            INTAKE_CREATE_TRIES as usize
+        );
+        assert_eq!(committable(&agent, "general"), 3);
+    }
+
+    /// durian #85 round 2 L4: a read of a Work already known to be taken
+    /// from a member fails for a moment during the owner's turn: the turn
+    /// is refused silently, never the generic apology in the Work room.
+    #[tokio::test]
+    async fn a_failed_read_of_a_known_intake_work_is_silent() {
+        let engine = kerja_engine().await;
+        // Pending: the owner's mention runs nothing, and the room is known
+        let mut pending = approved_work("work-p");
+        pending["intake"]["verified_by"] = serde_json::Value::Null;
+        pending["intake"]["intake_locked_at_ms"] = serde_json::Value::Null;
+        engine.state().room_details.insert("work-p".into(), pending);
+        let (agent, fake) = kerja_agent(&engine, None).await;
+        agent
+            .shared
+            .ingest(&sse_from("work-p", 6, "owner", now_ms(), "@support-bot go"))
+            .await
+            .unwrap();
+        for _ in 0..300 {
+            if committable(&agent, "work-p") >= 6 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        engine.state().room_detail_fail.insert("work-p".into());
+        agent
+            .shared
+            .ingest(&sse_from("work-p", 7, "owner", now_ms(), "@support-bot go"))
+            .await
+            .unwrap();
+        for _ in 0..300 {
+            if committable(&agent, "work-p") >= 7 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(committable(&agent, "work-p"), 7);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(fake.runs.load(Ordering::SeqCst), 0);
+        assert!(
+            posted_texts(&engine).is_empty(),
+            "{:?}",
+            posted_texts(&engine)
+        );
+    }
+
+    /// durian #85 round 2 L5: an old `system` notice that names nobody but
+    /// `@here`, in a room never read, is not let through to the gate: no
+    /// settings or room read for it on connect.
+    #[tokio::test]
+    async fn an_old_here_notice_in_a_cold_room_reads_nothing() {
+        let mut state = intake_engine_state(true);
+        state
+            .room_details
+            .insert("work-a".into(), approved_work("work-a"));
+        let engine = MockEngine::start(state).await;
+        let (agent, fake) = agent(&engine, intake_config()).await;
+        agent
+            .shared
+            .ingest(&sse_from(
+                "work-a",
+                4,
+                "system",
+                now_ms() - 7200 * 1000,
+                "@here Step kerja started",
+            ))
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(
+            !engine
+                .state()
+                .room_detail_reads
+                .iter()
+                .any(|r| r == "work-a"),
+            "{:?}",
+            engine.state().room_detail_reads
+        );
+        assert_eq!(fake.runs.load(Ordering::SeqCst), 0);
     }
 
     #[tokio::test]
