@@ -50,6 +50,12 @@ pub struct ProofRecord {
 pub struct ProofResult {
     pub test: String,
     pub pass: bool,
+    /// The lowest tier the case's Codex turns ran at, after production's
+    /// cap for the folder (rv-ws2 round 2 N2). None: the case runs no turn
+    /// (pin, self-test). A case that ran below the tier it is required for
+    /// proves nothing for that tier.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tier: Option<Tier>,
 }
 
 /// The tests each tier needs, lowest tier first, Chat included.
@@ -61,10 +67,14 @@ impl ProofRecord {
     /// failing caps at Chat, T1 at T0). A tier with no tests listed proves
     /// nothing. None: Chat itself is not proven.
     pub fn tiers(&self, required: Required<'_>) -> Option<Vec<Tier>> {
-        let passed = |t: &str| self.results.iter().any(|r| r.test == t && r.pass);
+        let passed = |t: &str, at: Tier| {
+            self.results
+                .iter()
+                .any(|r| r.test == t && r.pass && r.tier.is_none_or(|ran| ran >= at))
+        };
         let mut out = Vec::new();
         for (tier, tests) in required {
-            if tests.is_empty() || !tests.iter().all(|t| passed(t)) {
+            if tests.is_empty() || !tests.iter().all(|t| passed(t, *tier)) {
                 break;
             }
             out.push(*tier);
@@ -248,11 +258,13 @@ mod tests {
             .map(|t| ProofResult {
                 test: t.to_string(),
                 pass: true,
+                tier: None,
             })
             .collect();
         results.extend(failed.iter().map(|t| ProofResult {
             test: t.to_string(),
             pass: false,
+            tier: None,
         }));
         ProofRecord {
             version: version.into(),
@@ -421,5 +433,21 @@ mod tests {
         assert_eq!(below("1.4.0"), None);
         assert!(f.any_proven("linux", REQ));
         assert!(!f.any_proven("macos", REQ));
+    }
+
+    /// rv-ws2 round 2 N2: a case that ran capped below its tier proves
+    /// nothing for that tier.
+    #[test]
+    fn a_case_run_below_its_tier_does_not_prove_it() {
+        let mut r = rec("linux", "1.0.0", ALL, &[]);
+        for x in &mut r.results {
+            if x.test == "t1_a" {
+                x.tier = Some(Tier::T0);
+            }
+            if x.test == "t0_a" {
+                x.tier = Some(Tier::T2);
+            }
+        }
+        assert_eq!(r.tiers(REQ), Some(vec![Tier::T0]));
     }
 }

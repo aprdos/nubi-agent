@@ -87,6 +87,7 @@ pub const REQUIRED: &[(Tier, &[&str])] = &[
             "t1_create_nested_git_refused",
             "t1_create_protected_under_new_folder_refused",
             "t1_deep_git_below_scan_depth_refused",
+            "t1_git_at_scan_depth_read_only",
             "t1_git_inside_dot_folder_read_only",
             "t1_case_variants_of_git_are_read_only",
             "t1_case_variants_of_long_names_refused",
@@ -1267,6 +1268,7 @@ mod tests {
             .map(|t| super::super::proof::ProofResult {
                 test: t.to_string(),
                 pass: true,
+                tier: None,
             })
             .collect();
         super::super::proof::ProofRecord {
