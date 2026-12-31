@@ -229,6 +229,7 @@ pub fn codex_args_in(tier: Tier, ctx: &TierCtx, state_root: &Path) -> Option<Cod
             "--ephemeral",
             "--skip-git-repo-check",
             "--ignore-user-config",
+            "--ignore-rules",
             "--strict-config",
             "--json",
             "--dangerously-bypass-approvals-and-sandbox",
@@ -396,7 +397,9 @@ proven (tested: {})",
 
 fn run_version(bin: &Path) -> Result<String, String> {
     let mut cmd = Command::new(bin);
-    cmd.arg("--version").env_clear().envs(probe_env());
+    cmd.arg("--version")
+        .env_clear()
+        .envs(probe_env("nubi-probe"));
     let out = super::proc::output_timeout(&mut cmd, None, PROBE_TIMEOUT)
         .map_err(|e| format!("{}: {e}", bin.display()))?;
     parse_version(&String::from_utf8_lossy(&out.stdout))
@@ -406,13 +409,13 @@ fn run_version(bin: &Path) -> Result<String, String> {
 /// The environment a self-test run gets: PATH and HOME (Codex finds its
 /// own login under HOME, which the probe never uses), CODEX_HOME when set,
 /// and the dummy key the probe provider reads.
-fn probe_env() -> Vec<(String, String)> {
+fn probe_env(key: &str) -> Vec<(String, String)> {
     let mut env: Vec<(String, String)> =
         ["PATH", "HOME", "CODEX_HOME", "SYSTEMROOT", "USERPROFILE"]
             .iter()
             .filter_map(|k| std::env::var(k).ok().map(|v| (k.to_string(), v)))
             .collect();
-    env.push(("NUBI_PROBE_KEY".into(), "nubi-probe".into()));
+    env.push(("NUBI_PROBE_KEY".into(), key.into()));
     env
 }
 
@@ -503,6 +506,28 @@ pub fn canary_refused(bin: &Path) -> Result<(), String> {
     })
 }
 
+/// A pending connection on `listener` whose request headers carry
+/// `Authorization: Bearer <key>` (the probe provider's key). Anything else
+/// is read, dropped and does not count.
+fn accepted_with_key(listener: &TcpListener, key: &str) -> bool {
+    let Ok((mut stream, _)) = listener.accept() else {
+        return false;
+    };
+    let _ = stream.set_nonblocking(false);
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 2048];
+    while buf.len() < 16 * 1024 && !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+        match stream.read(&mut chunk) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+        }
+    }
+    let head = String::from_utf8_lossy(&buf).to_ascii_lowercase();
+    head.lines()
+        .any(|l| l.trim() == format!("authorization: bearer {}", key.to_ascii_lowercase()))
+}
+
 struct ProbeRun {
     reached_model: bool,
     success: bool,
@@ -522,6 +547,9 @@ impl ProbeRun {
 }
 
 fn probe_run(bin: &Path, cwd: &Path, canary: bool) -> Result<ProbeRun, String> {
+    // Only a request carrying this run's own key counts (Amazon Q #89): a
+    // stray local connection to the port proves nothing.
+    let key = format!("nubi-probe-{}", &super::proxy::new_nonce()[..24]);
     let listener = TcpListener::bind("127.0.0.1:0").map_err(|e| e.to_string())?;
     listener.set_nonblocking(true).map_err(|e| e.to_string())?;
     let port = listener.local_addr().map_err(|e| e.to_string())?.port();
@@ -529,7 +557,7 @@ fn probe_run(bin: &Path, cwd: &Path, canary: bool) -> Result<ProbeRun, String> {
     cmd.args(probe_args(port, canary, cwd))
         .current_dir(cwd)
         .env_clear()
-        .envs(probe_env())
+        .envs(probe_env(&key))
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped());
@@ -550,13 +578,13 @@ fn probe_run(bin: &Path, cwd: &Path, canary: bool) -> Result<ProbeRun, String> {
     let mut reached_model = false;
     let mut status = None;
     while start.elapsed() < PROBE_TIMEOUT {
-        if listener.accept().is_ok() {
+        if accepted_with_key(&listener, &key) {
             reached_model = true;
             break;
         }
         if let Some(st) = child.try_wait().map_err(|e| e.to_string())? {
             // One last look: the request may have come just before it quit.
-            reached_model = listener.accept().is_ok();
+            reached_model = accepted_with_key(&listener, &key);
             status = Some(st);
             break;
         }
@@ -734,6 +762,7 @@ mod tests {
                 "--ephemeral",
                 "--skip-git-repo-check",
                 "--ignore-user-config",
+                "--ignore-rules",
                 "--strict-config",
                 "--json",
                 "--dangerously-bypass-approvals-and-sandbox"
@@ -936,7 +965,8 @@ for a in "$@"; do
 done
 if [ $canary = 1 ]; then mode="{canary}"; else mode="{positive}"; fi
 case "$mode" in
-  connect) exec 3<>/dev/tcp/127.0.0.1/$port; printf 'POST /v1/responses HTTP/1.1\r\n\r\n' >&3; sleep 30;;
+  connect) exec 3<>/dev/tcp/127.0.0.1/$port; printf 'POST /v1/responses HTTP/1.1\r\nAuthorization: Bearer %s\r\n\r\n' "$NUBI_PROBE_KEY" >&3; sleep 30;;
+  stray) exec 3<>/dev/tcp/127.0.0.1/$port; printf 'GET / HTTP/1.1\r\n\r\n' >&3; sleep 30;;
   refuse) echo "Error: unknown configuration field \`permissions.*.bogus_key\` for -c/--config." >&2; exit 1;;
   other) echo "Error: something else broke" >&2; exit 1;;
   ok) exit 0;;
@@ -954,6 +984,9 @@ esac
             assert_eq!(self_test(&fake(&d, "connect", "refuse"), &[]), Ok(()));
             // positive control fails: our own flags did not get through
             let e = self_test(&fake(&d, "other", "refuse"), &[]).unwrap_err();
+            assert!(e.contains("positive control"), "{e}");
+            // a connection without the run's key is not the model request
+            let e = self_test(&fake(&d, "stray", "refuse"), &[]).unwrap_err();
             assert!(e.contains("positive control"), "{e}");
             // the canary is not refused at all
             let e = self_test(&fake(&d, "connect", "connect"), &[]).unwrap_err();
