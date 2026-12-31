@@ -163,17 +163,50 @@ fn chat_config() -> Vec<String> {
 }
 
 /// `opencode.json` -> `[oO][pP][eE][nN][cC][oO][dD][eE].[jJ][sS][oO][nN]`:
-/// every case spelling in one glob (rv-ws2 M6).
+/// every case spelling in one glob (rv-ws2 M6), with the non-ASCII letters
+/// a case-insensitive volume folds to that letter (`s` -> `[sSſ]`, N4).
 pub fn case_class(name: &str) -> String {
     name.chars()
         .map(|c| {
             if c.is_ascii_alphabetic() {
-                format!("[{}{}]", c.to_ascii_lowercase(), c.to_ascii_uppercase())
+                let lo = c.to_ascii_lowercase();
+                let extra: String = tier::ASCII_FOLDS
+                    .iter()
+                    .filter(|(_, a)| *a == lo)
+                    .map(|(u, _)| *u)
+                    .collect();
+                format!("[{lo}{}{extra}]", c.to_ascii_uppercase())
             } else {
                 c.to_string()
             }
         })
         .collect()
+}
+
+/// rv-ws2 round 2 N4: deny globs for the spellings of `name` holding at
+/// least one non-ASCII letter that folds to ASCII: one glob per foldable
+/// position, that position the non-ASCII letter, every other letter its
+/// [`case_class`]. Empty when `name` has no foldable letter.
+pub fn folded_globs(name: &str) -> Vec<String> {
+    let chars: Vec<char> = name.chars().collect();
+    let mut out = Vec::new();
+    for (i, c) in chars.iter().enumerate() {
+        for (u, a) in tier::ASCII_FOLDS {
+            if c.to_ascii_lowercase() != *a {
+                continue;
+            }
+            let mut g = String::new();
+            for (j, d) in chars.iter().enumerate() {
+                if j == i {
+                    g.push(*u);
+                } else {
+                    g.push_str(&case_class(&d.to_string()));
+                }
+            }
+            out.push(g);
+        }
+    }
+    out
 }
 
 /// The profile entries under `:workspace_roots` that keep every name in
@@ -189,6 +222,12 @@ pub fn protected_entries() -> Vec<String> {
                 for s in spellings {
                     out.push(format!("{}=\"read\"", q(&s)));
                     out.push(format!("{}=\"deny\"", q(&format!("*/**/{s}"))));
+                }
+                // N4: the non-ASCII spellings are never read, denied at
+                // the root and below
+                for g in folded_globs(n) {
+                    out.push(format!("{}=\"deny\"", q(&g)));
+                    out.push(format!("{}=\"deny\"", q(&format!("*/**/{g}"))));
                 }
             }
             None => {
@@ -551,8 +590,36 @@ pub fn executed_binaries(resolved: &Path) -> Result<Vec<PathBuf>, String> {
             resolved.display()
         ));
     }
-    let mut v = super::pin::executed_binaries(resolved, NATIVES)?;
-    if v.len() == 2 && v[1].is_file() {
+    // rv-ws2 round 2 N3: only this machine's native package counts (a
+    // copied node_modules may hold another OS's binary), and a shim whose
+    // native binary is not there is refused, never pinned as a package
+    // folder and run through an unpinned `node`.
+    let host = host_native();
+    // With no known package for this machine, still tell a shim from a
+    // native install (every entry), then refuse the shim below.
+    let natives: Vec<&str> = match host {
+        Some(h) => vec![h],
+        None => NATIVES.to_vec(),
+    };
+    let mut v = super::pin::executed_binaries(resolved, &natives)?;
+    if v.len() == 2 && !v[1].is_file() {
+        return Err(format!(
+            "{}: an npm launcher without the native Codex binary for {}/{} next to it; \
+reinstall Codex or pick the native binary",
+            v[0].display(),
+            std::env::consts::OS,
+            std::env::consts::ARCH
+        ));
+    }
+    if v.len() == 2 && host.is_none() {
+        return Err(format!(
+            "{}: no native Codex package is known for {}/{}",
+            v[0].display(),
+            std::env::consts::OS,
+            std::env::consts::ARCH
+        ));
+    }
+    if v.len() == 2 {
         // .../vendor/<triple>/bin/codex -> .../vendor/<triple>
         if let Some(vendor) = v[1].parent().and_then(Path::parent) {
             if vendor.is_dir() {
@@ -563,23 +630,55 @@ pub fn executed_binaries(resolved: &Path) -> Result<Vec<PathBuf>, String> {
     Ok(v)
 }
 
-/// The file a local turn spawns: the pinned native binary behind an npm
-/// shim, or the install itself (rv-ws2 M4). Unresolvable: `resolved`, and
-/// the pin check refuses the turn before it starts.
+/// The entry of [`NATIVES`] for this machine's OS and arch (rv-ws2 round
+/// 2 N3), not the first one found.
+pub fn host_native() -> Option<&'static str> {
+    native_for(std::env::consts::OS, std::env::consts::ARCH)
+}
+
+pub fn native_for(os: &str, arch: &str) -> Option<&'static str> {
+    let i = match (os, arch) {
+        ("macos", "aarch64") => 0,
+        ("macos", "x86_64") => 1,
+        ("linux", "x86_64") => 2,
+        ("linux", "aarch64") => 3,
+        ("windows", "x86_64") => 4,
+        ("windows", "aarch64") => 5,
+        _ => return None,
+    };
+    NATIVES.get(i).copied()
+}
+
+/// The file a local turn runs (rv-ws2 M4, round 2 N3): the pinned native
+/// binary behind an npm shim, or the install itself. Err when the install
+/// cannot be pinned (a shim without this machine's native binary): the
+/// probe and self-test then run nothing and the CLI gets no tiers.
+pub fn native_program(resolved: &Path) -> Result<PathBuf, String> {
+    let v = executed_binaries(resolved)?;
+    match v.len() {
+        1 => Ok(v.into_iter().next().unwrap_or_default()),
+        _ => v
+            .get(1)
+            .filter(|p| p.is_file())
+            .cloned()
+            .ok_or_else(|| format!("{}: no native binary", resolved.display())),
+    }
+}
+
+/// [`native_program`] for `Harness::local_program`, which has no error
+/// path: an unpinnable install yields `resolved`, but the pin check (the
+/// same [`executed_binaries`], an Err) refuses the turn before anything is
+/// spawned, so the shim never runs.
 pub fn native_binary(resolved: &Path) -> PathBuf {
-    executed_binaries(resolved)
-        .ok()
-        .and_then(|v| match v.len() {
-            1 => v.into_iter().next(),
-            _ => v.get(1).filter(|p| p.is_file()).cloned(),
-        })
-        .unwrap_or_else(|| resolved.to_path_buf())
+    native_program(resolved).unwrap_or_else(|_| resolved.to_path_buf())
 }
 
 /// What [`local_tiers`] needs about the install at `bin`: version, native
 /// sha256, sandbox and the strict self-test, probed now.
 pub fn probe(bin: &Path) -> LocalProbe {
-    let native = native_binary(bin);
+    let Ok(native) = native_program(bin) else {
+        return LocalProbe::default();
+    };
     LocalProbe {
         version: run_version(&native).ok(),
         binary_sha256: super::pin::hash_path(&native).ok(),
@@ -613,7 +712,12 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(20);
 /// naming it, before any request. Passing, any version may run; otherwise
 /// only a binary the proof record names (D9, L2).
 pub fn self_test(bin: &Path, proof: &ProofFile, os: &str, arch: &str) -> Result<(), String> {
-    let native = native_binary(bin);
+    self_test_native(&native_program(bin)?, proof, os, arch)
+}
+
+/// [`self_test`] on the already resolved native binary.
+fn self_test_native(native: &Path, proof: &ProofFile, os: &str, arch: &str) -> Result<(), String> {
+    let native = native.to_path_buf();
     let version = run_version(&native)?;
     match strict_config_holds(&native) {
         Ok(()) => Ok(()),
@@ -1048,6 +1152,10 @@ mod tests {
                             assert!(p.contains(&format!("\"{v}\"=\"read\"")), "{t} {v}");
                             assert!(p.contains(&format!("\"*/**/{v}\"=\"deny\"")), "{t} {v}");
                         }
+                        for g in folded_globs(n) {
+                            assert!(p.contains(&format!("\"{g}\"=\"deny\"")), "{t} {g}");
+                            assert!(p.contains(&format!("\"*/**/{g}\"=\"deny\"")), "{t} {g}");
+                        }
                     }
                     // rv-ws2 M6: long names in every case, by a class glob,
                     // denied at the root too
@@ -1408,7 +1516,18 @@ mod tests {
 
     #[test]
     fn case_class_covers_every_spelling() {
-        assert_eq!(case_class(".mcp.json"), ".[mM][cC][pP].[jJ][sS][oO][nN]");
+        assert_eq!(
+            case_class(".mcp.json"),
+            ".[mM][cC][pP].[jJ][sS\u{17F}][oO][nN]"
+        );
+        assert_eq!(case_class(".codek"), ".[cC][oO][dD][eE][kK\u{212A}]");
+        // N4: one deny glob per foldable letter, none without one
+        assert_eq!(
+            folded_globs(".mcp.json"),
+            [".[mM][cC][pP].[jJ]\u{17F}[oO][nN]"]
+        );
+        assert_eq!(folded_globs(".agents").len(), 1);
+        assert!(folded_globs(".git").is_empty());
         assert_eq!(case_class("a-1"), "[aA]-1");
     }
 
@@ -1536,7 +1655,7 @@ esac
         fn self_test_passes_only_with_both_controls() {
             let d = tmp();
             let st = |positive: &str, canary: &str| {
-                self_test(&fake(&d, positive, canary), &none(), "linux", "x86_64")
+                self_test_native(&fake(&d, positive, canary), &none(), "linux", "x86_64")
             };
             assert_eq!(st("connect", "refuse"), Ok(()));
             // positive control fails: our own flags did not get through
@@ -1573,7 +1692,9 @@ esac
                 cli: "codex".into(),
                 records: vec![rec.clone()],
             };
-            assert_eq!(self_test(&bad, &p, "linux", "x86_64"), Ok(()));
+            assert_eq!(self_test_native(&bad, &p, "linux", "x86_64"), Ok(()));
+            // N3: a script that is no native binary runs nothing at all
+            assert!(self_test(&bad, &p, "linux", "x86_64").is_err());
             // the same version string, another file (rv-ws2 L2)
             let mut other = rec.clone();
             other.binary_sha256 = "not-this-binary".into();
@@ -1581,7 +1702,7 @@ esac
                 cli: "codex".into(),
                 records: vec![other],
             };
-            let e = self_test(&bad, &p2, "linux", "x86_64").unwrap_err();
+            let e = self_test_native(&bad, &p2, "linux", "x86_64").unwrap_err();
             assert!(e.contains("not proven (tested: 0.199.0)"), "{e}");
             // a recorded version whose run did not prove Chat
             let mut failed = rec;
@@ -1590,32 +1711,40 @@ esac
                 cli: "codex".into(),
                 records: vec![failed],
             };
-            let e = self_test(&bad, &p3, "linux", "x86_64").unwrap_err();
+            let e = self_test_native(&bad, &p3, "linux", "x86_64").unwrap_err();
             assert!(e.contains("tested: none"), "{e}");
             let _ = std::fs::remove_dir_all(&d);
         }
 
         #[test]
         fn a_turn_spawns_the_native_binary_behind_the_shim() {
+            let Some(rel) = host_native() else { return };
             let d = tmp();
             let pkg = d.join("lib/node_modules/@openai/codex");
             std::fs::create_dir_all(pkg.join("bin")).unwrap();
             std::fs::write(pkg.join("package.json"), "{}").unwrap();
             let shim = pkg.join("bin/codex.js");
             std::fs::write(&shim, "#!/usr/bin/env node\n").unwrap();
-            let native = d.join(
-                "lib/node_modules/@openai/codex-linux-x64/vendor/x86_64-unknown-linux-musl/bin/codex",
-            );
-            std::fs::create_dir_all(native.parent().unwrap()).unwrap();
-            std::fs::write(&native, b"\x7fELF").unwrap();
             let link = d.join("codex");
             std::os::unix::fs::symlink(&shim, &link).unwrap();
-            if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
-                let program = native_binary(&link);
-                assert_eq!(program, std::fs::canonicalize(&native).unwrap());
-                // the same file the pin lists second
-                assert_eq!(executed_binaries(&link).unwrap()[1], program);
-            }
+            // rv-ws2 round 2 N3: no native binary, or only another
+            // machine's: refused, never the shim through node
+            assert!(executed_binaries(&link).is_err());
+            assert!(native_program(&link).is_err());
+            assert_eq!(crate::local::codex::probe(&link), LocalProbe::default());
+            let other = NATIVES.iter().find(|n| **n != rel).unwrap();
+            let wrong = d.join("lib/node_modules").join(other);
+            std::fs::create_dir_all(wrong.parent().unwrap()).unwrap();
+            std::fs::write(&wrong, b"\x7fELF").unwrap();
+            assert!(executed_binaries(&link).is_err());
+            // This machine's native binary: that one runs
+            let native = d.join("lib/node_modules").join(rel);
+            std::fs::create_dir_all(native.parent().unwrap()).unwrap();
+            std::fs::write(&native, b"\x7fELF").unwrap();
+            let program = native_binary(&link);
+            assert_eq!(program, std::fs::canonicalize(&native).unwrap());
+            // the same file the pin lists second
+            assert_eq!(executed_binaries(&link).unwrap()[1], program);
             // a plain native install spawns itself
             let plain = d.join("plain-codex");
             std::fs::write(&plain, b"\x7fELF").unwrap();
@@ -1627,18 +1756,32 @@ esac
         }
 
         #[test]
+        fn native_is_picked_by_os_and_arch() {
+            assert!(native_for("linux", "aarch64")
+                .unwrap()
+                .contains("linux-arm64"));
+            assert!(native_for("macos", "x86_64")
+                .unwrap()
+                .contains("darwin-x64"));
+            assert!(native_for("windows", "aarch64")
+                .unwrap()
+                .ends_with("codex.exe"));
+            assert_eq!(native_for("freebsd", "x86_64"), None);
+        }
+
+        #[test]
         fn pin_detects_native_swap_behind_shim() {
+            let Some(rel) = host_native() else { return };
             let d = tmp();
             let pkg = d.join("lib/node_modules/@openai/codex");
             std::fs::create_dir_all(pkg.join("bin")).unwrap();
             std::fs::write(pkg.join("package.json"), "{}").unwrap();
             let shim = pkg.join("bin/codex.js");
             std::fs::write(&shim, "#!/usr/bin/env node\n").unwrap();
-            let native_dir =
-                d.join("lib/node_modules/@openai/codex-linux-x64/vendor/x86_64-unknown-linux-musl");
+            let native = d.join("lib/node_modules").join(rel);
+            let native_dir = native.parent().unwrap().parent().unwrap().to_path_buf();
             std::fs::create_dir_all(native_dir.join("bin")).unwrap();
             std::fs::create_dir_all(native_dir.join("codex-resources")).unwrap();
-            let native = native_dir.join("bin/codex");
             std::fs::write(&native, b"\x7fELF v1").unwrap();
             std::fs::write(native_dir.join("codex-resources/bwrap"), b"bwrap v1").unwrap();
             let link = d.join("codex");
@@ -1647,7 +1790,7 @@ esac
             let paths = executed_binaries(&link).unwrap();
             assert_eq!(paths.len(), 3, "{paths:?}");
             assert!(paths[1].ends_with("bin/codex"));
-            assert!(paths[2].ends_with("vendor/x86_64-unknown-linux-musl"));
+            assert_eq!(paths[2], std::fs::canonicalize(&native_dir).unwrap());
             let pins = crate::local::pin::pin(&paths).unwrap();
             let cache = crate::local::pin::PinCache::default();
             assert!(cache

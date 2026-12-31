@@ -406,10 +406,28 @@ pub fn protected_names() -> &'static [&'static str] {
 }
 
 /// Whether one path component is a protected name in any case spelling.
+/// rv-ws2 round 2 N4: the non-ASCII characters that case-insensitive
+/// volumes (APFS, NTFS, ext4 casefold) fold to an ASCII letter: `ſ` (U+017F)
+/// to `s`, the Kelvin sign `K` (U+212A) to `k`. `.mcp.jſon` is `.mcp.json`
+/// there.
+pub const ASCII_FOLDS: &[(char, char)] = &[('\u{17F}', 's'), ('\u{212A}', 'k')];
+
+/// `c` with [`ASCII_FOLDS`] applied, lower-cased if ASCII.
+pub fn fold_char(c: char) -> char {
+    ASCII_FOLDS
+        .iter()
+        .find(|(u, _)| *u == c)
+        .map(|(_, a)| *a)
+        .unwrap_or(c.to_ascii_lowercase())
+}
+
+/// Whether one path component is a protected name in any case spelling,
+/// including the non-ASCII letters a volume folds to ASCII (N4).
 pub fn is_protected_name(component: &str) -> bool {
+    let folded: String = component.chars().map(fold_char).collect();
     protected_names()
         .iter()
-        .any(|n| n.eq_ignore_ascii_case(component))
+        .any(|n| n.eq_ignore_ascii_case(&folded))
 }
 
 /// Every ASCII case spelling of `name` (`.git` -> `.git`, `.Git`, ...,
@@ -776,6 +794,9 @@ mod tests {
             ".gemini",
             ".claude",
             ".MCP.json",
+            ".mcp.j\u{17F}on",
+            ".MCP.J\u{17F}ON",
+            ".agent\u{17F}",
         ] {
             assert!(is_protected_name(n), "{n}");
         }

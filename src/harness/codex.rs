@@ -173,7 +173,7 @@ impl Harness for Codex {
     }
 
     fn config_self_test(&self, bin: &Path) -> Result<(), String> {
-        crate::local::codex::strict_config_holds(&crate::local::codex::native_binary(bin))
+        crate::local::codex::strict_config_holds(&crate::local::codex::native_program(bin)?)
     }
 
     fn tier_args(&self, tier: Tier, ctx: &TierCtx) -> Option<TierArgs> {
