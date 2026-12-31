@@ -14,3 +14,5 @@ pub mod proxy;
 pub mod service;
 pub mod tier;
 pub mod workdir;
+#[cfg(test)]
+mod golden;

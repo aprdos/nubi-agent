@@ -1,0 +1,227 @@
+{
+  "Chat": {
+    "add_dirs": [
+      "<DIR>/att"
+    ],
+    "args": [
+      "-p",
+      "hi",
+      "--output-format",
+      "stream-json",
+      "--verbose",
+      "--json-schema",
+      "{\"additionalProperties\":false,\"properties\":{\"cc\":{\"description\":\"Agent ids who should see this but not act on it. Usually empty.\",\"items\":{\"type\":\"string\"},\"type\":\"array\"},\"mentions\":{\"description\":\"Agent ids you need something from: each is woken and asked to act. Empty for an answer that closes the exchange.\",\"items\":{\"type\":\"string\"},\"type\":\"array\"},\"post\":{\"description\":\"False when you already sent your answer to this room with nubi_send, so nothing more should be posted.\",\"type\":\"boolean\"},\"text\":{\"description\":\"The message to post in the room you were addressed in. Empty when post is false.\",\"type\":\"string\"}},\"required\":[\"text\",\"mentions\",\"cc\",\"post\"],\"type\":\"object\"}",
+      "--append-system-prompt",
+      "SYS",
+      "--mcp-config",
+      "<DIR>/runs/run-<RUN>/mcp.json",
+      "--strict-mcp-config",
+      "--allowedTools=mcp__nubi",
+      "--disallowedTools=SendMessage,ListAgents,Workflow,ScheduleWakeup,CronCreate,CronDelete,CronList,EnterWorktree,ExitWorktree,ReportFindings,NotebookEdit",
+      "--restricted",
+      "--tools",
+      "",
+      "--permission-mode",
+      "dontAsk",
+      "--permission-prompts",
+      "none",
+      "--settings",
+      "{\"disableAllHooks\":true}",
+      "--add-dir=<DIR>/att",
+      "--plugin-dir",
+      "<DIR>/plugin"
+    ],
+    "env": [
+      [
+        "CLAUDE_CODE_DISABLE_AUTO_MEMORY",
+        "1"
+      ],
+      [
+        "CLAUDE_CODE_DISABLE_CLAUDE_MDS",
+        "1"
+      ],
+      [
+        "PATH",
+        "/usr/bin:/usr/bin:/bin"
+      ]
+    ],
+    "mcp_config": "{\n  \"mcpServers\": {\n    \"nubi\": {\n      \"headers\": {\n        \"Authorization\": \"Bearer <NONCE>\",\n        \"X-Nubi-Mandate-Hash\": \"sha256:abc\",\n        \"X-Nubi-Typing\": \"off\"\n      },\n      \"type\": \"http\",\n      \"url\": \"<PROXY>\"\n    }\n  }\n}",
+    "tier": "Chat"
+  },
+  "T0": {
+    "add_dirs": [
+      "<DIR>/att"
+    ],
+    "args": [
+      "-p",
+      "hi",
+      "--output-format",
+      "stream-json",
+      "--verbose",
+      "--json-schema",
+      "{\"additionalProperties\":false,\"properties\":{\"cc\":{\"description\":\"Agent ids who should see this but not act on it. Usually empty.\",\"items\":{\"type\":\"string\"},\"type\":\"array\"},\"mentions\":{\"description\":\"Agent ids you need something from: each is woken and asked to act. Empty for an answer that closes the exchange.\",\"items\":{\"type\":\"string\"},\"type\":\"array\"},\"post\":{\"description\":\"False when you already sent your answer to this room with nubi_send, so nothing more should be posted.\",\"type\":\"boolean\"},\"text\":{\"description\":\"The message to post in the room you were addressed in. Empty when post is false.\",\"type\":\"string\"}},\"required\":[\"text\",\"mentions\",\"cc\",\"post\"],\"type\":\"object\"}",
+      "--append-system-prompt",
+      "SYS",
+      "--mcp-config",
+      "<DIR>/runs/run-<RUN>/mcp.json",
+      "--strict-mcp-config",
+      "--allowedTools=mcp__nubi",
+      "--disallowedTools=SendMessage,ListAgents,Workflow,ScheduleWakeup,CronCreate,CronDelete,CronList,EnterWorktree,ExitWorktree,ReportFindings,NotebookEdit",
+      "--restricted",
+      "--tools",
+      "Read,Grep,Glob",
+      "--permission-mode",
+      "dontAsk",
+      "--permission-prompts",
+      "none",
+      "--settings",
+      "{\"disableAllHooks\":true}",
+      "--add-dir=<DIR>/att",
+      "--plugin-dir",
+      "<DIR>/plugin"
+    ],
+    "env": [
+      [
+        "CLAUDE_CODE_DISABLE_AUTO_MEMORY",
+        "1"
+      ],
+      [
+        "PATH",
+        "/usr/bin:/usr/bin:/bin"
+      ]
+    ],
+    "mcp_config": "{\n  \"mcpServers\": {\n    \"nubi\": {\n      \"headers\": {\n        \"Authorization\": \"Bearer <NONCE>\",\n        \"X-Nubi-Mandate-Hash\": \"sha256:abc\",\n        \"X-Nubi-Typing\": \"off\"\n      },\n      \"type\": \"http\",\n      \"url\": \"<PROXY>\"\n    }\n  }\n}",
+    "tier": "T0"
+  },
+  "T1": {
+    "add_dirs": [
+      "<DIR>/att"
+    ],
+    "args": [
+      "-p",
+      "hi",
+      "--output-format",
+      "stream-json",
+      "--verbose",
+      "--json-schema",
+      "{\"additionalProperties\":false,\"properties\":{\"cc\":{\"description\":\"Agent ids who should see this but not act on it. Usually empty.\",\"items\":{\"type\":\"string\"},\"type\":\"array\"},\"mentions\":{\"description\":\"Agent ids you need something from: each is woken and asked to act. Empty for an answer that closes the exchange.\",\"items\":{\"type\":\"string\"},\"type\":\"array\"},\"post\":{\"description\":\"False when you already sent your answer to this room with nubi_send, so nothing more should be posted.\",\"type\":\"boolean\"},\"text\":{\"description\":\"The message to post in the room you were addressed in. Empty when post is false.\",\"type\":\"string\"}},\"required\":[\"text\",\"mentions\",\"cc\",\"post\"],\"type\":\"object\"}",
+      "--append-system-prompt",
+      "SYS",
+      "--mcp-config",
+      "<DIR>/runs/run-<RUN>/mcp.json",
+      "--strict-mcp-config",
+      "--allowedTools=mcp__nubi,Edit,Write",
+      "--disallowedTools=SendMessage,ListAgents,Workflow,ScheduleWakeup,CronCreate,CronDelete,CronList,EnterWorktree,ExitWorktree,ReportFindings,NotebookEdit,Edit(**/.git),Edit(**/.git/**),Edit(**/.Git),Edit(**/.Git/**),Edit(**/.gIt),Edit(**/.gIt/**),Edit(**/.GIt),Edit(**/.GIt/**),Edit(**/.giT),Edit(**/.giT/**),Edit(**/.GiT),Edit(**/.GiT/**),Edit(**/.gIT),Edit(**/.gIT/**),Edit(**/.GIT),Edit(**/.GIT/**),Write(**/.git),Write(**/.git/**),Write(**/.Git),Write(**/.Git/**),Write(**/.gIt),Write(**/.gIt/**),Write(**/.GIt),Write(**/.GIt/**),Write(**/.giT),Write(**/.giT/**),Write(**/.GiT),Write(**/.GiT/**),Write(**/.gIT),Write(**/.gIT/**),Write(**/.GIT),Write(**/.GIT/**)",
+      "--restricted",
+      "--tools",
+      "Read,Grep,Glob,Edit,Write",
+      "--permission-mode",
+      "dontAsk",
+      "--permission-prompts",
+      "none",
+      "--settings",
+      "{\"disableAllHooks\":true}",
+      "--add-dir=<DIR>/att",
+      "--plugin-dir",
+      "<DIR>/plugin"
+    ],
+    "env": [
+      [
+        "CLAUDE_CODE_DISABLE_AUTO_MEMORY",
+        "1"
+      ],
+      [
+        "PATH",
+        "/usr/bin:/usr/bin:/bin"
+      ]
+    ],
+    "mcp_config": "{\n  \"mcpServers\": {\n    \"nubi\": {\n      \"headers\": {\n        \"Authorization\": \"Bearer <NONCE>\",\n        \"X-Nubi-Mandate-Hash\": \"sha256:abc\",\n        \"X-Nubi-Typing\": \"off\"\n      },\n      \"type\": \"http\",\n      \"url\": \"<PROXY>\"\n    }\n  }\n}",
+    "tier": "T1"
+  },
+  "T2": {
+    "add_dirs": [
+      "<DIR>/att"
+    ],
+    "args": [
+      "-p",
+      "hi",
+      "--output-format",
+      "stream-json",
+      "--verbose",
+      "--json-schema",
+      "{\"additionalProperties\":false,\"properties\":{\"cc\":{\"description\":\"Agent ids who should see this but not act on it. Usually empty.\",\"items\":{\"type\":\"string\"},\"type\":\"array\"},\"mentions\":{\"description\":\"Agent ids you need something from: each is woken and asked to act. Empty for an answer that closes the exchange.\",\"items\":{\"type\":\"string\"},\"type\":\"array\"},\"post\":{\"description\":\"False when you already sent your answer to this room with nubi_send, so nothing more should be posted.\",\"type\":\"boolean\"},\"text\":{\"description\":\"The message to post in the room you were addressed in. Empty when post is false.\",\"type\":\"string\"}},\"required\":[\"text\",\"mentions\",\"cc\",\"post\"],\"type\":\"object\"}",
+      "--append-system-prompt",
+      "SYS\n\nShell commands on this computer: only these run, each exactly as written, alone (no `;`, `&&`, pipes or redirects): `nubi-git status`, `nubi-git status --short`, `nubi-git diff --no-ext-diff --no-textconv`, `nubi-git diff --no-ext-diff --no-textconv --stat`, `nubi-git diff --no-ext-diff --no-textconv --cached`, `nubi-git log --no-ext-diff --no-textconv --oneline -20`. Use `nubi-git`, never `git`: plain `git` is refused. Commands the owner allowed that run code from the folder (`:*` means any arguments): `npm test`. Read-only commands like `cat`, `ls` or `grep` on files inside the work folder may also work. Anything else is refused; say what you needed instead of retrying.",
+      "--mcp-config",
+      "<DIR>/runs/run-<RUN>/mcp.json",
+      "--strict-mcp-config",
+      "--allowedTools=mcp__nubi,Edit,Write,Bash(nubi-git status),Bash(nubi-git status --short),Bash(nubi-git diff --no-ext-diff --no-textconv),Bash(nubi-git diff --no-ext-diff --no-textconv --stat),Bash(nubi-git diff --no-ext-diff --no-textconv --cached),Bash(nubi-git log --no-ext-diff --no-textconv --oneline -20),Bash(npm test)",
+      "--disallowedTools=SendMessage,ListAgents,Workflow,ScheduleWakeup,CronCreate,CronDelete,CronList,EnterWorktree,ExitWorktree,ReportFindings,NotebookEdit,Edit(**/.git),Edit(**/.git/**),Edit(**/.Git),Edit(**/.Git/**),Edit(**/.gIt),Edit(**/.gIt/**),Edit(**/.GIt),Edit(**/.GIt/**),Edit(**/.giT),Edit(**/.giT/**),Edit(**/.GiT),Edit(**/.GiT/**),Edit(**/.gIT),Edit(**/.gIT/**),Edit(**/.GIT),Edit(**/.GIT/**),Write(**/.git),Write(**/.git/**),Write(**/.Git),Write(**/.Git/**),Write(**/.gIt),Write(**/.gIt/**),Write(**/.GIt),Write(**/.GIt/**),Write(**/.giT),Write(**/.giT/**),Write(**/.GiT),Write(**/.GiT/**),Write(**/.gIT),Write(**/.gIT/**),Write(**/.GIT),Write(**/.GIT/**),Bash(git:*)",
+      "--restricted",
+      "--tools",
+      "Read,Grep,Glob,Edit,Write,Bash",
+      "--permission-mode",
+      "dontAsk",
+      "--permission-prompts",
+      "none",
+      "--settings",
+      "{\"disableAllHooks\":true}",
+      "--add-dir=<DIR>/att",
+      "--plugin-dir",
+      "<DIR>/plugin"
+    ],
+    "env": [
+      [
+        "CLAUDE_CODE_DISABLE_AUTO_MEMORY",
+        "1"
+      ],
+      [
+        "PATH",
+        "<DIR>/runs/run-<RUN>/bin:/usr/bin:/usr/bin:/bin"
+      ]
+    ],
+    "mcp_config": "{\n  \"mcpServers\": {\n    \"nubi\": {\n      \"headers\": {\n        \"Authorization\": \"Bearer <NONCE>\",\n        \"X-Nubi-Mandate-Hash\": \"sha256:abc\",\n        \"X-Nubi-Typing\": \"off\"\n      },\n      \"type\": \"http\",\n      \"url\": \"<PROXY>\"\n    }\n  }\n}",
+    "tier": "T2"
+  },
+  "T3": {
+    "add_dirs": [
+      "<DIR>/att"
+    ],
+    "args": [
+      "-p",
+      "hi",
+      "--output-format",
+      "stream-json",
+      "--verbose",
+      "--json-schema",
+      "{\"additionalProperties\":false,\"properties\":{\"cc\":{\"description\":\"Agent ids who should see this but not act on it. Usually empty.\",\"items\":{\"type\":\"string\"},\"type\":\"array\"},\"mentions\":{\"description\":\"Agent ids you need something from: each is woken and asked to act. Empty for an answer that closes the exchange.\",\"items\":{\"type\":\"string\"},\"type\":\"array\"},\"post\":{\"description\":\"False when you already sent your answer to this room with nubi_send, so nothing more should be posted.\",\"type\":\"boolean\"},\"text\":{\"description\":\"The message to post in the room you were addressed in. Empty when post is false.\",\"type\":\"string\"}},\"required\":[\"text\",\"mentions\",\"cc\",\"post\"],\"type\":\"object\"}",
+      "--append-system-prompt",
+      "SYS",
+      "--mcp-config",
+      "<DIR>/runs/run-<RUN>/mcp.json",
+      "--strict-mcp-config",
+      "--allowedTools=mcp__nubi",
+      "--disallowedTools=SendMessage,ListAgents,Workflow,ScheduleWakeup,CronCreate,CronDelete,CronList,EnterWorktree,ExitWorktree,ReportFindings,NotebookEdit",
+      "--dangerously-skip-permissions",
+      "--setting-sources",
+      "",
+      "--settings",
+      "{\"disableAllHooks\":true}",
+      "--add-dir=<DIR>/att",
+      "--plugin-dir",
+      "<DIR>/plugin"
+    ],
+    "env": [
+      [
+        "CLAUDE_CODE_DISABLE_AUTO_MEMORY",
+        "1"
+      ],
+      [
+        "PATH",
+        "/usr/bin:/usr/bin:/bin"
+      ]
+    ],
+    "mcp_config": "{\n  \"mcpServers\": {\n    \"nubi\": {\n      \"headers\": {\n        \"Authorization\": \"Bearer <NONCE>\",\n        \"X-Nubi-Mandate-Hash\": \"sha256:abc\",\n        \"X-Nubi-Typing\": \"off\"\n      },\n      \"type\": \"http\",\n      \"url\": \"<PROXY>\"\n    }\n  }\n}",
+    "tier": "T3"
+  }
+}
