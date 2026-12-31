@@ -92,6 +92,11 @@ pub struct MockState {
     pub room_detail_reads: Vec<String>,
     /// Rooms whose `GET /rooms/{room}` answers 500 (a transient failure).
     pub room_detail_fail: HashSet<String>,
+    /// Every step completion: (room, step, body). A step of a room in
+    /// `room_details` turns `verified`, as one with no verifier does.
+    pub completed_steps: Vec<(String, String, Value)>,
+    /// `GET /rooms/{room}/messages` entries by room; unknown rooms are empty.
+    pub history: HashMap<String, Vec<Value>>,
 }
 
 pub struct MockEngine {
@@ -131,6 +136,10 @@ impl MockEngine {
             .route(
                 "/v1/spaces/{space}/rooms/{room}/messages/{index}/thread",
                 post(open_thread),
+            )
+            .route(
+                "/v1/spaces/{space}/rooms/{room}/steps/{step}/complete",
+                post(complete_step),
             )
             .route("/v1/spaces/{space}/rooms/{room}/typing", post(typing))
             .route("/v1/spaces/{space}/rooms/{room}/offset", post(offset))
@@ -398,8 +407,37 @@ async fn agent_card(
     }
 }
 
-async fn history() -> Json<Value> {
-    Json(json!({"entries": []}))
+async fn history(State(s): Shared, Path((_space, room)): Path<(String, String)>) -> Json<Value> {
+    let entries = s
+        .lock()
+        .unwrap()
+        .history
+        .get(&room)
+        .cloned()
+        .unwrap_or_default();
+    Json(json!({"entries": entries}))
+}
+
+async fn complete_step(
+    State(s): Shared,
+    Path((_space, room, step)): Path<(String, String, String)>,
+    Json(body): Json<Value>,
+) -> Response {
+    let mut s = s.lock().unwrap();
+    if let Some(steps) = s
+        .room_details
+        .get_mut(&room)
+        .and_then(|d| d.pointer_mut("/meta/kind/steps"))
+        .and_then(Value::as_array_mut)
+    {
+        for st in steps.iter_mut() {
+            if st["id"] == step.as_str() {
+                st["status"] = "verified".into();
+            }
+        }
+    }
+    s.completed_steps.push((room, step, body));
+    Json(json!({"step": {}})).into_response()
 }
 
 async fn offset(
