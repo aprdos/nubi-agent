@@ -500,11 +500,16 @@ pub struct OpenCodeTierArgs {
     pub env: Vec<(String, String)>,
 }
 
-/// Antigravity (`agy`) tier args (WS-4). No mapping yet: never produced.
+/// Antigravity (`agy`) tier args (WS-4): flags plus a session-only
+/// settings file (`--settings`, never saved by agy) holding the tier's
+/// permission rules. The run writes `settings_json` to `settings_file`
+/// (0600, under the run dir) before it spawns agy.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct AgyTierArgs {
     pub args: Vec<String>,
     pub env: Vec<(String, String)>,
+    pub settings_file: Option<std::path::PathBuf>,
+    pub settings_json: String,
 }
 
 /// One turn's tier in a given CLI's own shape: flag lists for Claude,

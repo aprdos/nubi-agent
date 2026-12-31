@@ -51,6 +51,7 @@ pub fn child_env(harness: &dyn Harness, pass_env: &[String]) -> impl Fn(&str) ->
 pub fn claude_inherited_env(pass_env: &[String]) -> Vec<(OsString, OsString)> {
     inherited_env(std::env::vars_os(), &claude::Claude, pass_env)
 }
+mod agy;
 mod codex;
 mod copilot;
 mod cursor;
@@ -78,6 +79,8 @@ pub enum HarnessKind {
     Amp,
     /// GitHub Copilot CLI (`copilot`)
     Copilot,
+    /// Google Antigravity CLI (`agy`)
+    Agy,
 }
 
 impl HarnessKind {
@@ -90,6 +93,7 @@ impl HarnessKind {
             HarnessKind::Opencode => Box::new(opencode::OpenCode),
             HarnessKind::Amp => Box::new(amp::Amp),
             HarnessKind::Copilot => Box::new(copilot::Copilot),
+            HarnessKind::Agy => Box::new(agy::Agy),
         }
     }
 }
