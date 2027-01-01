@@ -15,6 +15,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 
+use crate::local::tier::Tier;
 use crate::mandate::{build_mandate_section, on_demand_skills, Mandate, OnDemand};
 use crate::runtime::{
     AgentRuntime, Attachment, Principal, RunOutput, Session, StructuredReply, TokenUsage, TurnInput,
@@ -30,6 +31,19 @@ pub use claude::{SCOPE_ROOM_HEADER, TRIGGER_ROOM_HEADER};
 /// production path, for the headless acceptance tests: durian L7).
 pub fn claude_invocation(settings: &Settings, prompt: &str) -> Invocation {
     claude::Claude.invocation(settings, "", prompt, None)
+}
+
+/// One variable of the env `harness` would start with (this process's,
+/// filtered exactly like a run's), for deciding its auth mode from what the
+/// CLI gets rather than from what the service happens to have (A3: a key
+/// that is not passed on proves nothing).
+pub fn child_env(harness: &dyn Harness, pass_env: &[String]) -> impl Fn(&str) -> Option<String> {
+    let kept: std::collections::HashMap<String, String> =
+        inherited_env(std::env::vars_os(), harness, pass_env)
+            .into_iter()
+            .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
+            .collect();
+    move |k| kept.get(k).cloned()
 }
 
 /// The part of this process's env a Claude Code run inherits, filtered
@@ -361,6 +375,85 @@ pub trait Harness: Send + Sync {
     fn watch(&self) -> Option<Box<dyn OutputWatch>> {
         None
     }
+
+    // K-MULTIHARNESS WS-1 (doc xxd0 v3): a local agent's tier, per CLI.
+    // Every default refuses: a CLI that has not proven a tier mapping is
+    // never selectable and never runs a local turn (fail closed).
+
+    /// The local-agent tiers this CLI is proven to enforce, given what was
+    /// probed. None: no mapping at all (UI "segera"). `Some(vec![])`: a
+    /// mapping, but version, login, sandbox or self-test did not pass, so
+    /// only the Chat floor.
+    fn local_tiers(&self, _probe: &crate::local::tier::LocalProbe) -> Option<Vec<Tier>> {
+        None
+    }
+
+    /// Args, env and files for one local turn at `tier`. None: this CLI
+    /// cannot guarantee `tier`, and the turn is refused.
+    fn tier_args(
+        &self,
+        _tier: Tier,
+        _ctx: &crate::local::tier::TierCtx,
+    ) -> Option<crate::local::tier::TierArgs> {
+        None
+    }
+
+    /// The CLI's own login status command (argv after the binary), e.g.
+    /// `["auth", "status"]`. None: `detect` checks a credential file.
+    fn login_probe(&self) -> Option<&'static [&'static str]> {
+        None
+    }
+
+    /// A check that needs no model (H2, D3, N2): Err refuses the turn, or
+    /// limits the CLI to the exact versions in its proof record (D9).
+    fn self_test(&self, _bin: &Path, _ctx: &crate::local::tier::TierCtx) -> Result<(), String> {
+        Err(format!("{} has no self-test", self.binary()))
+    }
+
+    /// The files that actually execute when `resolved` (the binary found
+    /// on PATH) is run (D5, N1): its realpath, plus the native binary an
+    /// npm shim spawns (or, failing that, the package folder). Err: cannot
+    /// be told, so the CLI is not selectable.
+    fn executed_binaries(&self, _resolved: &Path) -> Result<Vec<PathBuf>, String> {
+        Err(format!("{}: executed binaries unknown", self.binary()))
+    }
+
+    /// Write this turn's nonce-only MCP config for the local proxy under
+    /// `run_dir` and return its path. The nonce never goes in argv (M4).
+    fn local_mcp(&self, _mcp: &LocalMcp<'_>, _run_dir: &Path) -> anyhow::Result<PathBuf> {
+        anyhow::bail!("{} has no local MCP mapping", self.binary())
+    }
+
+    /// How this CLI pays for a local turn (G1), told from the environment
+    /// it will be started with (`env`), never from its credential files.
+    /// Anything not provable is a subscription: only the owner triggers.
+    fn auth_mode(&self, _env: &dyn Fn(&str) -> Option<String>) -> crate::local::auth::AuthMode {
+        crate::local::auth::AuthMode::Subscription
+    }
+
+    /// G1/A3: what watches a member's Work run for the CLI's own word
+    /// that it started on an API key. None: this CLI cannot show it, so a
+    /// run that needs it is not started.
+    fn api_key_tripwire(&self) -> Option<Box<dyn ApiKeyTripwire>> {
+        None
+    }
+
+    /// The shared MCP config `prepare()` writes, whose mandate-hash header a
+    /// local turn copies into its nonce config (palm #93). None: this CLI
+    /// has none, so no local turn runs on it (fail closed).
+    fn local_base_mcp_config(&self, _settings: &Settings) -> Option<PathBuf> {
+        None
+    }
+}
+
+/// A local turn's nubi MCP server: the local proxy and the turn's nonce
+/// (see [`Harness::local_mcp`]).
+#[derive(Clone, Copy, Debug)]
+pub struct LocalMcp<'a> {
+    pub url: &'a str,
+    pub nonce: &'a str,
+    /// Taken from the shared config only if it is a plain hex string.
+    pub mandate_hash: Option<&'a str>,
 }
 
 /// Reads a CLI's stdout line by line while it runs, to stop a run that has
@@ -373,6 +466,14 @@ pub trait OutputWatch: Send {
     /// The run as far as the watch saw it, used in place of the CLI's own
     /// final output when the watch stopped it.
     fn parsed(&self) -> Parsed;
+}
+
+/// Watches a run's stdout for proof it runs on an API key (G1/A3).
+pub trait ApiKeyTripwire: Send {
+    /// Each line of stdout; Some(why) kills the run now.
+    fn line(&mut self, line: &str) -> Option<String>;
+    /// Whether the proof came: a run that ended without it is refused too.
+    fn proven(&self) -> bool;
 }
 
 /// Env vars every CLI gets from nubi-agent's environment: what a process
@@ -664,6 +765,9 @@ pub(crate) fn write_private(path: &Path, contents: &str) -> anyhow::Result<()> {
 /// Spawns a harness CLI once per message.
 pub struct CliRuntime {
     harness: Box<dyn Harness>,
+    /// The CLI this runtime was built for; None for a bare harness (tests),
+    /// which never runs a local turn.
+    kind: Option<HarnessKind>,
     settings: Settings,
     system_prompt: Option<String>,
     /// Mandate and ad-hoc skills; swapped between turns by the agent.
@@ -691,12 +795,16 @@ const SKILL_DIR_PREFIX: &str = "nubi-";
 
 impl CliRuntime {
     pub fn new(kind: HarnessKind, agent_id: &str) -> Self {
-        Self::with_harness(kind.harness(), agent_id)
+        Self {
+            kind: Some(kind),
+            ..Self::with_harness(kind.harness(), agent_id)
+        }
     }
 
     pub fn with_harness(harness: Box<dyn Harness>, agent_id: &str) -> Self {
         Self {
             harness,
+            kind: None,
             settings: Settings {
                 agent_id: agent_id.to_string(),
                 ..Default::default()
@@ -1362,7 +1470,27 @@ impl CliRuntime {
             .harness
             .invocation(settings, &system_prompt, prompt, session);
 
-        let mut cmd = Command::new(bin);
+        // G1/A3: a member's Work run needs the CLI's own proof of an API
+        // key; a CLI that cannot give it is not started.
+        let mut tripwire = match settings.local_run.as_ref() {
+            Some(local) if local.require_api_key => {
+                Some(self.harness.api_key_tripwire().ok_or_else(|| {
+                    crate::local::auth::ApiKeyNotProven(format!(
+                        "{bin} cannot show which key a run uses"
+                    ))
+                })?)
+            }
+            _ => None,
+        };
+        // A local run spawns the signed path the pin checked (rv-ws1 L3).
+        let program: &std::ffi::OsStr = match settings.local_run.as_ref() {
+            Some(local) => local
+                .program
+                .as_deref()
+                .map_or(bin.as_ref(), |p| p.as_os_str()),
+            None => bin.as_ref(),
+        };
+        let mut cmd = Command::new(program);
         cmd.args(&inv.args)
             .env_clear()
             .envs(inherited_env(
@@ -1406,6 +1534,7 @@ impl CliRuntime {
         // process the CLI spawned can hold them open after it is killed.
         let mut watch = self.harness.watch();
         let mut stopped: Option<String> = None;
+        let mut tripped: Option<String> = None;
         let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
         let until_stopped = |mut rx: tokio::sync::watch::Receiver<bool>| async move {
             // Without a stop the signal never comes and the pipe's own read
@@ -1429,19 +1558,27 @@ impl CliRuntime {
         let (mut stdout, mut stderr) = (String::new(), String::new());
         let read_out = async {
             match (out_pipe.take(), watch.as_mut()) {
-                (Some(p), Some(w)) => {
+                (Some(p), w) if w.is_some() || tripwire.is_some() => {
+                    let mut w = w;
                     let mut lines = BufReader::new(p).lines();
                     while let Some(line) = lines.next_line().await? {
+                        // Checked before the watch sees the line: nothing
+                        // of an unproven run is taken (G1/A3).
+                        if let Some(why) = tripwire.as_mut().and_then(|t| t.line(&line)) {
+                            tripped = Some(why);
+                            let _ = stop_tx.send(true);
+                            break;
+                        }
                         stdout.push_str(&line);
                         stdout.push('\n');
-                        if let Some(reason) = w.line(&line) {
+                        if let Some(reason) = w.as_mut().and_then(|w| w.line(&line)) {
                             stopped = Some(reason);
                             let _ = stop_tx.send(true);
                             break;
                         }
                     }
                 }
-                (Some(mut p), None) => {
+                (Some(mut p), _) => {
                     p.read_to_string(&mut stdout).await?;
                 }
                 (None, _) => {}
@@ -1486,6 +1623,23 @@ impl CliRuntime {
                 );
             }
         };
+
+        if let Some(why) = tripped {
+            if let Some(path) = inv.output_file.as_ref() {
+                let _ = std::fs::remove_file(path);
+            }
+            eprintln!("[nubi-agent] Stopped {bin}: {why}");
+            return Err(crate::local::auth::ApiKeyNotProven(why).into());
+        }
+        // A run that needed proof and ended without ever giving it.
+        if tripwire.as_ref().is_some_and(|t| !t.proven()) {
+            if let Some(path) = inv.output_file.as_ref() {
+                let _ = std::fs::remove_file(path);
+            }
+            let why = format!("{bin} ended without showing which key it used");
+            eprintln!("[nubi-agent] {why}");
+            return Err(crate::local::auth::ApiKeyNotProven(why).into());
+        }
 
         let file_output = inv.output_file.as_ref().map(|path| {
             let text = std::fs::read_to_string(path);
@@ -1716,8 +1870,14 @@ impl AgentRuntime for CliRuntime {
         session: Option<&Session>,
         policy: &crate::local::policy::RunPolicy,
     ) -> anyhow::Result<RunOutput> {
-        if self.harness.binary() != "claude" {
-            anyhow::bail!("a local agent runs Claude Code only (v1)");
+        // K-MULTIHARNESS WS-1: only Claude Code has a proven tier mapping;
+        // any other CLI runs a local turn only with its own tier args, which
+        // none produces yet (WS-2..WS-4), so it never runs (fail closed).
+        if self.kind != Some(HarnessKind::Claude) {
+            anyhow::bail!(
+                "{} has no proven local-agent tier mapping yet",
+                self.harness.binary()
+            );
         }
         let mut settings = self.settings.clone();
         settings.skip_permissions = false;
@@ -1897,6 +2057,14 @@ impl AgentRuntime for CliRuntime {
 
     fn principal(&self) -> Option<Principal> {
         self.skills.read().unwrap().principal.clone()
+    }
+
+    fn local_base_mcp_config(&self) -> Option<PathBuf> {
+        // Same gate as run_local: only a runtime built for Claude Code.
+        if self.kind != Some(HarnessKind::Claude) {
+            return None;
+        }
+        self.harness.local_base_mcp_config(&self.settings)
     }
 
     fn mandate_hash(&self) -> Option<String> {
@@ -3410,6 +3578,48 @@ mod tests {
     }
 
     #[test]
+    fn only_a_claude_built_runtime_has_a_local_mcp_base() {
+        // Amazon Q #86: the local gate is the runtime's kind, not binary().
+        let claude = CliRuntime::new(HarnessKind::Claude, "bot");
+        assert_eq!(
+            claude.local_base_mcp_config(),
+            Some(claude.settings.state_dir().join("claude-mcp.json"))
+        );
+        assert_eq!(
+            CliRuntime::new(HarnessKind::Codex, "bot").local_base_mcp_config(),
+            None
+        );
+        let bare = CliRuntime::with_harness(Box::new(claude::Claude), "bot");
+        assert_eq!(bare.local_base_mcp_config(), None);
+    }
+
+    #[tokio::test]
+    async fn a_runtime_not_built_for_claude_refuses_a_local_turn() {
+        let policy = crate::local::policy::RunPolicy {
+            tier: crate::local::tier::Tier::Chat,
+            claude: Default::default(),
+            harness_args: None,
+            mcp_config: PathBuf::new(),
+            workdir: PathBuf::new(),
+            add_dirs: vec![],
+            plugin_dir: None,
+            require_api_key: false,
+            program: None,
+        };
+        for rt in [
+            CliRuntime::new(HarnessKind::Codex, "bot"),
+            CliRuntime::with_harness(Box::new(claude::Claude), "bot"),
+        ] {
+            let err = rt.run_local("hi", None, &policy).await.unwrap_err();
+            assert!(
+                err.to_string()
+                    .contains("no proven local-agent tier mapping"),
+                "{err}"
+            );
+        }
+    }
+
+    #[test]
     fn mandate_hash_is_recomputed_from_the_injected_skills() {
         let rt = CliRuntime::new(HarnessKind::Claude, "bot");
         let m = mandate();
@@ -3941,6 +4151,259 @@ mod tests {
         let rt = CliRuntime::with_harness(Box::new(StreamingScript(script)), "bot");
         let out = rt.run("hi", None).await.unwrap();
         assert_eq!((out.text.as_str(), out.num_turns), ("hi", Some(1)));
+    }
+
+    /// StreamingScript that also carries Claude Code's key-source tripwire.
+    struct KeyedScript(String);
+
+    impl Harness for KeyedScript {
+        fn binary(&self) -> &'static str {
+            "sh"
+        }
+        fn install_hint(&self) -> &'static str {
+            ""
+        }
+        fn memory_file(&self) -> &'static str {
+            "MEMORY.md"
+        }
+        fn invocation(&self, _: &Settings, _: &str, _: &str, _: Option<&Session>) -> Invocation {
+            let mut inv = Invocation::default();
+            inv.arg("-c").arg(self.0.clone());
+            inv
+        }
+        fn parse_output(&self, stdout: &str) -> anyhow::Result<Parsed> {
+            claude::Claude.parse_output(stdout)
+        }
+        fn watch(&self) -> Option<Box<dyn OutputWatch>> {
+            claude::Claude.watch()
+        }
+        fn api_key_tripwire(&self) -> Option<Box<dyn ApiKeyTripwire>> {
+            claude::Claude.api_key_tripwire()
+        }
+    }
+
+    /// A member's Work run: `require_api_key`, in a temp work folder.
+    fn keyed_settings(dir: &Path, require: bool) -> Settings {
+        Settings {
+            local_run: Some(crate::local::policy::RunPolicy {
+                tier: Tier::T1,
+                claude: Default::default(),
+                harness_args: None,
+                mcp_config: dir.join("mcp.json"),
+                workdir: dir.to_path_buf(),
+                add_dirs: vec![],
+                plugin_dir: None,
+                require_api_key: require,
+                program: None,
+            }),
+            ..Default::default()
+        }
+    }
+
+    /// Prints `init` (a JSON line or nothing), then after a pause writes a
+    /// marker file and finishes with a reply: the marker says whether
+    /// anything after init got to run.
+    fn keyed_script(init: &str, marker: &Path) -> String {
+        format!(
+            "{init} sleep 0.3; touch '{}'; echo '{}'; echo '{}'",
+            marker.display(),
+            stream::text("m1", "hi"),
+            r#"{"type":"result","subtype":"success","is_error":false,"num_turns":1,"result":"hi","session_id":"s-1"}"#
+        )
+    }
+
+    fn init_line(source: Option<&str>) -> String {
+        let mut e = serde_json::json!({"type": "system", "subtype": "init", "session_id": "s-1"});
+        if let Some(s) = source {
+            e["apiKeySource"] = s.into();
+        }
+        format!("echo '{e}';")
+    }
+
+    #[tokio::test]
+    async fn a_members_work_run_on_an_api_key_goes_on() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("ran");
+        let rt = CliRuntime::with_harness(
+            Box::new(KeyedScript(keyed_script(
+                &init_line(Some("ANTHROPIC_API_KEY")),
+                &marker,
+            ))),
+            "bot",
+        );
+        let out = rt
+            .run_in("hi", None, &keyed_settings(dir.path(), true))
+            .await
+            .unwrap();
+        assert_eq!(out.text, "hi");
+        assert!(marker.exists());
+    }
+
+    /// A3 tripwire: a subscription login (`none`), another source, a
+    /// missing field, an event before init, or no init at all: killed
+    /// before anything after init runs, ApiKeyNotProven.
+    #[tokio::test]
+    async fn a_members_work_run_without_the_key_is_killed_at_init() {
+        let assistant = format!("echo '{}';", stream::text("m0", "early"));
+        for init in [
+            init_line(Some("none")),
+            init_line(Some("apiKeyHelper")),
+            init_line(Some("/login managed key")),
+            init_line(None),
+            assistant,
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let marker = dir.path().join("ran");
+            let rt = CliRuntime::with_harness(
+                Box::new(KeyedScript(keyed_script(&init, &marker))),
+                "bot",
+            );
+            let err = rt
+                .run_in("hi", None, &keyed_settings(dir.path(), true))
+                .await
+                .unwrap_err();
+            assert!(
+                err.downcast_ref::<crate::local::auth::ApiKeyNotProven>()
+                    .is_some(),
+                "{init}: {err}"
+            );
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            assert!(!marker.exists(), "{init}: killed before going on");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_members_work_run_that_never_shows_init_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let rt = CliRuntime::with_harness(Box::new(KeyedScript("true".into())), "bot");
+        let err = rt
+            .run_in("hi", None, &keyed_settings(dir.path(), true))
+            .await
+            .unwrap_err();
+        assert!(
+            err.downcast_ref::<crate::local::auth::ApiKeyNotProven>()
+                .is_some(),
+            "{err}"
+        );
+    }
+
+    /// A CLI with no tripwire is never started for a member's Work; the
+    /// owner's turn (no proof needed) is untouched.
+    #[tokio::test]
+    async fn a_cli_that_cannot_show_its_key_is_not_started_for_a_members_work() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("ran");
+        let script: &'static str =
+            Box::leak(format!("touch '{}'; echo hi", marker.display()).into_boxed_str());
+        let rt = CliRuntime::with_harness(Box::new(Script(script)), "bot");
+        let err = rt
+            .run_in("hi", None, &keyed_settings(dir.path(), true))
+            .await
+            .unwrap_err();
+        assert!(
+            err.downcast_ref::<crate::local::auth::ApiKeyNotProven>()
+                .is_some(),
+            "{err}"
+        );
+        assert!(!marker.exists(), "never spawned");
+        let out = rt
+            .run_in("hi", None, &keyed_settings(dir.path(), false))
+            .await
+            .unwrap();
+        assert_eq!(out.text, "hi");
+        assert!(marker.exists());
+    }
+
+    /// An owner's turn on a subscription is not watched for a key.
+    #[tokio::test]
+    async fn an_owner_run_needs_no_key_proof() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("ran");
+        let rt = CliRuntime::with_harness(
+            Box::new(KeyedScript(keyed_script(&init_line(Some("none")), &marker))),
+            "bot",
+        );
+        let out = rt
+            .run_in("hi", None, &keyed_settings(dir.path(), false))
+            .await
+            .unwrap();
+        assert_eq!(out.text, "hi");
+    }
+
+    /// durian rv-ws1 L3: a local run spawns `program` (the signed path),
+    /// not the binary's name from PATH.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_local_run_spawns_the_signed_program() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let prog = dir.path().join("pinned-cli");
+        std::fs::write(&prog, "#!/bin/sh\necho pinned\n").unwrap();
+        std::fs::set_permissions(&prog, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let rt = CliRuntime::with_harness(Box::new(Script("echo by-name")), "bot");
+        let mut settings = keyed_settings(dir.path(), false);
+        settings.local_run.as_mut().unwrap().program = Some(prog);
+        // `-c 'echo by-name'` goes to the pinned script, which ignores it
+        let out = rt.run_in("hi", None, &settings).await.unwrap();
+        assert_eq!(out.text, "pinned");
+    }
+
+    /// durian rv-ws1 M1 (a): what decides Claude's auth mode and what the
+    /// child gets cannot drift. `inherited_env` keeps the key and the OAuth
+    /// token for Claude (the `ANTHROPIC_`/`CLAUDE_` prefixes), drops them
+    /// for a CLI without those prefixes, and `child_env` decides from
+    /// exactly that filtered set.
+    #[test]
+    fn inherited_env_passes_claudes_key_and_token_exactly_as_decided() {
+        let vars = || {
+            [
+                ("ANTHROPIC_API_KEY", "k"),
+                ("CLAUDE_CODE_OAUTH_TOKEN", "t"),
+                ("PATH", "/bin"),
+                ("NUBI_TOKEN", "secret"),
+            ]
+            .into_iter()
+            .map(|(k, v)| (OsString::from(k), OsString::from(v)))
+        };
+        let kept = inherited_env(vars(), &claude::Claude, &[]);
+        let names: Vec<_> = kept.iter().map(|(k, _)| k.to_str().unwrap()).collect();
+        assert!(names.contains(&"ANTHROPIC_API_KEY"), "{names:?}");
+        assert!(names.contains(&"CLAUDE_CODE_OAUTH_TOKEN"), "{names:?}");
+        assert!(!names.contains(&"NUBI_TOKEN"), "{names:?}");
+        let lookup = |k: &str| {
+            kept.iter()
+                .find(|(n, _)| n == k)
+                .map(|(_, v)| v.to_string_lossy().into_owned())
+        };
+        // Both reach the child, so the token wins and it is a subscription
+        assert_eq!(
+            crate::local::auth::claude_auth_mode(&lookup),
+            crate::local::auth::AuthMode::Subscription
+        );
+        // A CLI that would not pass the key on is never told it has one
+        let other = inherited_env(vars(), &Script("true"), &[]);
+        assert!(other
+            .iter()
+            .all(|(k, _)| k != "ANTHROPIC_API_KEY" && k != "CLAUDE_CODE_OAUTH_TOKEN"));
+    }
+
+    /// doc xxd0 v6 A3: a key in the service's env that the CLI would not
+    /// get proves nothing.
+    #[test]
+    fn parent_env_api_key_not_passed_is_subscription() {
+        let vars = [("ANTHROPIC_API_KEY", "k")]
+            .into_iter()
+            .map(|(k, v)| (OsString::from(k), OsString::from(v)));
+        let kept = inherited_env(vars, &Script("true"), &[]);
+        let lookup = |k: &str| {
+            kept.iter()
+                .find(|(n, _)| n == k)
+                .map(|(_, v)| v.to_string_lossy().into_owned())
+        };
+        assert_eq!(
+            crate::local::auth::claude_auth_mode(&lookup),
+            crate::local::auth::AuthMode::Subscription
+        );
     }
 
     #[tokio::test]

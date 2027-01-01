@@ -2,6 +2,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use super::{write_private, Harness, Invocation, OutputWatch, Parsed, Settings, REPLY_SCHEMA};
+use crate::local::tier::Tier;
 use crate::runtime::{Session, TokenUsage};
 
 /// Tools the agent must never call: they are either host-only (the agent
@@ -286,8 +287,93 @@ impl Claude {
 }
 
 impl Harness for Claude {
+    fn local_base_mcp_config(&self, settings: &Settings) -> Option<PathBuf> {
+        Some(Self::mcp_config_path(settings))
+    }
+
     fn binary(&self) -> &'static str {
         "claude"
+    }
+
+    /// K-MULTIHARNESS WS-1: the version gate `detect` always had
+    /// ([`crate::local::detect::claude_tiers`]), unchanged.
+    fn local_tiers(&self, probe: &crate::local::tier::LocalProbe) -> Option<Vec<Tier>> {
+        Some(crate::local::detect::claude_tiers(probe.version.as_deref()))
+    }
+
+    /// Exactly [`crate::local::tier::claude_args`] (golden test
+    /// `local::golden`).
+    fn tier_args(
+        &self,
+        tier: Tier,
+        ctx: &crate::local::tier::TierCtx,
+    ) -> Option<crate::local::tier::TierArgs> {
+        Some(crate::local::tier::TierArgs::Claude(
+            crate::local::tier::claude_args(
+                tier,
+                &ctx.t2_allow,
+                &ctx.t2_run_code,
+                ctx.repo.as_deref(),
+            ),
+        ))
+    }
+
+    fn login_probe(&self) -> Option<&'static [&'static str]> {
+        Some(&["auth", "status"])
+    }
+
+    /// The version gate (WS-1 keeps Claude's behaviour; WS-1b adds more).
+    fn self_test(&self, bin: &Path, _ctx: &crate::local::tier::TierCtx) -> Result<(), String> {
+        let out = crate::local::proc::output_timeout(
+            std::process::Command::new(bin)
+                .arg("--version")
+                .stdin(std::process::Stdio::null()),
+            None,
+            std::time::Duration::from_secs(5),
+        )
+        .map_err(|e| format!("claude --version: {e}"))?;
+        let version = crate::local::detect::version_of(&String::from_utf8_lossy(&out.stdout));
+        if crate::local::detect::claude_tiers(version.as_deref()).is_empty() {
+            return Err(format!(
+                "Claude Code {} is older than the tested 2.1.322",
+                version.as_deref().unwrap_or("(unknown version)")
+            ));
+        }
+        Ok(())
+    }
+
+    /// The realpath of `claude` (a native install's symlink into
+    /// `~/.local/share/claude/versions/<v>` followed). For an npm install
+    /// that is only the package's `cli.js` entry: no native list is given,
+    /// so the rest of the package and the shim's `node` are not pinned
+    /// (WS-1b pins the package folder; durian rv-ws1 L6d).
+    fn executed_binaries(&self, resolved: &Path) -> Result<Vec<PathBuf>, String> {
+        crate::local::pin::executed_binaries(resolved, &[])
+    }
+
+    /// `mcp.json` in Claude Code's format: the proxy URL and the nonce,
+    /// nothing from any other file (durian M3).
+    fn local_mcp(&self, mcp: &super::LocalMcp<'_>, run_dir: &Path) -> anyhow::Result<PathBuf> {
+        let mut headers = serde_json::json!({
+            "Authorization": format!("Bearer {}", mcp.nonce),
+        });
+        headers[super::MCP_TYPING_HEADER.0] = super::MCP_TYPING_HEADER.1.into();
+        if let Some(h) = mcp.mandate_hash {
+            headers["X-Nubi-Mandate-Hash"] = h.into();
+        }
+        let config = serde_json::json!({
+            "mcpServers": {
+                "nubi": { "type": "http", "url": mcp.url, "headers": headers }
+            }
+        });
+        let path = run_dir.join("mcp.json");
+        write_private(&path, &serde_json::to_string_pretty(&config)?)?;
+        Ok(path)
+    }
+
+    /// G1: [`crate::local::auth::claude_auth_mode`].
+    fn auth_mode(&self, env: &dyn Fn(&str) -> Option<String>) -> crate::local::auth::AuthMode {
+        crate::local::auth::claude_auth_mode(env)
     }
 
     fn env_prefixes(&self) -> Vec<&'static str> {
@@ -486,6 +572,13 @@ impl Harness for Claude {
         Some(Box::new(ReplyWatch::default()))
     }
 
+    /// stream-json's `system`/`init` event names where the key came from;
+    /// 2.1.322 says `"ANTHROPIC_API_KEY"` with the env key and `"none"`
+    /// on a subscription login.
+    fn api_key_tripwire(&self) -> Option<Box<dyn super::ApiKeyTripwire>> {
+        Some(Box::new(ApiKeySourceTripwire::default()))
+    }
+
     /// One `result` object. Claude prints it even when it failed, with
     /// `is_error` set and the reason in `result`.
     fn parse_output(&self, stdout: &str) -> anyhow::Result<Parsed> {
@@ -612,6 +705,48 @@ struct ReplyWatch {
     /// Why the run failed, when the watch stopped it for a failure rather
     /// than after a reply.
     failure: Option<String>,
+}
+
+/// G1/A3 on the real run: a member's Work turn goes on only once Claude
+/// Code's init event says it uses `ANTHROPIC_API_KEY`. Anything else (a
+/// subscription login, `apiKeyHelper`, a missing field, an assistant or
+/// tool event before init) stops it, before any tool has run.
+#[derive(Default)]
+pub(crate) struct ApiKeySourceTripwire {
+    proven: bool,
+}
+
+impl super::ApiKeyTripwire for ApiKeySourceTripwire {
+    fn line(&mut self, line: &str) -> Option<String> {
+        if self.proven {
+            return None;
+        }
+        let event = serde_json::from_str::<serde_json::Value>(line.trim()).ok()?;
+        if event["type"] != "system" {
+            return Some(format!(
+                "Claude Code sent {} before its init event: its key source is unproven",
+                event["type"].as_str().unwrap_or("an event")
+            ));
+        }
+        // Other system events (hooks, retries) may come first.
+        if event["subtype"] != "init" {
+            return None;
+        }
+        match event["apiKeySource"].as_str() {
+            Some("ANTHROPIC_API_KEY") => {
+                self.proven = true;
+                None
+            }
+            Some(other) => Some(format!(
+                "Claude Code started with key source {other:?}, not ANTHROPIC_API_KEY"
+            )),
+            None => Some("Claude Code's init event names no key source".into()),
+        }
+    }
+
+    fn proven(&self) -> bool {
+        self.proven
+    }
 }
 
 /// Why [`ReplyWatch`] stops a run that went well.
@@ -1340,10 +1475,13 @@ mod tests {
             local_run: Some(RunPolicy {
                 tier: Tier::T2,
                 claude,
+                harness_args: None,
                 mcp_config: dir.path().join("mcp.json"),
                 workdir: dir.path().to_path_buf(),
                 add_dirs: Vec::new(),
                 plugin_dir: None,
+                require_api_key: false,
+                program: None,
             }),
             ..test_settings(dir.path().to_path_buf())
         };

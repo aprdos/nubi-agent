@@ -116,6 +116,26 @@ pub struct ServiceConfig {
     #[serde(default)]
     pub t2_run_code: Vec<String>,
     pub secret_backend: Backend,
+    /// K-MULTIHARNESS D5/N1: the files the harness actually runs, with
+    /// their sha256, pinned at setup and checked before every turn. None on
+    /// installs from before it (Claude only, which keeps its old hash);
+    /// every other CLI must have one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub harness_pin: Option<Vec<super::pin::PinnedBin>>,
+}
+
+/// K-MULTIHARNESS rollout flag: a CLI other than Claude Code is offered by
+/// `detect` and started by `service run` only with `LOCAL_MULTI_HARNESS=1`
+/// (or `true`) in nubi-agent's environment. Default off.
+pub fn multi_harness_enabled() -> bool {
+    std::env::var("LOCAL_MULTI_HARNESS")
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false)
+}
+
+/// `service.json` `harness` (`claude`, `codex`, ...) as a [`HarnessKind`].
+pub fn harness_kind(name: &str) -> Option<crate::harness::HarnessKind> {
+    <crate::harness::HarnessKind as clap::ValueEnum>::from_str(name, false).ok()
 }
 
 impl ServiceConfig {
@@ -135,6 +155,12 @@ impl ServiceConfig {
             // that names another backend no longer matches.
             "secret_backend": self.secret_backend,
         });
+        // Signed only when set, so an install from before the pin keeps
+        // the very hash its keychain holds.
+        let mut v = v;
+        if let Some(pin) = &self.harness_pin {
+            v["harness_pin"] = serde_json::json!(pin);
+        }
         hex::encode(Sha256::digest(v.to_string().as_bytes()))
     }
 
@@ -198,7 +224,46 @@ mod tests {
             t2_allow: vec![],
             t2_run_code: vec![],
             secret_backend: Backend::File,
+            harness_pin: None,
         }
+    }
+
+    /// The hash an install from before K-MULTIHARNESS stored: the same
+    /// fields, the same JSON, no pin.
+    fn legacy_hash(c: &ServiceConfig) -> String {
+        let v = serde_json::json!({
+            "v": c.version,
+            "name": c.name,
+            "harness": c.harness,
+            "harness_path": c.harness_path,
+            "path_env": c.path_env,
+            "max_tier": c.max_tier,
+            "workdirs": c.workdirs,
+            "t2_allow": c.t2_allow,
+            "t2_run_code": c.t2_run_code,
+            "secret_backend": c.secret_backend,
+        });
+        hex::encode(Sha256::digest(v.to_string().as_bytes()))
+    }
+
+    #[test]
+    fn no_pin_keeps_the_old_hash_and_a_pin_is_signed() {
+        let c = cfg();
+        assert_eq!(c.security_hash(), legacy_hash(&c));
+        // An old service.json (no harness_pin key) reads and hashes the same
+        let raw = serde_json::to_string(&c).unwrap();
+        assert!(!raw.contains("harness_pin"));
+        let back: ServiceConfig = serde_json::from_str(&raw).unwrap();
+        assert_eq!(back.security_hash(), legacy_hash(&c));
+        let mut p = cfg();
+        p.harness_pin = Some(vec![crate::local::pin::PinnedBin {
+            realpath: "/opt/claude/2.1.322".into(),
+            sha256: "aa".into(),
+        }]);
+        let pinned = p.security_hash();
+        assert_ne!(pinned, legacy_hash(&c));
+        p.harness_pin.as_mut().unwrap()[0].sha256 = "bb".into();
+        assert_ne!(p.security_hash(), pinned);
     }
 
     #[test]

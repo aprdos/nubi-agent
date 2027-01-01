@@ -1,8 +1,9 @@
 //! What a local agent may do on its owner's computer (K-LOCALAGENT §tier).
 //!
 //! The UI shows nubi tiers, never a CLI's raw modes. Each tier maps to
-//! Claude Code flags (v1: Claude only), checked against 2.1.322 with the
-//! headless tests in `tests/local_claude_headless.rs`.
+//! Claude Code flags (checked against 2.1.322 with the headless tests in
+//! `tests/local_claude_headless.rs`); other CLIs map tiers through
+//! [`crate::harness::Harness::tier_args`] (K-MULTIHARNESS).
 
 use std::path::Path;
 
@@ -376,6 +377,147 @@ pub fn is_safe_run_code_pattern(p: &str) -> bool {
         && head.split_whitespace().next().is_some()
 }
 
+// ---------------------------------------------------------------------------
+// K-MULTIHARNESS WS-1 (doc xxd0 v3): tiers mapped per harness through the
+// `Harness` trait. Claude keeps `claude_args` exactly; other CLIs get their
+// own `TierArgs` variant once their mapping is proven (WS-2..WS-4).
+// ---------------------------------------------------------------------------
+
+/// Names T1/T2 may never create or change in any CLI, at any depth of the
+/// work folder (D6, H3): git's own folder or `gitdir:` file, and every
+/// harness's config, hooks and MCP files a run could plant for a later run
+/// to execute. Plain names, lower case: each adapter renders them into its
+/// own syntax and covers every case spelling (`.GIT` on macOS/Windows),
+/// e.g. with [`case_spellings`] or [`is_protected_name`]. Instruction files
+/// (`AGENTS.md`, `CLAUDE.md`, `GEMINI.md`) are deliberately not here (doc
+/// xxd0, Risks). Claude still uses [`protected_paths`] until WS-1b.
+pub fn protected_names() -> &'static [&'static str] {
+    &[
+        ".git",
+        "opencode.json",
+        "opencode.jsonc",
+        ".opencode",
+        ".codex",
+        ".agents",
+        ".gemini",
+        ".claude",
+        ".mcp.json",
+    ]
+}
+
+/// Whether one path component is a protected name in any case spelling.
+pub fn is_protected_name(component: &str) -> bool {
+    protected_names()
+        .iter()
+        .any(|n| n.eq_ignore_ascii_case(component))
+}
+
+/// Every ASCII case spelling of `name` (`.git` -> `.git`, `.Git`, ...,
+/// `.GIT`), for CLIs whose rules match case-sensitively. Letters only are
+/// varied; at most 2^`max_letters` names, None past that (the adapter must
+/// then use a case-insensitive match instead).
+pub fn case_spellings(name: &str, max_letters: u32) -> Option<Vec<String>> {
+    let letters: Vec<usize> = name
+        .char_indices()
+        .filter(|(_, c)| c.is_ascii_alphabetic())
+        .map(|(i, _)| i)
+        .collect();
+    if letters.len() as u32 > max_letters {
+        return None;
+    }
+    let mut out = Vec::with_capacity(1 << letters.len());
+    for m in 0u32..(1 << letters.len()) {
+        let mut b = name.to_ascii_lowercase().into_bytes();
+        for (bit, &i) in letters.iter().enumerate() {
+            if m & (1 << bit) != 0 {
+                b[i] = b[i].to_ascii_uppercase();
+            }
+        }
+        out.push(String::from_utf8(b).unwrap_or_default());
+    }
+    Some(out)
+}
+
+/// The tier a turn may run at on a harness that proved only `supported`:
+/// the highest supported tier at or below `want` (they need not be
+/// contiguous: a CLI may prove T0 and T2 but not T1), else Chat, the floor
+/// every harness with a mapping runs at.
+pub fn clamp_supported(want: Tier, supported: &[Tier]) -> Tier {
+    supported
+        .iter()
+        .copied()
+        .filter(|t| *t <= want)
+        .max()
+        .unwrap_or(Tier::Chat)
+}
+
+/// What setup and `detect` learned about one installed CLI, for
+/// [`crate::harness::Harness::local_tiers`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LocalProbe {
+    pub version: Option<String>,
+    pub logged_in: Option<bool>,
+    /// The CLI's OS sandbox works here (Codex: `codex sandbox` probe).
+    pub sandbox_ok: Option<bool>,
+    /// [`crate::harness::Harness::self_test`] passed for this binary.
+    pub self_test_ok: Option<bool>,
+    /// Owner config the CLI would load that widens permissions (agy D4).
+    pub owner_config_flags: Vec<String>,
+}
+
+/// Everything a harness needs to render one turn's tier. The nonce never
+/// travels here or in argv (M4): it is in a 0600 file under `run_dir`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TierCtx {
+    pub workdir: std::path::PathBuf,
+    /// Read-only at every tier (Codex: a profile `read` entry, never
+    /// `--add-dir`).
+    pub attachments: Vec<std::path::PathBuf>,
+    /// `Some(workdir)` when the work folder is a git repo root
+    /// ([`git_repo_root`]).
+    pub repo: Option<std::path::PathBuf>,
+    pub t2_allow: Vec<String>,
+    /// Empty in a Work (doc ypky M2).
+    pub t2_run_code: Vec<String>,
+    /// The turn works on an approved intake Work.
+    pub kerja: bool,
+    /// The local MCP proxy URL (no token).
+    pub proxy_mcp: String,
+    pub run_dir: std::path::PathBuf,
+}
+
+/// Codex tier args (WS-2). No mapping yet: never produced.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CodexTierArgs {
+    pub args: Vec<String>,
+    pub env: Vec<(String, String)>,
+}
+
+/// OpenCode tier args (WS-3). No mapping yet: never produced.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct OpenCodeTierArgs {
+    pub args: Vec<String>,
+    pub env: Vec<(String, String)>,
+}
+
+/// Antigravity (`agy`) tier args (WS-4). No mapping yet: never produced.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AgyTierArgs {
+    pub args: Vec<String>,
+    pub env: Vec<(String, String)>,
+}
+
+/// One turn's tier in a given CLI's own shape: flag lists for Claude,
+/// `-c` TOML for Codex, JSON env for OpenCode, a settings file for agy. An
+/// enum keeps Claude exactly [`ClaudeTierArgs`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TierArgs {
+    Claude(ClaudeTierArgs),
+    Codex(CodexTierArgs),
+    OpenCode(OpenCodeTierArgs),
+    Agy(AgyTierArgs),
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -599,5 +741,40 @@ mod tests {
             assert_eq!(Tier::parse(t.as_str()), Some(t));
         }
         assert_eq!(Tier::parse("auto"), None);
+    }
+
+    /// K-MULTIHARNESS: a turn runs at the highest tier the CLI proved at
+    /// or below what it would get; proven tiers need not be contiguous.
+    #[test]
+    fn clamp_to_supported_tiers_handles_gaps() {
+        let gap = [Tier::T0, Tier::T2];
+        assert_eq!(clamp_supported(Tier::T3, &gap), Tier::T2);
+        assert_eq!(clamp_supported(Tier::T2, &gap), Tier::T2);
+        assert_eq!(clamp_supported(Tier::T1, &gap), Tier::T0);
+        assert_eq!(clamp_supported(Tier::Chat, &gap), Tier::Chat);
+        assert_eq!(clamp_supported(Tier::T3, &[]), Tier::Chat);
+    }
+
+    #[test]
+    fn protected_names_cover_every_harness_config_in_any_case() {
+        for n in [
+            ".git",
+            ".GIT",
+            "OpenCode.json",
+            ".Codex",
+            ".agents",
+            ".gemini",
+            ".claude",
+            ".MCP.json",
+        ] {
+            assert!(is_protected_name(n), "{n}");
+        }
+        for n in ["AGENTS.md", "CLAUDE.md", "GEMINI.md", "src", ".github"] {
+            assert!(!is_protected_name(n), "{n}");
+        }
+        let git = case_spellings(".git", 8).unwrap();
+        assert_eq!(git.len(), 8);
+        assert!(git.contains(&".GiT".to_string()));
+        assert!(case_spellings("opencode.jsonc", 8).is_none());
     }
 }

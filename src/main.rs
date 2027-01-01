@@ -566,6 +566,7 @@ async fn async_main() -> anyhow::Result<()> {
         turn_timeout_secs: args.turn_timeout_secs,
         max_parallel_turns: args.max_parallel_turns,
         harness: args.harness,
+        harness_auth: Default::default(),
         mandate_strict: args.mandate_strict,
         no_local_skills: args.no_local_skills,
         // Service mode only (`nubi-agent service run`)

@@ -361,6 +361,10 @@ pub struct AgentConfig {
     /// Service mode on the owner's laptop: every turn's tier, folder and
     /// nonce come from here (K-LOCALAGENT).
     pub local: Option<Arc<crate::local::policy::LocalAgent>>,
+    /// K-MULTIHARNESS G1: how the local agent's CLI pays. On the owner's
+    /// subscription (the default, fail closed) only the owner's own turns
+    /// run: a member's request is not taken and no member's Work runs.
+    pub harness_auth: crate::local::auth::AuthMode,
 }
 
 impl Default for AgentConfig {
@@ -408,6 +412,7 @@ impl Default for AgentConfig {
             offline_since_ms: None,
             local: None,
             clock_skew_ms: 0,
+            harness_auth: Default::default(),
         }
     }
 }
@@ -2017,6 +2022,10 @@ impl Shared {
         };
         if is_dm(room_id) {
             if on && requested() && self.is_person(&entry.sender).await {
+                if !self.member_work_allowed() {
+                    self.g1_refuse(room_id, &entry.sender).await;
+                    return LocalIntake::Handled;
+                }
                 if self.local_note_due("intake-public", room_id) {
                     self.post_note(room_id, intake::PUBLIC_ONLY_NOTE).await;
                 }
@@ -2037,6 +2046,12 @@ impl Shared {
         };
         if intake::is_intake_work(&detail) {
             if entry.sender == "system" && root == room_id && on {
+                // G1: a member's Work never runs on the owner's
+                // subscription, even one approved before the switch
+                if !self.member_work_allowed() {
+                    self.g1_refuse(room_id, "a member's Work").await;
+                    return LocalIntake::Handled;
+                }
                 return match intake::check_work(&detail, agent, owner) {
                     Ok(Some(_)) => LocalIntake::Kerja,
                     Ok(None) => LocalIntake::Handled,
@@ -2058,6 +2073,11 @@ impl Shared {
         if self.local_stale(room_id, entry).await {
             return LocalIntake::Handled;
         }
+        // G1: on the owner's subscription a member's request is not filed
+        if !self.member_work_allowed() {
+            self.g1_refuse(room_id, &entry.sender).await;
+            return LocalIntake::Handled;
+        }
         if !intake::is_public_room(&detail) {
             eprintln!(
                 "[nubi-agent] {room_id}: request from {} in a room that is not public",
@@ -2074,6 +2094,25 @@ impl Shared {
         };
         self.file_request(room_id, entry, owner, team_id).await;
         LocalIntake::Handled
+    }
+
+    /// G1 ([`crate::local::auth::admits`]): whether work a member asked for
+    /// may run on this agent's CLI.
+    fn member_work_allowed(&self) -> bool {
+        crate::local::auth::admits(self.config.harness_auth, false)
+    }
+
+    /// G1 refusal: nothing runs or is filed; the room hears why once an
+    /// hour.
+    async fn g1_refuse(&self, room_id: &str, from: &str) {
+        eprintln!(
+            "[nubi-agent] {room_id}: not run, {from} is not the owner and the CLI is on the \
+             owner's personal subscription (G1)"
+        );
+        if self.local_note_due("g1", room_id) {
+            self.post_note(room_id, crate::local::auth::SUBSCRIPTION_NOTE)
+                .await;
+        }
     }
 
     /// Whether `who` is a person: a bot, an agent, or an unreadable card is
@@ -4226,14 +4265,50 @@ impl Shared {
         prompt: &str,
         session: Option<&Session>,
     ) -> anyhow::Result<RunOutput> {
-        let base = crate::harness::Settings {
-            agent_id: self.config.agent_id.clone(),
-            ..Default::default()
-        }
-        .state_dir()
-        .join("claude-mcp.json");
+        // The CLI's own shared MCP config (Claude: claude-mcp.json). A
+        // runtime without one cannot carry the mandate hash: refused.
+        let Some(base) = self.runtime.local_base_mcp_config() else {
+            let why = "this CLI has no local MCP config: turn refused";
+            if self.local_note_due("refused", room_id) {
+                self.post_note(room_id, why).await;
+            }
+            return Err(crate::local::intake::Refused(format!("{room_id}: {why}")).into());
+        };
         let mandate = self.runtime.mandate_hash();
-        let turn = local.begin_turn(room_id, &base, mandate.as_deref()).await?;
+        let turn = match local.begin_turn(room_id, &base, mandate.as_deref()).await {
+            Ok(t) => t,
+            // Refused before any run (K-MULTIHARNESS: the CLI changed since
+            // it was pinned, or cannot guarantee the tier): said once an
+            // hour, never retried like a failed run.
+            Err(e) => match e.downcast_ref::<crate::local::policy::TurnRefused>() {
+                Some(r) => {
+                    if self.local_note_due("refused", room_id) {
+                        self.post_note(room_id, &r.0).await;
+                    }
+                    return Err(crate::local::intake::Refused(format!("{room_id}: {r}")).into());
+                }
+                None => return Err(e),
+            },
+        };
+        // G1 at turn start (the backstop: a resume turn skips the message
+        // gate, and the owner's own mention in a member's Work lands here
+        // too): a member's Work never runs on the owner's subscription, and
+        // the room hears why (durian rv-ws1 L2).
+        if turn.policy.require_api_key && !self.member_work_allowed() {
+            drop(turn);
+            eprintln!(
+                "[nubi-agent] {room_id}: not run, a member's Work on the owner's personal \
+                 subscription (G1)"
+            );
+            if self.local_note_due("g1", room_id) {
+                self.post_note(room_id, crate::local::auth::SUBSCRIPTION_NOTE)
+                    .await;
+            }
+            return Err(crate::local::intake::Refused(format!(
+                "{room_id}: a member's Work on the owner's personal subscription (G1)"
+            ))
+            .into());
+        }
         {
             let mut kerja = self.kerja_turns.lock().unwrap();
             match &turn.kerja {
@@ -4291,6 +4366,22 @@ impl Shared {
             }
         }
         drop(turn);
+        // G1/A3: the run did not show its API key and was killed before
+        // anything it did was taken. Said once an hour, never retried.
+        let out = match out {
+            Err(e) => match e.downcast_ref::<crate::local::auth::ApiKeyNotProven>() {
+                Some(why) => {
+                    eprintln!("[nubi-agent] {room_id}: run stopped, {why} (G1)");
+                    if self.local_note_due("g1-key", room_id) {
+                        self.post_note(room_id, crate::local::auth::API_KEY_NOT_PROVEN_NOTE)
+                            .await;
+                    }
+                    Err(crate::local::intake::Refused(format!("{room_id}: {why}")).into())
+                }
+                None => Err(e),
+            },
+            ok => ok,
+        };
         out
     }
 
@@ -4656,6 +4747,10 @@ mod tests {
         run_ms: AtomicU64,
         /// Tier of each local run (K-LOCALCOLLAB tests).
         local_tiers: Mutex<Vec<crate::local::tier::Tier>>,
+        /// Whether each local run had to show its API key (G1/A3).
+        local_require_key: Mutex<Vec<bool>>,
+        /// Make a run that must show its key fail as the tripwire does.
+        local_fail_key: Mutex<bool>,
         /// Rooms running right now, and every pair that ran at once.
         live: Mutex<Vec<String>>,
         overlaps: Mutex<Vec<(String, String)>>,
@@ -4727,6 +4822,16 @@ mod tests {
             }
             prompt
         }
+        fn local_base_mcp_config(&self) -> Option<std::path::PathBuf> {
+            Some(
+                crate::harness::Settings {
+                    agent_id: ME.into(),
+                    ..Default::default()
+                }
+                .state_dir()
+                .join("claude-mcp.json"),
+            )
+        }
         async fn run_local(
             &self,
             prompt: &str,
@@ -4734,6 +4839,16 @@ mod tests {
             policy: &crate::local::policy::RunPolicy,
         ) -> anyhow::Result<RunOutput> {
             self.0.local_tiers.lock().unwrap().push(policy.tier);
+            self.0
+                .local_require_key
+                .lock()
+                .unwrap()
+                .push(policy.require_api_key);
+            if policy.require_api_key && *self.0.local_fail_key.lock().unwrap() {
+                return Err(
+                    crate::local::auth::ApiKeyNotProven("key source \"none\"".into()).into(),
+                );
+            }
             self.run(prompt, session).await
         }
         async fn run(&self, prompt: &str, session: Option<&Session>) -> anyhow::Result<RunOutput> {
@@ -5815,6 +5930,8 @@ mod tests {
     fn intake_config() -> AgentConfig {
         AgentConfig {
             owner: Some("owner".into()),
+            // K-LOCALCOLLAB takes members' work only on an API key (G1)
+            harness_auth: crate::local::auth::AuthMode::ApiKey,
             ..AgentConfig::default()
         }
     }
@@ -6250,6 +6367,7 @@ mod tests {
             t2_allow: vec![],
             t2_run_code: vec!["npm test".into()],
             secret_backend: keychain::Backend::File,
+            harness_pin: None,
         };
         let proxy = crate::local::proxy::Proxy::start("http://127.0.0.1:9/mcp", "t")
             .await
@@ -6315,6 +6433,302 @@ mod tests {
             vec![crate::local::tier::Tier::T1],
             "work_tier T1 from nubi"
         );
+    }
+
+    // ---- K-MULTIHARNESS G1: the owner's subscription works for the owner ----
+
+    /// Every harness, as `service run` tells its auth from an environment
+    /// that proves no API key: subscription.
+    fn g1_configs() -> Vec<AgentConfig> {
+        use clap::ValueEnum;
+        HarnessKind::value_variants()
+            .iter()
+            .map(|k| AgentConfig {
+                harness: *k,
+                harness_auth: k.harness().auth_mode(&|_| None),
+                ..intake_config()
+            })
+            .collect()
+    }
+
+    /// A public-room request from a member on a subscription: no Work is
+    /// filed, no run, the room hears why (doc xxd0 v6 A2).
+    #[tokio::test]
+    async fn subscription_file_request_refused_no_work() {
+        for config in g1_configs() {
+            let kind = config.harness;
+            assert_eq!(
+                config.harness_auth,
+                crate::local::auth::AuthMode::Subscription
+            );
+            let engine = MockEngine::start(intake_engine_state(true)).await;
+            let (agent, fake) = agent(&engine, config).await;
+            agent
+                .shared
+                .ingest(&sse_request("general", 3, "bob", now_ms(), true))
+                .await
+                .unwrap();
+            posts_reach(&engine, 1).await;
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert_eq!(fake.runs.load(Ordering::SeqCst), 0, "{kind:?}: no run");
+            assert!(engine.state().created_works.is_empty(), "{kind:?}: no Work");
+            assert_eq!(
+                posted_texts(&engine),
+                vec![crate::local::auth::SUBSCRIPTION_NOTE.to_string()]
+            );
+        }
+    }
+
+    /// A member mentioning the agent in a DM on a subscription: no run,
+    /// the G1 note (not the public-rooms-only one).
+    #[tokio::test]
+    async fn subscription_member_mention_refused() {
+        for config in g1_configs() {
+            let kind = config.harness;
+            let engine = MockEngine::start(intake_engine_state(true)).await;
+            let (agent, fake) = agent(&engine, config).await;
+            agent
+                .shared
+                .ingest(&sse_request("dm.bob.support-bot", 3, "bob", now_ms(), true))
+                .await
+                .unwrap();
+            posts_reach(&engine, 1).await;
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert_eq!(fake.runs.load(Ordering::SeqCst), 0, "{kind:?}: no run");
+            assert_eq!(
+                posted_texts(&engine),
+                vec![crate::local::auth::SUBSCRIPTION_NOTE.to_string()]
+            );
+        }
+    }
+
+    /// The owner's own mention on the same subscription runs, every CLI.
+    #[tokio::test]
+    async fn subscription_owner_runs() {
+        for config in g1_configs() {
+            let kind = config.harness;
+            let engine = MockEngine::start(intake_engine_state(true)).await;
+            let (agent, fake) = agent(&engine, config).await;
+            agent
+                .shared
+                .ingest(&sse_request("general", 5, "owner", now_ms(), true))
+                .await
+                .unwrap();
+            runs_reach(&fake, 1).await;
+            assert!(
+                !posted_texts(&engine).contains(&crate::local::auth::SUBSCRIPTION_NOTE.to_string()),
+                "{kind:?}"
+            );
+        }
+    }
+
+    /// The engine's notice for an approved member's Work on a
+    /// subscription: never runs, the room hears why.
+    #[tokio::test]
+    async fn subscription_kerja_notice_refused() {
+        for config in g1_configs() {
+            let kind = config.harness;
+            let engine = kerja_engine().await;
+            let config = AgentConfig {
+                local: Some(local_policy(&engine).await),
+                ..config
+            };
+            let (agent, fake) = agent(&engine, config).await;
+            agent
+                .shared
+                .ingest(&kerja_notice("work-a", 4))
+                .await
+                .unwrap();
+            posts_reach(&engine, 1).await;
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert_eq!(fake.runs.load(Ordering::SeqCst), 0, "{kind:?}: no run");
+            assert_eq!(
+                posted_texts(&engine),
+                vec![crate::local::auth::SUBSCRIPTION_NOTE.to_string()]
+            );
+        }
+    }
+
+    /// An agent on a subscription asked for a turn in an approved member's
+    /// Work (approved while the CLI was on a key, then the service came back
+    /// on a subscription): the turn start refuses it, says why, no run.
+    #[tokio::test]
+    async fn subscription_auth_flips_after_approve_refused_at_turn_start() {
+        let engine = kerja_engine().await;
+        let local = local_policy(&engine).await;
+        let config = AgentConfig {
+            local: Some(local.clone()),
+            harness_auth: crate::local::auth::AuthMode::Subscription,
+            ..intake_config()
+        };
+        let (agent, fake) = agent(&engine, config).await;
+        let err = agent
+            .shared
+            .local_run(&local, "work-a", "go", None)
+            .await
+            .unwrap_err();
+        assert!(
+            err.downcast_ref::<crate::local::intake::Refused>()
+                .is_some(),
+            "{err}"
+        );
+        assert_eq!(fake.runs.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            posted_texts(&engine),
+            vec![crate::local::auth::SUBSCRIPTION_NOTE.to_string()]
+        );
+    }
+
+    /// durian #149: one local turn starts one grant. `begin_turn` reads
+    /// the local settings once per call, so a turn that ran it twice (the
+    /// second grant skipping G1 and TurnRefused) shows two reads.
+    #[tokio::test]
+    async fn one_local_turn_begins_one_grant() {
+        let engine = kerja_engine().await;
+        let local = local_policy(&engine).await;
+        let config = AgentConfig {
+            local: Some(local.clone()),
+            ..intake_config()
+        };
+        let (agent, fake) = agent(&engine, config).await;
+        let before = engine.state().local_settings_requests;
+        agent
+            .shared
+            .local_run(&local, "general", "go", None)
+            .await
+            .unwrap();
+        assert_eq!(fake.runs.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            engine.state().local_settings_requests - before,
+            1,
+            "begin_turn runs once per turn"
+        );
+    }
+
+    /// durian rv-ws1 L2: the owner's own mention inside a member's Work on
+    /// a subscription is refused with the G1 note, not in silence.
+    #[tokio::test]
+    async fn subscription_owner_mention_in_a_members_work_says_why() {
+        let engine = kerja_engine().await;
+        let config = AgentConfig {
+            local: Some(local_policy(&engine).await),
+            harness_auth: crate::local::auth::AuthMode::Subscription,
+            ..intake_config()
+        };
+        let (agent, fake) = agent(&engine, config).await;
+        agent
+            .shared
+            .ingest(&sse_from("work-a", 6, "owner", now_ms(), "@support-bot go"))
+            .await
+            .unwrap();
+        posts_reach(&engine, 1).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(fake.runs.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            posted_texts(&engine),
+            vec![crate::local::auth::SUBSCRIPTION_NOTE.to_string()]
+        );
+    }
+
+    /// A resume turn skips the message gate: the turn start checks G1
+    /// again.
+    #[tokio::test]
+    async fn subscription_resume_turn_rechecked() {
+        let engine = kerja_engine().await;
+        let config = AgentConfig {
+            local: Some(local_policy(&engine).await),
+            harness_auth: crate::local::auth::AuthMode::Subscription,
+            ..intake_config()
+        };
+        let (agent, fake) = agent(&engine, config).await;
+        agent.resume(&intent(&["work-a"]));
+        turns_done(&agent).await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(fake.runs.load(Ordering::SeqCst), 0);
+    }
+
+    /// On an API key a member's approved Work runs, and its run must show
+    /// the key itself (A3 tripwire flag on the policy).
+    #[tokio::test]
+    async fn api_key_member_runs() {
+        let engine = kerja_engine().await;
+        let (agent, fake) = kerja_agent(&engine, None).await;
+        assert_eq!(
+            agent.shared.config.harness_auth,
+            crate::local::auth::AuthMode::ApiKey
+        );
+        agent
+            .shared
+            .ingest(&kerja_notice("work-a", 4))
+            .await
+            .unwrap();
+        runs_reach(&fake, 1).await;
+        assert_eq!(*fake.local_require_key.lock().unwrap(), vec![true]);
+    }
+
+    /// The owner's own turn never needs the key proof.
+    #[tokio::test]
+    async fn an_owner_turn_does_not_require_the_key_proof() {
+        let engine = kerja_engine().await;
+        let (agent, fake) = kerja_agent(&engine, None).await;
+        agent
+            .shared
+            .ingest(&sse_from(
+                "general",
+                3,
+                "owner",
+                now_ms(),
+                "@support-bot hi",
+            ))
+            .await
+            .unwrap();
+        runs_reach(&fake, 1).await;
+        assert_eq!(*fake.local_require_key.lock().unwrap(), vec![false]);
+    }
+
+    /// The run killed for not showing its key: the room hears it once, the
+    /// turn is not retried as a failure.
+    #[tokio::test]
+    async fn a_run_without_key_proof_is_refused_with_a_note() {
+        let engine = kerja_engine().await;
+        let (agent, fake) = kerja_agent(&engine, None).await;
+        *fake.local_fail_key.lock().unwrap() = true;
+        let local = agent.shared.config.local.clone().unwrap();
+        let err = agent
+            .shared
+            .local_run(&local, "work-a", "go", None)
+            .await
+            .unwrap_err();
+        assert!(
+            err.downcast_ref::<crate::local::intake::Refused>()
+                .is_some(),
+            "{err}"
+        );
+        assert_eq!(
+            posted_texts(&engine),
+            vec![crate::local::auth::API_KEY_NOT_PROVEN_NOTE.to_string()]
+        );
+    }
+
+    /// doc xxd0 v6 A3: nubi's remote settings can never declare the key;
+    /// only the laptop's env decides.
+    #[tokio::test]
+    async fn remote_cannot_set_api_key() {
+        let engine = MockEngine::start(intake_engine_state(true)).await;
+        if let Some(s) = engine.state().local_settings.as_mut() {
+            s["auth_mode"] = "api_key".into();
+            s["harness_auth"] = "api_key".into();
+        }
+        let config = g1_configs().remove(0);
+        let (agent, fake) = agent(&engine, config).await;
+        agent
+            .shared
+            .ingest(&sse_request("general", 3, "bob", now_ms(), true))
+            .await
+            .unwrap();
+        posts_reach(&engine, 1).await;
+        assert_eq!(fake.runs.load(Ordering::SeqCst), 0);
+        assert!(engine.state().created_works.is_empty());
     }
 
     /// palm #93: an edited skill set changes the agent's mandate: the

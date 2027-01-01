@@ -174,6 +174,12 @@ pub trait AgentRuntime: Send + Sync {
         anyhow::bail!("this runtime cannot run a local agent")
     }
 
+    /// The shared MCP config a local turn takes the mandate-hash header
+    /// from (palm #93). None: this runtime has none, the turn is refused.
+    fn local_base_mcp_config(&self) -> Option<std::path::PathBuf> {
+        None
+    }
+
     /// Whether `run` honours [`Session`]s.
     fn supports_sessions(&self) -> bool {
         false

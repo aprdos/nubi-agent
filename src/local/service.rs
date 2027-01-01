@@ -264,6 +264,7 @@ async fn install(
         t2_allow: DEFAULT_T2_ALLOW.iter().map(|s| s.to_string()).collect(),
         t2_run_code: Vec::new(),
         secret_backend: keychain::preferred(),
+        harness_pin: None,
     };
     let _lock = settings_lock(name)?;
     let mut secret = Secret {
@@ -1272,26 +1273,29 @@ async fn run_locked(name: &str) -> anyhow::Result<()> {
             cfg.harness_path.display()
         )));
     }
-    // e2e F1: the CLI the runs will use (service.json's when it checks out,
-    // else the one on PATH) must take `--restricted`; an older one is
-    // updated by its owner, not fixed by restarting
-    let path_env = std::env::var("PATH").unwrap_or_default();
-    let harness = if integrity_ok {
-        Some(cfg.harness_path.clone())
-    } else {
-        super::detect::which("claude", &path_env)
-    };
-    let Some(harness) = harness else {
-        return Err(permanent(
-            "Harness not found: install Claude Code and log in once",
-        ));
-    };
-    match super::detect::claude_supported(&harness, &path_env).await {
-        Ok(v) => eprintln!("[nubi-agent] Claude Code {v} at {}", harness.display()),
-        Err(super::detect::ClaudeRefusal::Permanent(why)) => return Err(permanent(why)),
-        // durian #87 L3: a probe that couldn't run is retried by the
-        // service manager; nothing runs before it passes
-        Err(super::detect::ClaudeRefusal::Retry(why)) => return Err(anyhow::anyhow!(why)),
+    let (harness, supported) = local_harness(&cfg).map_err(permanent)?;
+    if harness == crate::harness::HarnessKind::Claude {
+        // e2e F1: the CLI the runs will use (service.json's when it checks out,
+        // else the one on PATH) must take `--restricted`; an older one is
+        // updated by its owner, not fixed by restarting
+        let path_env = std::env::var("PATH").unwrap_or_default();
+        let bin = if integrity_ok {
+            Some(cfg.harness_path.clone())
+        } else {
+            super::detect::which("claude", &path_env)
+        };
+        let Some(bin) = bin else {
+            return Err(permanent(
+                "Harness not found: install Claude Code and log in once",
+            ));
+        };
+        match super::detect::claude_supported(&bin, &path_env).await {
+            Ok(v) => eprintln!("[nubi-agent] Claude Code {v} at {}", bin.display()),
+            Err(super::detect::ClaudeRefusal::Permanent(why)) => return Err(permanent(why)),
+            // durian #87 L3: a probe that couldn't run is retried by the
+            // service manager; nothing runs before it passes
+            Err(super::detect::ClaudeRefusal::Retry(why)) => return Err(anyhow::anyhow!(why)),
+        }
     }
     let nubi = match crate::nubi::NubiClient::connect(&secret.url, &secret.token).await {
         Ok(n) => n,
@@ -1355,7 +1359,15 @@ async fn run_locked(name: &str) -> anyhow::Result<()> {
         runs_dir,
         plugin_dir(name, &agent_id),
         attachments,
-    );
+    )
+    .with_supported(supported);
+    // G1/A3: decided once, here, from the env the CLI will actually get
+    // (filtered like a run's, no extra pass-through in service mode); a
+    // member's Work run must then show the key itself.
+    let cli = harness.harness();
+    let child_env = crate::harness::child_env(cli.as_ref(), &[]);
+    let harness_auth = cli.auth_mode(&child_env);
+    eprintln!("[nubi-agent] local agent {name}: CLI auth {harness_auth:?} (G1)");
     eprintln!(
         "[nubi-agent] local agent {name}: {local:?}, catching up from {}",
         utc_label(since)
@@ -1373,7 +1385,8 @@ async fn run_locked(name: &str) -> anyhow::Result<()> {
         skip_permissions: false,
         live_sessions: false,
         mcp_url: Some(proxy.url()),
-        harness: crate::harness::HarnessKind::Claude,
+        harness,
+        harness_auth,
         llm_effort: Some("medium".into()),
         local: Some(Arc::new(local)),
         ..Default::default()
@@ -1387,6 +1400,39 @@ async fn run_locked(name: &str) -> anyhow::Result<()> {
     // kill the runs' own process groups.
     crate::harness::kill_all_runs();
     r
+}
+
+/// K-MULTIHARNESS: the CLI `service.json` names, if this build may run it
+/// as a local agent: a known harness with a tier mapping; other than Claude
+/// Code only with `LOCAL_MULTI_HARNESS` on and a binary pin (D5). Also the
+/// tiers to clamp turns to (None for Claude Code: its version gate is
+/// checked at setup, unchanged until WS-1b).
+pub fn local_harness(
+    cfg: &ServiceConfig,
+) -> Result<(crate::harness::HarnessKind, Option<Vec<Tier>>), String> {
+    use crate::harness::HarnessKind;
+    let kind = config::harness_kind(&cfg.harness)
+        .ok_or_else(|| format!("unknown harness {:?} in service.json", cfg.harness))?;
+    let h = kind.harness();
+    let Some(tiers) = h.local_tiers(&super::tier::LocalProbe::default()) else {
+        return Err(format!("{} can't run as a local agent yet", h.binary()));
+    };
+    if kind == HarnessKind::Claude {
+        return Ok((kind, None));
+    }
+    if !config::multi_harness_enabled() {
+        return Err(format!(
+            "{} as a local agent is not enabled (LOCAL_MULTI_HARNESS)",
+            h.binary()
+        ));
+    }
+    if cfg.harness_pin.is_none() {
+        return Err(format!(
+            "{} has no pinned binary: set it up again from the desktop",
+            h.binary()
+        ));
+    }
+    Ok((kind, Some(tiers)))
 }
 
 /// This process's pid in the pid file while it runs.
@@ -1764,6 +1810,25 @@ mod tests {
             t2_allow: DEFAULT_T2_ALLOW.iter().map(|s| s.to_string()).collect(),
             t2_run_code: vec![],
             secret_backend: Backend::File,
+            harness_pin: None,
+        }
+    }
+
+    /// K-MULTIHARNESS: Claude Code starts as before; a CLI without a tier
+    /// mapping, or a name nubi does not know, never starts (WS-1: none but
+    /// Claude has a mapping, whatever LOCAL_MULTI_HARNESS says).
+    #[test]
+    fn only_a_harness_with_a_tier_mapping_starts() {
+        let home = std::env::temp_dir();
+        let c = cfg(&home);
+        let (kind, supported) = local_harness(&c).unwrap();
+        assert_eq!(kind, crate::harness::HarnessKind::Claude);
+        assert!(supported.is_none(), "Claude keeps its setup-time gate");
+        for name in ["codex", "opencode", "gemini", "bogus"] {
+            let mut c = cfg(&home);
+            c.harness = name.into();
+            c.harness_pin = Some(vec![]);
+            assert!(local_harness(&c).is_err(), "{name}");
         }
     }
 

@@ -225,11 +225,14 @@ fn claude_full(
         local_run: Some(RunPolicy {
             tier,
             claude: tier_args,
+            harness_args: None,
             mcp_config,
             workdir: cwd.clone(),
             // production passes the attachments folder (L7, L10)
             add_dirs: vec![f.root.join("attachments")],
             plugin_dir: Some(f.plugin.clone()),
+            require_api_key: false,
+            program: None,
         }),
         ..Default::default()
     };
