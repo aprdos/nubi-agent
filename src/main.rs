@@ -665,6 +665,7 @@ fn infer_provider(base_url: Option<&str>, harness: HarnessKind, model: Option<&s
             HarnessKind::Opencode => "opencode",
             HarnessKind::Amp => "amp",
             HarnessKind::Copilot => "copilot",
+            HarnessKind::Agy => "google",
         }
         .to_string();
     };

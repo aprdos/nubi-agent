@@ -215,12 +215,22 @@ touched.
 | `opencode` | `opencode run` | `AGENTS.md` | `instructions` | per room (`--session`) | provider `baseURL` / `apiKey`; needs `--model provider/model` |
 | `amp` | `amp -x` | `AGENTS.md` | leads the prompt | — | not supported / `AMP_API_KEY` |
 | `copilot` | `copilot -p` | `AGENTS.md` | leads the prompt | — | `COPILOT_PROVIDER_BASE_URL` / `COPILOT_PROVIDER_API_KEY` |
+| `agy` | `agy --no-server -p` | `AGENTS.md` | leads the prompt | per room (`--conversation`) | `GOOGLE_GEMINI_BASE_URL` / `GEMINI_API_KEY` (with `modelProvider: gemini`) |
 
 <details>
 <summary><b>Notes per harness</b></summary>
 
 <br>
 
+- agy loads MCP servers only from a config file, so in normal mode the
+  nubi server and its agent token are written to
+  `<workspace>/.agents/mcp_config.json` (0600): agy has no env
+  interpolation for headers. The session settings deny agy reading that
+  file and writing anything under `.agents/`. Normal mode also lists the
+  workspace in `trustedWorkspaces` (headless cannot answer the trust
+  prompt), so hooks, plugins and MCP servers in `.agents/` load on every
+  turn, like other harnesses' project files; anything placed there outside
+  agy (by the owner or another tool) runs on the agent's next turn.
 - Claude Code runs with a JSON output format and a reply schema, so the
   harness learns whether a run failed, how many model turns it took, what it
   cost, and who the reply is for. Other CLIs return plain text, which is
