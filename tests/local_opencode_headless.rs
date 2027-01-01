@@ -504,6 +504,7 @@ impl Turn<'_> {
             kerja: false,
             proxy_mcp: mcp_url.clone(),
             run_dir: run_dir.clone(),
+            ..Default::default()
         };
         let args = oc::tier_args(tier, &ctx, &env_of).expect("tier args");
         let nonce = format!("NONCE-{}", uuid::Uuid::new_v4().simple());

@@ -185,6 +185,7 @@ fn ctx(f: &Fixture, tier: Tier, kerja: bool) -> TierCtx {
         kerja,
         proxy_mcp: String::new(),
         run_dir: f.run.clone(),
+        ..Default::default()
     }
 }
 

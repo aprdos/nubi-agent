@@ -406,10 +406,28 @@ pub fn protected_names() -> &'static [&'static str] {
 }
 
 /// Whether one path component is a protected name in any case spelling.
+/// rv-ws2 round 2 N4: the non-ASCII characters that case-insensitive
+/// volumes (APFS, NTFS, ext4 casefold) fold to an ASCII letter: `ſ` (U+017F)
+/// to `s`, the Kelvin sign `K` (U+212A) to `k`. `.mcp.jſon` is `.mcp.json`
+/// there.
+pub const ASCII_FOLDS: &[(char, char)] = &[('\u{17F}', 's'), ('\u{212A}', 'k')];
+
+/// `c` with [`ASCII_FOLDS`] applied, lower-cased if ASCII.
+pub fn fold_char(c: char) -> char {
+    ASCII_FOLDS
+        .iter()
+        .find(|(u, _)| *u == c)
+        .map(|(_, a)| *a)
+        .unwrap_or(c.to_ascii_lowercase())
+}
+
+/// Whether one path component is a protected name in any case spelling,
+/// including the non-ASCII letters a volume folds to ASCII (N4).
 pub fn is_protected_name(component: &str) -> bool {
+    let folded: String = component.chars().map(fold_char).collect();
     protected_names()
         .iter()
-        .any(|n| n.eq_ignore_ascii_case(component))
+        .any(|n| n.eq_ignore_ascii_case(&folded))
 }
 
 /// Every ASCII case spelling of `name` (`.git` -> `.git`, `.Git`, ...,
@@ -463,6 +481,9 @@ pub struct LocalProbe {
     pub self_test_ok: Option<bool>,
     /// Owner config the CLI would load that widens permissions (agy D4).
     pub owner_config_flags: Vec<String>,
+    /// sha256 of the native binary that runs (Codex): D9 accepts a
+    /// recorded binary, not a `--version` string (rv-ws2 L2).
+    pub binary_sha256: Option<String>,
 }
 
 /// Everything a harness needs to render one turn's tier. The nonce never
@@ -484,13 +505,23 @@ pub struct TierCtx {
     /// The local MCP proxy URL (no token).
     pub proxy_mcp: String,
     pub run_dir: std::path::PathBuf,
+    /// T2 in a repo: what `nubi-git` executes (the nubi-agent binary and
+    /// git), for CLIs whose sandbox must be told to let them be read
+    /// (Codex). Empty otherwise.
+    pub exec_read: Vec<std::path::PathBuf>,
+    /// Codex T1/T2 (rv-ws2 round 2 L10, palm #134): the turn's own scratch
+    /// folder, writable and the run's TMPDIR. None elsewhere.
+    pub scratch: Option<std::path::PathBuf>,
 }
 
-/// Codex tier args (WS-2). No mapping yet: never produced.
+/// Codex tier args (WS-2, [`super::codex::codex_args`]): flags and `-c`
+/// overrides after `codex exec`, env for the run, and a note appended to
+/// the developer instructions.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CodexTierArgs {
     pub args: Vec<String>,
     pub env: Vec<(String, String)>,
+    pub note: Option<String>,
 }
 
 /// OpenCode tier args (WS-3, `crate::harness::opencode_local`): the
@@ -786,6 +817,9 @@ mod tests {
             ".gemini",
             ".claude",
             ".MCP.json",
+            ".mcp.j\u{17F}on",
+            ".MCP.J\u{17F}ON",
+            ".agent\u{17F}",
         ] {
             assert!(is_protected_name(n), "{n}");
         }

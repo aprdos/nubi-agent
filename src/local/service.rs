@@ -55,6 +55,11 @@ enum Cmd {
         /// its own through SMAppService)
         #[arg(long)]
         no_autostart: bool,
+        /// The coding CLI the agent runs (K-MULTIHARNESS): `claude`, or
+        /// with LOCAL_MULTI_HARNESS on a CLI with a proven tier mapping
+        /// (`codex`), pinned to the binary found now (D5)
+        #[arg(long, default_value = "claude")]
+        harness: String,
     },
     /// Stop, remove autostart, forget the token (revoke it in nubi too)
     Uninstall {
@@ -134,7 +139,8 @@ pub async fn main(argv: Vec<std::ffi::OsString>) -> i32 {
             url,
             mcp_url,
             no_autostart,
-        } => install(&name, &owner, &url, mcp_url, no_autostart).await,
+            harness,
+        } => install(&name, &owner, &url, mcp_url, no_autostart, &harness).await,
         Cmd::Uninstall { name } => uninstall(&name),
         Cmd::Status { name, harnesses } => {
             print_json(&status(&name, harnesses).await);
@@ -230,33 +236,87 @@ fn default_workdir(name: &str) -> anyhow::Result<Workdir> {
     })
 }
 
+/// The CLI `harness` names, found on `path_env` and, other than Claude
+/// Code, checked and pinned now (D5, N1): a proven tier mapping, the
+/// rollout flag, the files it executes, and its self-test (D3/D9). What a
+/// later turn compares against; only a new setup (OS-confirmed) re-pins.
+pub fn find_and_pin(
+    harness: &str,
+    path_env: &str,
+) -> anyhow::Result<(PathBuf, Option<Vec<super::pin::PinnedBin>>)> {
+    use crate::harness::HarnessKind;
+    let kind = config::harness_kind(harness)
+        .ok_or_else(|| anyhow::anyhow!("unknown harness {harness:?}"))?;
+    let h = kind.harness();
+    let path = super::detect::which(h.binary(), path_env).ok_or_else(|| {
+        anyhow::anyhow!("Harness not found: install {} and log in once", h.binary())
+    })?;
+    if kind == HarnessKind::Claude {
+        return Ok((path, None));
+    }
+    if !config::multi_harness_enabled() {
+        anyhow::bail!(
+            "{} as a local agent is not enabled (LOCAL_MULTI_HARNESS)",
+            h.binary()
+        );
+    }
+    if !h.has_local_mapping() {
+        anyhow::bail!("{} can't run as a local agent yet", h.binary());
+    }
+    // Pinned first, then the self-test, then the pinned files checked again
+    // (rv-ws2 L3): a swap between the two is caught, never pinned untested.
+    let files = h.executed_binaries(&path).map_err(anyhow::Error::msg)?;
+    let pin = super::pin::pin(&files).map_err(anyhow::Error::msg)?;
+    h.self_test(&path, &super::tier::TierCtx::default())
+        .map_err(anyhow::Error::msg)?;
+    let now = h.executed_binaries(&path).map_err(anyhow::Error::msg)?;
+    super::pin::PinCache::default()
+        .verify(&pin, &now)
+        .map_err(|e| anyhow::anyhow!("{} changed during setup: {e}", h.binary()))?;
+    if h.local_tiers(&h.local_probe(&path)).is_none() {
+        anyhow::bail!(
+            "{} {}: this version is not proven to hold any tier here",
+            h.binary(),
+            path.display()
+        );
+    }
+    Ok((path, Some(pin)))
+}
+
 async fn install(
     name: &str,
     owner: &str,
     url: &str,
     mcp_url: Option<String>,
     no_autostart: bool,
+    harness: &str,
 ) -> anyhow::Result<()> {
     check_name(name)?;
     if !crate::agent::is_room_id(owner) {
         anyhow::bail!("--owner is not an agent id");
     }
+    let (path_env, _) = super::detect::login_path().await;
+    // Checked before the token is read: nothing is stored for a CLI that
+    // cannot run.
+    let (harness_path, harness_pin) = {
+        let (h, p) = (harness.to_string(), path_env.clone());
+        tokio::task::spawn_blocking(move || find_and_pin(&h, &p)).await??
+    };
     let token = read_token_stdin()?;
     let nubi = crate::nubi::NubiClient::connect(url, &token).await?;
-    let (path_env, _) = super::detect::login_path().await;
-    let harness_path = super::detect::which("claude", &path_env)
-        .ok_or_else(|| anyhow::anyhow!("Harness not found: install Claude Code and log in once"))?;
-    // e2e F1: an old CLI would install fine and fail on the first request
-    super::detect::claude_supported(&harness_path, &path_env)
-        .await
-        .map_err(|e| anyhow::anyhow!("{}", e.message()))?;
+    if config::harness_kind(harness) == Some(crate::harness::HarnessKind::Claude) {
+        // e2e F1: an old CLI would install fine and fail on the first request
+        super::detect::claude_supported(&harness_path, &path_env)
+            .await
+            .map_err(|e| anyhow::anyhow!("{}", e.message()))?;
+    }
     let mut cfg = ServiceConfig {
         version: CONFIG_VERSION,
         name: name.to_string(),
         agent_id: nubi.agent_id().to_string(),
         owner: owner.to_string(),
         url: url.to_string(),
-        harness: "claude".into(),
+        harness: harness.to_string(),
         harness_path,
         path_env,
         max_tier: Tier::T0,
@@ -264,7 +324,7 @@ async fn install(
         t2_allow: DEFAULT_T2_ALLOW.iter().map(|s| s.to_string()).collect(),
         t2_run_code: Vec::new(),
         secret_backend: keychain::preferred(),
-        harness_pin: None,
+        harness_pin,
     };
     let _lock = settings_lock(name)?;
     let mut secret = Secret {
@@ -637,6 +697,8 @@ pub struct SetChange {
 pub struct ResetTo {
     pub default_workdir: Workdir,
     pub harness_path: PathBuf,
+    /// None for Claude Code (unpinned until WS-1b).
+    pub harness_pin: Option<Vec<super::pin::PinnedBin>>,
     pub path_env: String,
 }
 
@@ -655,6 +717,7 @@ pub fn apply_change(
         cfg.t2_allow = DEFAULT_T2_ALLOW.iter().map(|s| s.to_string()).collect();
         cfg.t2_run_code.clear();
         cfg.harness_path = r.harness_path;
+        cfg.harness_pin = r.harness_pin;
         cfg.path_env = r.path_env;
         // Signing a new hash is a decision: ask
         widened = true;
@@ -748,7 +811,32 @@ pub fn describe_security(cfg: &ServiceConfig) -> String {
             cfg.t2_run_code.join(" | ")
         ));
     }
+    // Every pinned file by realpath and sha256 (rv-ws2 L7): a swapped
+    // native binary behind the same path shows here.
+    if let Some(pins) = &cfg.harness_pin {
+        let files: Vec<String> = pins
+            .iter()
+            .map(|p| format!("{} sha256 {}", p.realpath.display(), p.sha256))
+            .collect();
+        s.push_str(&format!("; pinned {}", files.join(", ")));
+    }
     s
+}
+
+/// The `--version` line of the binary a turn spawns for `cfg`'s CLI, for
+/// the confirmation (rv-ws2 L7). None when it does not answer.
+fn harness_version(cfg: &ServiceConfig) -> Option<String> {
+    let kind = config::harness_kind(&cfg.harness)?;
+    let program = kind.harness().local_program(&cfg.harness_path);
+    let mut cmd = std::process::Command::new(program);
+    cmd.arg("--version");
+    let out =
+        super::proc::output_timeout(&mut cmd, None, std::time::Duration::from_secs(10)).ok()?;
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .next()
+        .map(|l| l.trim().to_string())
+        .filter(|l| !l.is_empty())
 }
 
 fn set(name: &str, ch: SetChange) -> anyhow::Result<()> {
@@ -765,11 +853,13 @@ fn set(name: &str, ch: SetChange) -> anyhow::Result<()> {
         let path_env = super::detect::login_path_blocking().unwrap_or_else(|| {
             super::detect::absolute_only(&std::env::var("PATH").unwrap_or_default())
         });
-        let harness_path = super::detect::which("claude", &path_env)
-            .ok_or_else(|| anyhow::anyhow!("Harness not found: install Claude Code"))?;
+        // The same CLI, found and (other than Claude Code) pinned again:
+        // the confirm below is the owner's OK to the new pin (D5).
+        let (harness_path, harness_pin) = find_and_pin(&cfg.harness, &path_env)?;
         Some(ResetTo {
             default_workdir: default_workdir(name)?,
             harness_path,
+            harness_pin,
             path_env,
         })
     } else {
@@ -787,10 +877,17 @@ fn set(name: &str, ch: SetChange) -> anyhow::Result<()> {
         cfg.secret_backend = keychain::preferred();
     }
     if widened {
+        let version = if ch.reset_security {
+            harness_version(&cfg)
+                .map(|v| format!("; version {v}"))
+                .unwrap_or_default()
+        } else {
+            String::new()
+        };
         super::osauth::confirm(
             name,
             &format!(
-                "allow the nubi agent \"{name}\" on this computer: {}",
+                "allow the nubi agent \"{name}\" on this computer: {}{version}",
                 describe_security(&cfg)
             ),
         )?;
@@ -1273,7 +1370,15 @@ async fn run_locked(name: &str) -> anyhow::Result<()> {
             cfg.harness_path.display()
         )));
     }
-    let (harness, supported) = local_harness(&cfg).map_err(permanent)?;
+    let (harness, supported) = {
+        // The probe runs the CLI (version, sandbox, self-test): off the
+        // async runtime.
+        let c = cfg.clone();
+        tokio::task::spawn_blocking(move || local_harness(&c))
+            .await
+            .map_err(|e| permanent(e.to_string()))?
+            .map_err(permanent)?
+    };
     if harness == crate::harness::HarnessKind::Claude {
         // e2e F1: the CLI the runs will use (service.json's when it checks out,
         // else the one on PATH) must take `--restricted`; an older one is
@@ -1414,11 +1519,14 @@ pub fn local_harness(
     let kind = config::harness_kind(&cfg.harness)
         .ok_or_else(|| format!("unknown harness {:?} in service.json", cfg.harness))?;
     let h = kind.harness();
-    let Some(tiers) = h.local_tiers(&super::tier::LocalProbe::default()) else {
-        return Err(format!("{} can't run as a local agent yet", h.binary()));
-    };
     if kind == HarnessKind::Claude {
+        if h.local_tiers(&super::tier::LocalProbe::default()).is_none() {
+            return Err(format!("{} can't run as a local agent yet", h.binary()));
+        }
         return Ok((kind, None));
+    }
+    if !h.has_local_mapping() {
+        return Err(format!("{} can't run as a local agent yet", h.binary()));
     }
     if !config::multi_harness_enabled() {
         return Err(format!(
@@ -1426,12 +1534,27 @@ pub fn local_harness(
             h.binary()
         ));
     }
-    if cfg.harness_pin.is_none() {
+    let Some(pin) = cfg.harness_pin.as_ref() else {
         return Err(format!(
             "{} has no pinned binary: set it up again from the desktop",
             h.binary()
         ));
-    }
+    };
+    // rv-ws2 round 2 L4: the pinned files are checked before anything of
+    // the install runs (version, sandbox, self-test).
+    let now = h.executed_binaries(&cfg.harness_path)?;
+    super::pin::PinCache::default()
+        .verify(pin, &now)
+        .map_err(|e| format!("{}: {e}; confirm it again on the desktop", h.binary()))?;
+    // The tiers this install proves: its version, native binary, sandbox
+    // and self-test, probed now (rv-ws2 L4: an unknown version gets none).
+    let Some(tiers) = h.local_tiers(&h.local_probe(&cfg.harness_path)) else {
+        return Err(format!(
+            "{} at {}: this version is not proven to hold any tier here",
+            h.binary(),
+            cfg.harness_path.display()
+        ));
+    };
     Ok((kind, Some(tiers)))
 }
 
@@ -1976,6 +2099,7 @@ mod tests {
             Some(ResetTo {
                 default_workdir: wd.clone(),
                 harness_path: "/usr/bin/claude".into(),
+                harness_pin: None,
                 path_env: "/usr/bin".into(),
             }),
         )

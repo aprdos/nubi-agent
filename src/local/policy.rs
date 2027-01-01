@@ -50,8 +50,12 @@ pub struct TurnGrant {
     /// A kerja run's fresh check (durian #85 L3): the runner stops the run
     /// as soon as it fails.
     pub recheck: Option<super::intake::Recheck>,
+    /// rv-ws2 round 2 L5: the folder capped the turn below its tier; one
+    /// line for the room (once an hour), so the owner knows why.
+    pub capped_note: Option<String>,
     /// A kerja run's steps (its own, in progress when it started).
     pub kerja: Option<super::intake::KerjaScope>,
+    _scratch: Option<super::codex::ScratchDir>,
     _grant: GrantGuard,
     dir: PathBuf,
 }
@@ -138,7 +142,7 @@ pub struct LocalAgent {
     /// (Claude Code, whose version gate is checked at setup, unchanged
     /// until WS-1b).
     supported: Option<Vec<Tier>>,
-    pin_cache: super::pin::PinCache,
+    pin_cache: std::sync::Arc<super::pin::PinCache>,
 }
 
 /// The laptop's limits for one turn.
@@ -184,12 +188,9 @@ impl LocalAgent {
     ) -> Self {
         sweep_runs(&runs_dir);
         let harness = super::config::harness_kind(&cfg.harness).unwrap_or(HarnessKind::Claude);
-        let supported = (harness != HarnessKind::Claude).then(|| {
-            harness
-                .harness()
-                .local_tiers(&tier::LocalProbe::default())
-                .unwrap_or_default()
-        });
+        // Until `service run` sets what the install proved
+        // ([`Self::with_supported`]), another CLI gets the Chat floor only.
+        let supported = (harness != HarnessKind::Claude).then(Vec::new);
         Self {
             harness,
             supported,
@@ -224,36 +225,17 @@ impl LocalAgent {
     /// D5/N1: the files the CLI runs now are the pinned ones. No pin:
     /// fine for Claude Code (installs from before the pin), refused for
     /// any other CLI. A rehash (size, mtime or ctime moved) also runs the
-    /// CLI's self-test.
-    fn check_pin(&self, limits: &Limits) -> Result<(), String> {
-        let cfg = &limits.cfg;
-        if super::config::harness_kind(&cfg.harness) != Some(self.harness) {
-            return Err(format!("unknown or changed harness {:?}", cfg.harness));
-        }
-        let h = self.harness.harness();
-        // A pin from a file that failed its hash check proves nothing
-        // (durian rv-ws1 L3): another CLI does not run at all; Claude Code
-        // runs as before a pin existed (at Chat, by name).
-        if !limits.integrity_ok {
-            if self.harness == HarnessKind::Claude {
-                return Ok(());
-            }
-            return Err(format!(
-                "{}: service.json failed its hash check, the pin cannot be trusted",
-                h.binary()
-            ));
-        }
-        let Some(pins) = &cfg.harness_pin else {
-            if self.harness == HarnessKind::Claude {
-                return Ok(());
-            }
-            return Err(format!("{} has no pinned binary", h.binary()));
-        };
-        let now = h.executed_binaries(&cfg.harness_path)?;
-        if self.pin_cache.verify(pins, &now)? {
-            h.self_test(&cfg.harness_path, &tier::TierCtx::default())?;
-        }
-        Ok(())
+    /// CLI's self-test, and the new stamps are kept only once it passed
+    /// (durian rv-ws2 M1). Runs on a blocking thread: a self-test can take
+    /// tens of seconds (rv-ws2 L12).
+    async fn check_pin(&self, limits: &Limits) -> Result<(), String> {
+        let cfg = limits.cfg.clone();
+        let integrity_ok = limits.integrity_ok;
+        let kind = self.harness;
+        let cache = self.pin_cache.clone();
+        tokio::task::spawn_blocking(move || check_pin(kind, &cfg, integrity_ok, &cache))
+            .await
+            .map_err(|e| format!("pin check: {e}"))?
     }
 
     pub fn max_tier(&self) -> Tier {
@@ -468,6 +450,41 @@ async fn kerja_scope_at(
     }
 }
 
+/// [`LocalAgent::check_pin`]'s work, off the async runtime.
+fn check_pin(
+    kind: HarnessKind,
+    cfg: &ServiceConfig,
+    integrity_ok: bool,
+    cache: &super::pin::PinCache,
+) -> Result<(), String> {
+    if super::config::harness_kind(&cfg.harness) != Some(kind) {
+        return Err(format!("unknown or changed harness {:?}", cfg.harness));
+    }
+    let h = kind.harness();
+    // A pin from a file that failed its hash check proves nothing
+    // (durian rv-ws1 L3): another CLI does not run at all; Claude Code
+    // runs as before a pin existed (at Chat, by name).
+    if !integrity_ok {
+        if kind == HarnessKind::Claude {
+            return Ok(());
+        }
+        return Err(format!(
+            "{}: service.json failed its hash check, the pin cannot be trusted",
+            h.binary()
+        ));
+    }
+    let Some(pins) = &cfg.harness_pin else {
+        if kind == HarnessKind::Claude {
+            return Ok(());
+        }
+        return Err(format!("{} has no pinned binary", h.binary()));
+    };
+    let now = h.executed_binaries(&cfg.harness_path)?;
+    cache.check(pins, &now, || {
+        h.self_test(&cfg.harness_path, &tier::TierCtx::default())
+    })
+}
+
 impl LocalAgent {
     /// Work out the turn's tier and write its nonce config.
     /// `base_config` is the harness's shared MCP config (proxy URL, no token).
@@ -480,7 +497,7 @@ impl LocalAgent {
         mandate: Option<&str>,
     ) -> anyhow::Result<TurnGrant> {
         let limits = self.limits().await;
-        if let Err(why) = self.check_pin(&limits) {
+        if let Err(why) = self.check_pin(&limits).await {
             eprintln!("[nubi-agent] {room}: not run, {why}");
             return Err(TurnRefused(PIN_CHANGED_NOTE.into()).into());
         }
@@ -592,6 +609,27 @@ impl LocalAgent {
             Some(p) => p,
             None => self.chat_dir(&dir)?,
         };
+        // What only this folder, now, can tell (rv-ws2 M5/M6: Codex on
+        // Linux, a protected name below the glob scan depth or a
+        // case-insensitive volume).
+        // A folder walk of up to 200k entries and a probe file: off the
+        // async runtime (rv-ws2 round 2 L5). A failed task runs at T0 at most.
+        let kind = self.harness;
+        let (want, wd) = (tier, workdir.clone());
+        let capped = tokio::task::spawn_blocking(move || kind.harness().cap_tier(want, &wd))
+            .await
+            .unwrap_or(want.min(Tier::T0));
+        let mut capped_note = None;
+        if capped < tier {
+            eprintln!("[nubi-agent] {room}: the CLI can't hold {tier} in this folder: running at {capped}");
+            capped_note = Some(format!(
+                "Running at {capped}, not {tier}: {} can't keep this folder's protected files \
+(.git and agent configs) read-only here, e.g. one sits deeper than it checks or the volume \
+ignores case.",
+                self.harness.harness().binary()
+            ));
+            tier = capped;
+        }
         let repo = tier::git_repo_root(&workdir).map(Path::to_path_buf);
 
         let grant = self.proxy.grant(Grant {
@@ -640,6 +678,45 @@ impl LocalAgent {
         } else {
             &limits.cfg.t2_run_code
         };
+        // The run's PATH: the signed one whenever the hash checks out now,
+        // even if the keychain was locked at boot and the service took the
+        // login shell's (round 4 L5).
+        let base_path = if limits.integrity_ok {
+            super::service::signed_path(&limits.cfg)
+        } else {
+            std::env::var("PATH").unwrap_or_default()
+        };
+        // T2 in a repo: git by absolute path from the signed PATH, never
+        // from a folder the run can write (round 5 L5).
+        let t2_git = match (tier, repo.as_deref()) {
+            (Tier::T2, Some(repo)) => {
+                let mut writable: Vec<PathBuf> = self.attachments_dir.iter().cloned().collect();
+                writable.push(repo.to_path_buf());
+                writable.push(self.runs_dir.clone());
+                super::gitwrap::find_git(&base_path, &writable)
+            }
+            _ => None,
+        };
+        let exec_read = match &t2_git {
+            Some(git) => {
+                let mut v = vec![git.clone()];
+                v.extend(super::gitwrap::self_exe().ok());
+                v
+            }
+            None => Vec::new(),
+        };
+        // rv-ws2 round 2 L10 (palm #134): a Codex T1/T2 turn gets its own
+        // scratch folder as TMPDIR, removed with the grant.
+        let scratch = match (self.harness, tier) {
+            (HarnessKind::Codex, Tier::T1 | Tier::T2) => {
+                let turn = dir
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                Some(super::codex::ScratchDir::create(&self.runs_dir, &turn)?)
+            }
+            _ => None,
+        };
         let ctx = tier::TierCtx {
             workdir: workdir.clone(),
             attachments: self.attachments_dir.iter().cloned().collect(),
@@ -649,8 +726,10 @@ impl LocalAgent {
             kerja: kerja.is_some(),
             proxy_mcp: proxy_url.clone(),
             run_dir: dir.clone(),
+            exec_read,
+            scratch: scratch.as_ref().map(|s| s.path().to_path_buf()),
         };
-        let (mut claude, harness_args) = match harness.tier_args(tier, &ctx) {
+        let (mut claude, mut harness_args) = match harness.tier_args(tier, &ctx) {
             Some(tier::TierArgs::Claude(c)) => (c, None),
             Some(other) => (ClaudeTierArgs::default(), Some(other)),
             None => {
@@ -672,49 +751,39 @@ impl LocalAgent {
                 None => note,
             });
         }
-        // The run's PATH: the signed one whenever the hash checks out now,
-        // even if the keychain was locked at boot and the service took the
-        // login shell's (round 4 L5).
-        let base_path = if limits.integrity_ok {
-            super::service::signed_path(&limits.cfg)
-        } else {
-            std::env::var("PATH").unwrap_or_default()
-        };
         // T2 in a repo: `nubi-git` first on PATH, from the run's own folder
         // (round 4 M1/M2).
         let path = match (tier, repo.as_deref()) {
-            (Tier::T2, Some(repo)) => {
-                let attachments: Vec<PathBuf> = self.attachments_dir.iter().cloned().collect();
-                let mut writable = attachments.clone();
-                writable.push(repo.to_path_buf());
-                writable.push(self.runs_dir.clone());
-                // git by absolute path from the signed PATH, never from a
-                // folder the run can write (round 5 L5).
-                match super::gitwrap::find_git(&base_path, &writable) {
-                    Some(git) => {
-                        let bin = dir.join("bin");
-                        create_private_dir(&bin)?;
-                        super::gitwrap::install(
-                            &bin,
-                            &super::gitwrap::self_exe()?,
-                            &git,
-                            repo,
-                            &attachments,
-                        )?;
-                        super::gitwrap::path_with(&bin, &base_path)
-                    }
-                    None => {
-                        eprintln!(
-                            "[nubi-agent] no git on the signed PATH outside the work folder; \
-                             T2 runs without git"
-                        );
-                        base_path
-                    }
+            (Tier::T2, Some(repo)) => match &t2_git {
+                Some(git) => {
+                    let attachments: Vec<PathBuf> = self.attachments_dir.iter().cloned().collect();
+                    let bin = dir.join("bin");
+                    create_private_dir(&bin)?;
+                    super::gitwrap::install(
+                        &bin,
+                        &super::gitwrap::self_exe()?,
+                        git,
+                        repo,
+                        &attachments,
+                    )?;
+                    super::gitwrap::path_with(&bin, &base_path)
                 }
-            }
+                None => {
+                    eprintln!(
+                        "[nubi-agent] no git on the signed PATH outside the work folder; \
+                         T2 runs without git"
+                    );
+                    base_path
+                }
+            },
             _ => base_path,
         };
-        claude.env.push(("PATH".into(), path));
+        match harness_args.as_mut() {
+            Some(tier::TierArgs::Codex(a)) => a.env.push(("PATH".into(), path)),
+            Some(tier::TierArgs::OpenCode(a)) => a.env.push(("PATH".into(), path)),
+            Some(tier::TierArgs::Agy(a)) => a.env.push(("PATH".into(), path)),
+            Some(tier::TierArgs::Claude(_)) | None => claude.env.push(("PATH".into(), path)),
+        }
         Ok(TurnGrant {
             policy: RunPolicy {
                 tier,
@@ -725,11 +794,15 @@ impl LocalAgent {
                 add_dirs: self.attachments_dir.iter().cloned().collect(),
                 plugin_dir: self.plugin_dir.clone(),
                 require_api_key: kerja.is_some(),
-                program: limits.integrity_ok.then(|| limits.cfg.harness_path.clone()),
+                program: limits
+                    .integrity_ok
+                    .then(|| harness.local_program(&limits.cfg.harness_path)),
             },
             owner_private,
             recheck,
+            capped_note,
             kerja,
+            _scratch: scratch,
             _grant: grant,
             dir,
         })
@@ -782,11 +855,13 @@ fn create_private_dir(dir: &Path) -> std::io::Result<()> {
     b.create(dir)
 }
 
-/// Remove the `run-*` folders a killed process left behind.
+/// Remove the `run-*` and scratch folders a killed process left behind.
 pub fn sweep_runs(runs_dir: &Path) {
     if let Ok(entries) = std::fs::read_dir(runs_dir) {
         for e in entries.flatten() {
-            if e.file_name().to_string_lossy().starts_with("run-") {
+            let n = e.file_name();
+            let n = n.to_string_lossy();
+            if n.starts_with("run-") || n == super::codex::SCRATCH_PARENT {
                 let _ = std::fs::remove_dir_all(e.path());
             }
         }

@@ -456,6 +456,7 @@ mod tests {
             kerja: false,
             proxy_mcp: "http://127.0.0.1:1/mcp".into(),
             run_dir: PathBuf::from("/tmp/run"),
+            ..Default::default()
         }
     }
 

@@ -31,6 +31,19 @@ pub struct HarnessReport {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
     pub tiers: Vec<Tier>,
+    /// Whether this install is offered as a local agent at all (rv-ws2
+    /// L5). `tiers: []` with `offered: true` is Chat only; `offered: false`
+    /// is not offered (version, binary or self-test not proven).
+    pub offered: bool,
+    /// The CLI's OS sandbox works on this computer (Codex); null when the
+    /// CLI has none or it was not checked.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sandbox_ok: Option<bool>,
+    /// The CLI's model-free config self-test (D3/N2) itself passed; null
+    /// when not run. A recorded binary may still be offered when it fails
+    /// (D9): `offered` says so, not this.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub self_test_ok: Option<bool>,
     /// G1: `subscription` (only the owner may trigger it) or `api_key`,
     /// never from a credential file. A **hint** only (durian rv-ws1 L7):
     /// told from the env of whatever ran `detect` (the desktop), filtered
@@ -276,9 +289,7 @@ async fn probe(kind: HarnessKind, path_env: &str, home: Option<&Path>) -> Harnes
     let harness = kind.harness();
     // K-MULTIHARNESS: a CLI is offered only with a proven tier mapping, and
     // (other than Claude Code) only with the rollout flag on.
-    let mapped = harness
-        .local_tiers(&super::tier::LocalProbe::default())
-        .is_some();
+    let mapped = harness.has_local_mapping();
     let selectable =
         mapped && (kind == HarnessKind::Claude || super::config::multi_harness_enabled());
     let mut r = HarnessReport {
@@ -292,6 +303,9 @@ async fn probe(kind: HarnessKind, path_env: &str, home: Option<&Path>) -> Harnes
         login_check: None,
         error: None,
         tiers: Vec::new(),
+        offered: false,
+        sandbox_ok: None,
+        self_test_ok: None,
         auth_mode: harness.auth_mode(&crate::harness::child_env(harness.as_ref(), &[])),
     };
     let Some(path) = which(harness.binary(), path_env) else {
@@ -306,10 +320,7 @@ async fn probe(kind: HarnessKind, path_env: &str, home: Option<&Path>) -> Harnes
         r.login_check = Some(format!("{} {}", harness.binary(), argv.join(" ")));
         match run_probe(&path, argv, path_env).await {
             Ok((ok, out)) => {
-                r.logged_in = serde_json::from_str::<serde_json::Value>(out.trim())
-                    .ok()
-                    .and_then(|v| v["loggedIn"].as_bool())
-                    .or(Some(ok));
+                r.logged_in = harness.login_state(ok, &out);
             }
             Err(e) => {
                 r.error.get_or_insert(e);
@@ -323,7 +334,11 @@ async fn probe(kind: HarnessKind, path_env: &str, home: Option<&Path>) -> Harnes
                 r.login_check = Some("keychain item present".into());
             }
         }
-    } else if let Some(home) = home {
+    }
+    // No status command, or one whose answer could not be read (Codex
+    // exits 0 either way): whether the CLI's login file exists, never
+    // what is in it (D11).
+    if let (None, Some(home)) = (r.logged_in, home) {
         let files = credential_files(kind);
         if !files.is_empty() {
             let present = files.iter().any(|f| home.join(f).exists());
@@ -336,12 +351,35 @@ async fn probe(kind: HarnessKind, path_env: &str, home: Option<&Path>) -> Harnes
         }
     }
     if selectable {
-        let probe = super::tier::LocalProbe {
-            version: r.version.clone(),
-            logged_in: r.logged_in,
-            ..Default::default()
+        let probe = if kind == HarnessKind::Claude {
+            // Claude Code's version gate stays as it was until WS-1b.
+            super::tier::LocalProbe {
+                version: r.version.clone(),
+                logged_in: r.logged_in,
+                ..Default::default()
+            }
+        } else {
+            // Version, native binary, sandbox and the config self-test
+            // alone (D3/N2), as the service probes them at start.
+            let bin = path.clone();
+            let mut p = tokio::task::spawn_blocking(move || {
+                let h = kind.harness();
+                let mut p = h.local_probe(&bin);
+                if p.self_test_ok.is_none() {
+                    p.self_test_ok = Some(h.config_self_test(&bin).is_ok());
+                }
+                p
+            })
+            .await
+            .unwrap_or_default();
+            p.logged_in = r.logged_in;
+            r.sandbox_ok = p.sandbox_ok;
+            r.self_test_ok = p.self_test_ok;
+            p
         };
-        r.tiers = harness.local_tiers(&probe).unwrap_or_default();
+        let tiers = harness.local_tiers(&probe);
+        r.offered = tiers.is_some();
+        r.tiers = tiers.unwrap_or_default();
     }
     r.path = Some(path);
     r

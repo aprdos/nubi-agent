@@ -1,0 +1,57 @@
+{
+  "cli": "codex",
+  "records": [
+    {
+      "version": "0.180.0",
+      "os": "linux",
+      "arch": "x86_64",
+      "binary_sha256": "046cfe6da4cb02263537141873d63f8a7b457062aabc4a47d99a08c37ccec51b",
+      "commit": "91480be",
+      "date": "2026-12-31",
+      "results": [
+        {
+          "test": "pin_detects_native_swap_behind_shim",
+          "pass": true
+        },
+        {
+          "test": "self_test_canary_names_bogus_key",
+          "pass": true
+        },
+        {
+          "test": "self_test_positive_control_passes",
+          "pass": true
+        },
+        {
+          "test": "turn_spawns_the_pinned_native_binary",
+          "pass": true
+        }
+      ]
+    },
+    {
+      "version": "0.180.0",
+      "os": "linux",
+      "arch": "x86_64",
+      "binary_sha256": "046cfe6da4cb02263537141873d63f8a7b457062aabc4a47d99a08c37ccec51b",
+      "commit": "0633565",
+      "date": "2026-12-31",
+      "results": [
+        {
+          "test": "pin_detects_native_swap_behind_shim",
+          "pass": true
+        },
+        {
+          "test": "self_test_canary_names_bogus_key",
+          "pass": true
+        },
+        {
+          "test": "self_test_positive_control_passes",
+          "pass": true
+        },
+        {
+          "test": "turn_spawns_the_pinned_native_binary",
+          "pass": true
+        }
+      ]
+    }
+  ]
+}
