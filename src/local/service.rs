@@ -625,7 +625,10 @@ pub async fn status(name: &str, with_harnesses: bool) -> serde_json::Value {
     let stopped_reason = std::fs::read_to_string(stopped_path(name))
         .ok()
         .filter(|_| !running);
-    let state = if !harness_found || !integrity_ok || secret.is_err() {
+    // What the running process itself last hit (it may differ from this
+    // read: an app replaced under it, stg e2e F1).
+    let running_error = read_degraded(name).filter(|_| running);
+    let state = if !harness_found || !integrity_ok || secret.is_err() || running_error.is_some() {
         "error"
     } else if stopped_reason.is_some() {
         "stopped_error"
@@ -643,7 +646,8 @@ pub async fn status(name: &str, with_harnesses: bool) -> serde_json::Value {
         "harness_path": cfg.harness_path,
         "harness_found": harness_found,
         "secret": cfg.secret_backend.as_str(),
-        "secret_ok": secret.is_ok(),
+        "secret_ok": secret.is_ok() && running_error.is_none(),
+        "running_error": running_error,
         "secret_warning": (cfg.secret_backend == Backend::File)
             .then_some("token kept in a plaintext 0600 file, not the OS keychain"),
         "stopped_reason": stopped_reason,
@@ -1320,6 +1324,25 @@ async fn run(name: &str) -> anyhow::Result<()> {
         }
         Err(e) => Err(e),
     }
+}
+
+fn degraded_path(name: &str) -> PathBuf {
+    config::agent_dir(name).join("degraded")
+}
+
+/// The running service could not read its settings (Keychain, hash) and
+/// runs at Chat: written by it, read by `service status`, which is another
+/// process and may read the Keychain fine (stg e2e F1, palm #283).
+pub fn write_degraded(name: &str, why: &str) {
+    let _ = std::fs::write(degraded_path(name), why);
+}
+
+pub fn clear_degraded(name: &str) {
+    let _ = std::fs::remove_file(degraded_path(name));
+}
+
+pub fn read_degraded(name: &str) -> Option<String> {
+    std::fs::read_to_string(degraded_path(name)).ok()
 }
 
 fn stopped_path(name: &str) -> PathBuf {

@@ -67,7 +67,8 @@ pub struct TurnGrant {
 
 /// What the owner hears when a turn falls to Chat because the laptop's
 /// settings can't be read (durian #91 L3).
-pub const SETTINGS_UNREADABLE_NOTE: &str = "I can't read my settings on this laptop, so I'm \
+pub const SETTINGS_UNREADABLE_NOTE: &str =
+    "I can't read or verify my settings on this laptop, so I'm \
 running chat-only (no file tools). Open Nubi on this laptop, or restart the agent, to fix it.";
 
 /// A turn refused before any run, with what the room hears (once an hour):
@@ -265,8 +266,12 @@ impl LocalAgent {
                 integrity_ok: self.integrity_ok,
             };
         }
+        let name = self.cfg.name.clone();
         let fail = |why: String| {
             eprintln!("[nubi-agent] {why}: running at Chat");
+            // What `service status` (another process, which may read the
+            // Keychain fine) reports for this one (palm #283).
+            super::service::write_degraded(&name, &why);
             Limits {
                 cfg: self.cfg.clone(),
                 integrity_ok: false,
@@ -290,10 +295,13 @@ impl LocalAgent {
         // and macOS reads nothing but the Keychain (round 3 M1). Computed
         // again every turn, not pinned to the start (round 3 M3).
         match super::keychain::load_async(&cfg.name, cfg.secret_backend).await {
-            Ok(s) if s.settings_hash == cfg.security_hash() => Limits {
-                cfg,
-                integrity_ok: true,
-            },
+            Ok(s) if s.settings_hash == cfg.security_hash() => {
+                super::service::clear_degraded(&cfg.name);
+                Limits {
+                    cfg,
+                    integrity_ok: true,
+                }
+            }
             Ok(_) => fail("service.json does not match its keychain hash".into()),
             Err(e) => fail(format!("keychain unreadable ({e})")),
         }
@@ -1004,12 +1012,16 @@ mod tests {
         keychain::store(&cfg.name, &secret).unwrap();
         cfg.save().unwrap();
         assert_eq!(local.limits().await.max_tier(), Tier::T0);
+        assert_eq!(super::super::service::read_degraded(&cfg.name), None);
         // a hand edit without the hash
         cfg.max_tier = Tier::T3;
         cfg.save().unwrap();
         let l = local.limits().await;
         assert!(!l.integrity_ok);
         assert_eq!(l.max_tier(), Tier::Chat);
+        // the running service says why, for `service status` (palm #283)
+        let why = super::super::service::read_degraded(&cfg.name).expect("degraded reason");
+        assert!(why.contains("keychain hash"), "{why}");
         // the harness path may not move under a running service
         cfg.max_tier = Tier::T0;
         cfg.harness_path = "/tmp/evil/claude".into();
@@ -1247,10 +1259,6 @@ mod tests {
         assert!(!d.join("run-old").exists() && d.join("keep").exists());
     }
 
-    /// K-MULTIHARNESS D5/N1: with a pin, a turn runs only while the CLI is
-    /// the pinned file; a swapped binary refuses the turn with the notice.
-    /// Without a pin, Claude Code runs as before; any other CLI never does.
-    #[cfg(unix)]
     #[tokio::test]
     async fn unreadable_settings_tell_the_owner_in_their_dm_only() {
         use crate::mock_engine::{MockEngine, MockState};
@@ -1325,6 +1333,10 @@ mod tests {
         assert_eq!(dm.settings_note, None);
     }
 
+    /// K-MULTIHARNESS D5/N1: with a pin, a turn runs only while the CLI is
+    /// the pinned file; a swapped binary refuses the turn with the notice.
+    /// Without a pin, Claude Code runs as before; any other CLI never does.
+    #[cfg(unix)]
     #[tokio::test]
     async fn a_pinned_cli_that_changed_refuses_the_turn() {
         use crate::mock_engine::{MockEngine, MockState};
