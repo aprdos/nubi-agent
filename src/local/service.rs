@@ -388,6 +388,14 @@ fn pid_path(name: &str) -> PathBuf {
     config::agent_dir(name).join("pid")
 }
 
+/// The binary the running service was started from, written by it next to
+/// the pid file. An app can be registered from more than one copy (macOS
+/// picks one by bundle id, stg e2e 2027-01-01: a CI build folder), so the
+/// app compares this with its own bundle.
+fn exe_path(name: &str) -> PathBuf {
+    config::agent_dir(name).join("exe")
+}
+
 /// Written before a reinstall stops the running service: that one then
 /// exits non-zero so its service manager starts it again (round 3 M5).
 fn restart_marker(name: &str) -> PathBuf {
@@ -628,6 +636,9 @@ pub async fn status(name: &str, with_harnesses: bool) -> serde_json::Value {
     // What the running process itself last hit (it may differ from this
     // read: an app replaced under it, stg e2e F1).
     let running_error = read_degraded(name).filter(|_| running);
+    let running_exe = std::fs::read_to_string(exe_path(name))
+        .ok()
+        .filter(|_| running);
     let state = if !harness_found || !integrity_ok || secret.is_err() || running_error.is_some() {
         "error"
     } else if stopped_reason.is_some() {
@@ -648,6 +659,7 @@ pub async fn status(name: &str, with_harnesses: bool) -> serde_json::Value {
         "secret": cfg.secret_backend.as_str(),
         "secret_ok": secret.is_ok() && running_error.is_none(),
         "running_error": running_error,
+        "running_exe": running_exe,
         "secret_warning": (cfg.secret_backend == Backend::File)
             .then_some("token kept in a plaintext 0600 file, not the OS keychain"),
         "stopped_reason": stopped_reason,
@@ -1640,7 +1652,21 @@ impl PidFile {
     fn write(name: &str) -> PidFile {
         let path = pid_path(name);
         let _ = std::fs::write(&path, std::process::id().to_string());
+        write_exe(&exe_path(name), std::env::current_exe().ok().as_deref());
         PidFile(path)
+    }
+}
+
+/// Records `exe` (canonical) in `file` for `service status`, or clears a
+/// stale one.
+fn write_exe(file: &Path, exe: Option<&Path>) {
+    match exe.map(|e| std::fs::canonicalize(e).unwrap_or_else(|_| e.to_path_buf())) {
+        Some(e) => {
+            let _ = std::fs::write(file, e.to_string_lossy().as_bytes());
+        }
+        None => {
+            let _ = std::fs::remove_file(file);
+        }
     }
 }
 
@@ -1651,6 +1677,9 @@ impl Drop for PidFile {
             .is_ok_and(|p| p.trim() == std::process::id().to_string())
         {
             let _ = std::fs::remove_file(&self.0);
+            if let Some(dir) = self.0.parent() {
+                let _ = std::fs::remove_file(dir.join("exe"));
+            }
         }
     }
 }
@@ -1952,6 +1981,25 @@ mod tests {
         assert!(!u.to_lowercase().contains("token"));
         let s = schtasks_args("laptop", Path::new("C:\\nubi\\nubi-agent.exe"));
         assert!(s.contains(&"ONLOGON".to_string()));
+    }
+
+    #[test]
+    fn the_running_binary_is_recorded_canonical_and_cleared_when_unknown() {
+        let dir = std::env::temp_dir().join(format!("nubi-exe-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(dir.join("App.app/Contents/MacOS")).unwrap();
+        let bin = dir.join("App.app/Contents/MacOS/nubi-agent");
+        std::fs::write(&bin, b"x").unwrap();
+        let file = dir.join("exe");
+        // A path with `..` is stored as the real path the app compares.
+        write_exe(
+            &file,
+            Some(&dir.join("App.app/Contents/../Contents/MacOS/nubi-agent")),
+        );
+        let got = std::fs::read_to_string(&file).unwrap();
+        assert_eq!(Path::new(&got), std::fs::canonicalize(&bin).unwrap());
+        write_exe(&file, None);
+        assert!(!file.exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
