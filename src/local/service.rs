@@ -1388,10 +1388,13 @@ async fn run_locked(name: &str) -> anyhow::Result<()> {
     if integrity_ok {
         clear_degraded(name);
     } else {
-        eprintln!(
-            "[nubi-agent] service.json does not match its keychain hash: running at Chat only"
-        );
-        write_degraded(name, "service.json does not match its keychain hash");
+        let why = if path_trusted {
+            "service.json does not match its keychain hash"
+        } else {
+            "the keychain check before start failed, so its PATH is not trusted"
+        };
+        eprintln!("[nubi-agent] {why}: running at Chat only");
+        write_degraded(name, why);
     }
     if integrity_ok && !cfg.harness_path.is_file() {
         return Err(permanent(format!(
