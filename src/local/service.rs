@@ -1497,14 +1497,57 @@ async fn run_locked(name: &str) -> anyhow::Result<()> {
         ..Default::default()
     };
     let mut agent = crate::Agent::connect(nubi, config).await;
+    let exe = std::env::current_exe().ok();
     let r = tokio::select! {
         r = agent.run() => r,
         _ = stop_signal() => Ok(()),
+        why = binary_replaced(exe, BINARY_CHECK_EVERY) => {
+            eprintln!("[nubi-agent] {why}: exiting to be started again");
+            Err(anyhow::anyhow!(why))
+        }
     };
     // Every harness run ends with the service (durian M6): launchd does not
     // kill the runs' own process groups.
     crate::harness::kill_all_runs();
     r
+}
+
+const BINARY_CHECK_EVERY: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// The file at `path`, by identity (device and inode): a replaced app has a
+/// new file at the same path.
+#[cfg(unix)]
+fn file_identity(path: &Path) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::metadata(path).ok().map(|m| (m.dev(), m.ino()))
+}
+
+/// Resolves once the binary this service runs from was removed or replaced
+/// (stg e2e F1, 2027-01-01: the app was updated while the agent ran; the
+/// old process then read the Keychain through a deleted binary, every read
+/// failed and every turn fell to Chat while `service status` said all was
+/// well). The service then exits non-zero, and launchd (KeepAlive
+/// SuccessfulExit=false) or systemd (on-failure) starts the new binary from
+/// the same path. Never resolves where it can't tell.
+async fn binary_replaced(exe: Option<PathBuf>, every: std::time::Duration) -> String {
+    #[cfg(unix)]
+    if let Some(exe) = exe {
+        if let Some(start) = file_identity(&exe) {
+            loop {
+                tokio::time::sleep(every).await;
+                match file_identity(&exe) {
+                    None => return format!("{} was removed (app moved or deleted)", exe.display()),
+                    Some(now) if now != start => {
+                        return format!("{} was replaced (app updated)", exe.display())
+                    }
+                    Some(_) => {}
+                }
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = (exe, every);
+    std::future::pending().await
 }
 
 /// K-MULTIHARNESS: the CLI `service.json` names, if this build may run it
@@ -2137,6 +2180,48 @@ mod tests {
         assert!(!is_permanent(&e(
             "Harness not found, 401 forbidden revoked"
         )));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_replaced_or_removed_binary_stops_the_service() {
+        use std::time::Duration;
+        let dir = std::env::temp_dir().join(format!("nubi-exe-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let exe = dir.join("nubi-agent");
+        std::fs::write(&exe, "v1").unwrap();
+        let every = Duration::from_millis(10);
+        // untouched: still waiting
+        let w = tokio::time::timeout(
+            Duration::from_millis(100),
+            binary_replaced(Some(exe.clone()), every),
+        )
+        .await;
+        assert!(w.is_err(), "an untouched binary keeps the service running");
+        // replaced the way an app update does: a new file renamed over it
+        let watch = tokio::spawn(binary_replaced(Some(exe.clone()), every));
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        let new = dir.join("nubi-agent.new");
+        std::fs::write(&new, "v2").unwrap();
+        std::fs::rename(&new, &exe).unwrap();
+        let why = tokio::time::timeout(Duration::from_secs(2), watch)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(why.contains("replaced"), "{why}");
+        // removed (the app went to the Trash)
+        let watch = tokio::spawn(binary_replaced(Some(exe.clone()), every));
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        std::fs::remove_file(&exe).unwrap();
+        let why = tokio::time::timeout(Duration::from_secs(2), watch)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(why.contains("removed"), "{why}");
+        // no path known: never resolves
+        let w = tokio::time::timeout(Duration::from_millis(50), binary_replaced(None, every)).await;
+        assert!(w.is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
