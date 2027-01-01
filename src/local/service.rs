@@ -1382,10 +1382,16 @@ async fn run_locked(name: &str) -> anyhow::Result<()> {
         Err(e) => return Err(e),
     };
     let integrity_ok = path_trusted && secret.settings_hash == cfg.security_hash();
-    if !integrity_ok {
+    // A file a previous process left (e.g. the one the F1 watchdog just
+    // replaced) says nothing about this one: this boot's own read decides
+    // (durian #91 round 3).
+    if integrity_ok {
+        clear_degraded(name);
+    } else {
         eprintln!(
             "[nubi-agent] service.json does not match its keychain hash: running at Chat only"
         );
+        write_degraded(name, "service.json does not match its keychain hash");
     }
     if integrity_ok && !cfg.harness_path.is_file() {
         return Err(permanent(format!(
