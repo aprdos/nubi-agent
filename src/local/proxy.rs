@@ -132,11 +132,25 @@ pub fn new_nonce() -> String {
     hex::encode(b)
 }
 
+/// The hosted MCP endpoint for `raw`. nubi MCP serves only `POST /mcp`,
+/// and the desktop app passed its bare origin (`https://mcp.poimen.io`),
+/// so every call got 404 "endpoint not found" (stg e2e F2, 2027-01-01):
+/// a URL with no path gets `/mcp`; any other path is kept as given.
+pub fn upstream_url(raw: &str) -> String {
+    match reqwest::Url::parse(raw.trim()) {
+        Ok(mut u) if matches!(u.path(), "" | "/") => {
+            u.set_path(MCP_PATH);
+            u.to_string()
+        }
+        _ => raw.to_string(),
+    }
+}
+
 impl Proxy {
     /// Listen on 127.0.0.1, a port the OS picks.
     pub async fn start(upstream: &str, token: &str) -> anyhow::Result<Proxy> {
         let inner = Arc::new(Inner {
-            upstream: upstream.to_string(),
+            upstream: upstream_url(upstream),
             token: token.to_string(),
             client: reqwest::Client::builder().build()?,
             grants: Mutex::new(HashMap::new()),
@@ -894,6 +908,45 @@ mod tests {
             .await
             .unwrap();
         (r.status().as_u16(), r.text().await.unwrap())
+    }
+
+    #[test]
+    fn a_bare_origin_gets_the_mcp_path() {
+        assert_eq!(
+            upstream_url("https://mcp.poimen.io"),
+            "https://mcp.poimen.io/mcp"
+        );
+        assert_eq!(
+            upstream_url("https://mcp.poimen.io/"),
+            "https://mcp.poimen.io/mcp"
+        );
+        assert_eq!(
+            upstream_url("http://127.0.0.1:8089"),
+            "http://127.0.0.1:8089/mcp"
+        );
+        assert_eq!(
+            upstream_url("https://mcp.nubi.chat/mcp"),
+            "https://mcp.nubi.chat/mcp"
+        );
+        assert_eq!(upstream_url("https://h/custom/mcp"), "https://h/custom/mcp");
+    }
+
+    /// stg e2e F2: the desktop app installs with the bare MCP origin; the
+    /// run's tools must still reach `/mcp`.
+    #[tokio::test]
+    async fn an_upstream_given_without_a_path_still_reaches_mcp() {
+        let (up, seen) = upstream().await;
+        let bare = up.trim_end_matches("/mcp").to_string();
+        let proxy = Proxy::start(&bare, "nubi_REAL_TOKEN").await.unwrap();
+        let g = proxy.grant(Grant {
+            trigger_room: "dm.a.o".into(),
+            restricted: false,
+            kerja: None,
+            recheck: None,
+        });
+        let call = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"nubi_list_rooms","arguments":{}}}"#;
+        assert_eq!(post(&proxy.url(), &g.nonce, call).await.0, 200);
+        assert_eq!(seen.lock().unwrap().len(), 1);
     }
 
     #[tokio::test]
