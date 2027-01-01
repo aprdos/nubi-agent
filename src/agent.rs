@@ -4295,6 +4295,11 @@ impl Shared {
                 self.post_note(room_id, note).await;
             }
         }
+        if let Some(note) = turn.settings_note {
+            if self.local_note_due("settings", room_id) {
+                self.post_note(room_id, note).await;
+            }
+        }
         // G1 at turn start (the backstop: a resume turn skips the message
         // gate, and the owner's own mention in a member's Work lands here
         // too): a member's Work never runs on the owner's subscription, and

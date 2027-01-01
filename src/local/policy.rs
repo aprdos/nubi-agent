@@ -53,12 +53,22 @@ pub struct TurnGrant {
     /// rv-ws2 round 2 L5: the folder capped the turn below its tier; one
     /// line for the room (once an hour), so the owner knows why.
     pub capped_note: Option<String>,
+    /// The laptop's settings (service.json or its keychain item) could not
+    /// be read or did not match, so the turn fell to Chat. Set only in the
+    /// owner's private DM, said once an hour (durian #91 L3): otherwise the
+    /// fall is silent, and `service status` in a fresh process looks fine.
+    pub settings_note: Option<&'static str>,
     /// A kerja run's steps (its own, in progress when it started).
     pub kerja: Option<super::intake::KerjaScope>,
     _scratch: Option<super::codex::ScratchDir>,
     _grant: GrantGuard,
     dir: PathBuf,
 }
+
+/// What the owner hears when a turn falls to Chat because the laptop's
+/// settings can't be read (durian #91 L3).
+pub const SETTINGS_UNREADABLE_NOTE: &str = "I can't read my settings on this laptop, so I'm \
+running chat-only (no file tools). Open Nubi on this laptop, or restart the agent, to fix it.";
 
 /// A turn refused before any run, with what the room hears (once an hour):
 /// the CLI changed since it was pinned, or cannot guarantee the tier.
@@ -547,6 +557,11 @@ impl LocalAgent {
         let recheck = kerja.as_ref().map(|_| self.recheck(room, mandate));
         let owner_private =
             kerja.is_none() && max > Tier::Chat && self.is_owner_private(room).await;
+        // Fell to Chat on the laptop's own settings: tell the owner, in
+        // their DM only (durian #91 L3). Asked only on that failure.
+        let settings_note =
+            (!limits.integrity_ok && kerja.is_none() && self.is_owner_private(room).await)
+                .then_some(SETTINGS_UNREADABLE_NOTE);
         let mut tier = match &kerja {
             Some(_) => {
                 super::intake::work_tier(remote.as_ref().and_then(|r| r.work_tier.as_deref()), max)
@@ -801,6 +816,7 @@ ignores case.",
             owner_private,
             recheck,
             capped_note,
+            settings_note,
             kerja,
             _scratch: scratch,
             _grant: grant,
@@ -1235,6 +1251,80 @@ mod tests {
     /// the pinned file; a swapped binary refuses the turn with the notice.
     /// Without a pin, Claude Code runs as before; any other CLI never does.
     #[cfg(unix)]
+    #[tokio::test]
+    async fn unreadable_settings_tell_the_owner_in_their_dm_only() {
+        use crate::mock_engine::{MockEngine, MockState};
+        use serde_json::json;
+        let dir = std::env::temp_dir().join(format!("nubi-unread-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut state = MockState {
+            local_settings: Some(json!({"owner_user_id": "o", "tier": "T1"})),
+            ..Default::default()
+        };
+        state.room_details.insert(
+            "dm.o.a".into(),
+            json!({"members": [{"agent_id": "o"}, {"agent_id": "a"}],
+                   "meta": {"id": "dm.o.a", "is_public": false, "kind": {"type": "dm"}}}),
+        );
+        state.room_details.insert(
+            "general".into(),
+            json!({"team_id": "default", "members": [{"agent_id": "o"}, {"agent_id": "a"}],
+                   "meta": {"id": "general", "is_public": true, "kind": {"type": "group"}}}),
+        );
+        let engine = MockEngine::start(state).await;
+        let cfg = ServiceConfig {
+            version: super::super::config::CONFIG_VERSION,
+            name: "unread-test".into(),
+            agent_id: "a".into(),
+            owner: "o".into(),
+            url: engine.url.clone(),
+            harness: "claude".into(),
+            harness_path: "/usr/bin/claude".into(),
+            path_env: "/usr/bin".into(),
+            max_tier: Tier::T1,
+            workdirs: vec![],
+            t2_allow: vec![],
+            t2_run_code: vec![],
+            secret_backend: super::super::keychain::Backend::File,
+            harness_pin: None,
+        };
+        let local = |integrity_ok: bool, sub: &'static str| {
+            let (cfg, url, dir) = (cfg.clone(), engine.url.clone(), dir.clone());
+            async move {
+                let proxy = super::super::proxy::Proxy::start("http://127.0.0.1:9/mcp", "t")
+                    .await
+                    .unwrap();
+                LocalAgent::new(
+                    cfg,
+                    "a".into(),
+                    "o".into(),
+                    integrity_ok,
+                    proxy,
+                    NubiClient::new(&url, "t", "s", "a"),
+                    dir.join(sub),
+                    None,
+                    None,
+                )
+                .without_reload()
+            }
+        };
+        let base = dir.join("base.json");
+
+        let broken = local(false, "broken").await;
+        let dm = broken.begin_turn("dm.o.a", &base, None).await.unwrap();
+        assert_eq!(dm.policy.tier, Tier::Chat);
+        assert_eq!(dm.settings_note, Some(SETTINGS_UNREADABLE_NOTE));
+        drop(dm);
+        let shared = broken.begin_turn("general", &base, None).await.unwrap();
+        assert_eq!(shared.settings_note, None, "never said in a shared room");
+        drop(shared);
+
+        let fine = local(true, "fine").await;
+        let dm = fine.begin_turn("dm.o.a", &base, None).await.unwrap();
+        assert!(dm.owner_private);
+        assert_eq!(dm.settings_note, None);
+    }
+
     #[tokio::test]
     async fn a_pinned_cli_that_changed_refuses_the_turn() {
         use crate::mock_engine::{MockEngine, MockState};
