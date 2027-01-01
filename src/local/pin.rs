@@ -65,7 +65,7 @@ pub fn executed_binaries(resolved: &Path, natives: &[&str]) -> Result<Vec<PathBu
 }
 
 /// A `#!` script (an npm shim), not a native binary.
-fn is_script(p: &Path) -> bool {
+pub(crate) fn is_script(p: &Path) -> bool {
     let mut head = [0u8; 2];
     std::fs::File::open(p)
         .and_then(|mut f| f.read_exact(&mut head))

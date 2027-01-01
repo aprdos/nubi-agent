@@ -524,18 +524,38 @@ pub struct CodexTierArgs {
     pub note: Option<String>,
 }
 
-/// OpenCode tier args (WS-3). No mapping yet: never produced.
+/// OpenCode tier args (WS-3, `crate::harness::opencode_local`): the
+/// argv and env of `opencode run`, and the V1 permission rules, in order,
+/// that its `OPENCODE_CONFIG_CONTENT` carries and the per-turn preflight
+/// expects to find at the end of the agent's resolved ruleset.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct OpenCodeTierArgs {
     pub args: Vec<String>,
     pub env: Vec<(String, String)>,
+    /// `(permission, pattern, action)`, last match wins.
+    pub rules: Vec<(String, String, String)>,
+    /// Empty folders of the run's own, for `OPENCODE_CONFIG_DIR` and
+    /// `XDG_CONFIG_HOME`: created by the preflight, nothing global loads.
+    pub config_dirs: Vec<std::path::PathBuf>,
+    /// The run's own instructions file (the tier note), written by the
+    /// preflight.
+    pub note_file: std::path::PathBuf,
 }
 
-/// Antigravity (`agy`) tier args (WS-4). No mapping yet: never produced.
+/// Antigravity (`agy`) tier args (WS-4): flags plus a session-only
+/// settings file (`--settings`, never saved by agy) holding the tier's
+/// permission rules. Nothing writes `settings_json` to `settings_file`
+/// yet: no local agy turn can run (`run_local` is Claude-only and agy has
+/// no proof record). Whoever lifts that gate for agy must write it (0600,
+/// under the run dir) before spawning, or agy would start without
+/// `--settings` rules; only the gated headless suite writes it today
+/// (durian rv-ws4 L3).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct AgyTierArgs {
     pub args: Vec<String>,
     pub env: Vec<(String, String)>,
+    pub settings_file: Option<std::path::PathBuf>,
+    pub settings_json: String,
 }
 
 /// One turn's tier in a given CLI's own shape: flag lists for Claude,

@@ -1947,7 +1947,7 @@ mod tests {
         let (kind, supported) = local_harness(&c).unwrap();
         assert_eq!(kind, crate::harness::HarnessKind::Claude);
         assert!(supported.is_none(), "Claude keeps its setup-time gate");
-        for name in ["codex", "opencode", "gemini", "bogus"] {
+        for name in ["codex", "opencode", "gemini", "agy", "bogus"] {
             let mut c = cfg(&home);
             c.harness = name.into();
             c.harness_pin = Some(vec![]);

@@ -65,16 +65,40 @@ pub fn child_env(harness: &dyn Harness, pass_env: &[String]) -> impl Fn(&str) ->
     move |k| kept.get(k).cloned()
 }
 
+/// The CLIs a runtime may run a local agent's turn on (each with its own
+/// proven tier mapping): Claude Code, and OpenCode since WS-3.
+fn runs_local(kind: HarnessKind) -> bool {
+    matches!(kind, HarnessKind::Claude | HarnessKind::Opencode)
+}
+
+/// OpenCode's argv/env for `settings` (its local run when
+/// `settings.local_run` is set), for the headless tests.
+pub fn opencode_invocation(settings: &Settings, prompt: &str) -> Invocation {
+    opencode::OpenCode.invocation(settings, "", prompt, None)
+}
+
+/// The env an OpenCode run inherits, filtered like production.
+pub fn opencode_inherited_env(pass_env: &[String]) -> Vec<(OsString, OsString)> {
+    inherited_env(std::env::vars_os(), &opencode::OpenCode, pass_env)
+}
+
+/// OpenCode's `Harness` impl, for the headless tests.
+pub fn opencode_harness() -> Box<dyn Harness> {
+    Box::new(opencode::OpenCode)
+}
+
 /// The part of this process's env a Claude Code run inherits, filtered
 /// exactly like production (headless tests: durian round 3 L10).
 pub fn claude_inherited_env(pass_env: &[String]) -> Vec<(OsString, OsString)> {
     inherited_env(std::env::vars_os(), &claude::Claude, pass_env)
 }
+mod agy;
 pub(crate) mod codex;
 mod copilot;
 mod cursor;
 mod gemini;
 mod opencode;
+pub mod opencode_local;
 
 /// OpenCode's provider id for nubi's OpenAI-compatible gateway.
 pub use opencode::GATEWAY_PROVIDER as OPENCODE_GATEWAY_PROVIDER;
@@ -97,6 +121,8 @@ pub enum HarnessKind {
     Amp,
     /// GitHub Copilot CLI (`copilot`)
     Copilot,
+    /// Google Antigravity CLI (`agy`)
+    Agy,
 }
 
 impl HarnessKind {
@@ -109,6 +135,7 @@ impl HarnessKind {
             HarnessKind::Opencode => Box::new(opencode::OpenCode),
             HarnessKind::Amp => Box::new(amp::Amp),
             HarnessKind::Copilot => Box::new(copilot::Copilot),
+            HarnessKind::Agy => Box::new(agy::Agy),
         }
     }
 }
@@ -515,6 +542,19 @@ pub trait Harness: Send + Sync {
     fn local_base_mcp_config(&self, _settings: &Settings) -> Option<PathBuf> {
         None
     }
+
+    /// Checked right before a local turn's CLI starts, with the program,
+    /// the env it inherits (`env`) and the invocation it will get (H2,
+    /// D3: e.g. the config the CLI resolves). Err refuses the turn.
+    fn local_preflight(
+        &self,
+        _program: &std::ffi::OsStr,
+        _env: &[(OsString, OsString)],
+        _inv: &Invocation,
+        _policy: &crate::local::policy::RunPolicy,
+    ) -> Result<(), String> {
+        Ok(())
+    }
 }
 
 /// A local turn's nubi MCP server: the local proxy and the turn's nonce
@@ -875,8 +915,10 @@ impl CliRuntime {
     /// Whether this runtime may run a local turn: built for a CLI (not a
     /// bare harness) that has a proven tier mapping in this build.
     fn runs_local(&self) -> bool {
+        // Claude Code and OpenCode (main's `runs_local`) or a CLI whose
+        // harness carries a proven mapping (Codex, WS-2).
         self.kind
-            .is_some_and(|k| k == HarnessKind::Claude || k.harness().has_local_mapping())
+            .is_some_and(|k| runs_local(k) || k.harness().has_local_mapping())
     }
 
     pub fn with_harness(harness: Box<dyn Harness>, agent_id: &str) -> Self {
@@ -1963,6 +2005,29 @@ impl AgentRuntime for CliRuntime {
         let mut settings = self.settings.clone();
         settings.skip_permissions = false;
         settings.local_run = Some(policy.clone());
+        // The CLI's own last check with the exact env, folder and argv of
+        // this run (OpenCode: the config it resolves); Err refuses the turn.
+        let (system_prompt, _) = self.system_prompt_and_hash();
+        let inv = self
+            .harness
+            .invocation(&settings, &system_prompt, prompt, session);
+        let program: &std::ffi::OsStr = policy
+            .program
+            .as_deref()
+            .map_or(self.harness.binary().as_ref(), |p| p.as_os_str());
+        let env = inherited_env(
+            std::env::vars_os(),
+            self.harness.as_ref(),
+            &settings.pass_env,
+        );
+        if let Err(why) = self.harness.local_preflight(program, &env, &inv, policy) {
+            eprintln!("[nubi-agent] local turn refused: {why}");
+            return Err(crate::local::policy::TurnRefused(format!(
+                "My owner's coding CLI ({}) did not pass its check before the run, so I didn't run it.",
+                self.harness.binary()
+            ))
+            .into());
+        }
         self.run_in(prompt, session, &settings).await
     }
 
