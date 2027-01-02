@@ -2692,16 +2692,16 @@ impl Shared {
         }
     }
 
-    /// Wait on `fut` with the room's typing indicator on, so the people there
-    /// see their message was taken while the agent finishes another turn.
-    /// Left on at the end: the turn that follows keeps it up and clears it.
     /// A local agent's parallel-turns setting as service.json says now,
-    /// applied without a restart (durian rv-plan-a M1).
+    /// applied without a restart (durian rv-plan-a M1). A file that can't
+    /// be read leaves the current limit as it is (rv-a1 L2).
     fn sync_turn_limit(&self) {
         let Some(local) = self.config.local.as_ref() else {
             return;
         };
-        let n = local.parallel_turns();
+        let Some(n) = local.parallel_turns() else {
+            return;
+        };
         if self.replies.resize(n) {
             eprintln!("[nubi-agent] parallel turns now {n}");
         }
@@ -2722,6 +2722,9 @@ impl Shared {
         }
     }
 
+    /// Wait on `fut` with the room's typing indicator on, so the people there
+    /// see their message was taken while the agent finishes another turn.
+    /// Left on at the end: the turn that follows keeps it up and clears it.
     async fn typing_while<T>(&self, room_id: &str, fut: impl std::future::Future<Output = T>) -> T {
         if let Err(e) = self.nubi.set_typing(room_id, true).await {
             tracing::warn!(room = %room_id, error = %e, "set typing failed");

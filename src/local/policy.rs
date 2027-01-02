@@ -223,15 +223,15 @@ impl LocalAgent {
 
     /// Turns that may run at once, from service.json as it is now (K-MULTILOCAL
     /// A: changed without a restart). Unsigned and clamped to 1..=4 (D2),
-    /// so no keychain read; an unreadable file keeps the value from start.
-    pub fn parallel_turns(&self) -> usize {
+    /// so no keychain read. `None` when the file can't be read or parsed:
+    /// the caller keeps the limit it has (rv-a1 L2), never the one from start.
+    pub fn parallel_turns(&self) -> Option<usize> {
         if !self.reload {
-            return self.cfg.parallel_turns();
+            return Some(self.cfg.parallel_turns());
         }
-        match ServiceConfig::load(&self.cfg.name) {
-            Ok(c) => c.parallel_turns(),
-            Err(_) => self.cfg.parallel_turns(),
-        }
+        ServiceConfig::load(&self.cfg.name)
+            .ok()
+            .map(|c| c.parallel_turns())
     }
 
     /// Keep the limits read at start (tests with no service.json on disk).
@@ -1029,17 +1029,26 @@ mod tests {
         assert_eq!(super::super::service::read_degraded(&cfg.name), None);
         // K-MULTILOCAL A: parallel turns follow the file while running,
         // unsigned (the hash still matches), clamped on read.
-        assert_eq!(local.parallel_turns(), 1);
+        assert_eq!(local.parallel_turns(), Some(1));
         cfg.max_parallel_turns = Some(3);
         cfg.save().unwrap();
-        assert_eq!(local.parallel_turns(), 3);
+        assert_eq!(local.parallel_turns(), Some(3));
+        // rv-a1 L2: a file that doesn't parse (or is gone) gives no value,
+        // so the running limit stays at 3 instead of the 1 from start.
+        let path = config::config_path(&cfg.name);
+        std::fs::write(&path, "{ not json").unwrap();
+        assert_eq!(local.parallel_turns(), None);
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(local.parallel_turns(), None);
+        cfg.save().unwrap();
+        assert_eq!(local.parallel_turns(), Some(3));
         assert_eq!(local.limits().await.max_tier(), Tier::T0, "hash unchanged");
         cfg.max_parallel_turns = Some(50);
         cfg.save().unwrap();
-        assert_eq!(local.parallel_turns(), 4);
+        assert_eq!(local.parallel_turns(), Some(4));
         cfg.max_parallel_turns = None;
         cfg.save().unwrap();
-        assert_eq!(local.parallel_turns(), 1);
+        assert_eq!(local.parallel_turns(), Some(1));
         // a hand edit without the hash
         cfg.max_tier = Tier::T3;
         cfg.save().unwrap();
