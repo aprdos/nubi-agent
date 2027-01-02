@@ -60,6 +60,16 @@ enum Cmd {
         /// (`codex`), pinned to the binary found now (D5)
         #[arg(long, default_value = "claude")]
         harness: String,
+        /// The agent's name in nubi (K-MULTILOCAL B3): a label for the
+        /// desktop list and the OS prompt, not signed
+        #[arg(long)]
+        display_name: Option<String>,
+        /// The space the agent belongs to (label, not signed)
+        #[arg(long)]
+        space_id: Option<String>,
+        /// The space's name (label, not signed)
+        #[arg(long)]
+        space_name: Option<String>,
     },
     /// Stop, remove autostart, forget the token (revoke it in nubi too)
     Uninstall {
@@ -145,7 +155,25 @@ pub async fn main(argv: Vec<std::ffi::OsString>) -> i32 {
             mcp_url,
             no_autostart,
             harness,
-        } => install(&name, &owner, &url, mcp_url, no_autostart, &harness).await,
+            display_name,
+            space_id,
+            space_name,
+        } => {
+            install(
+                &name,
+                &owner,
+                &url,
+                mcp_url,
+                no_autostart,
+                &harness,
+                Labels {
+                    display_name,
+                    space_id,
+                    space_name,
+                },
+            )
+            .await
+        }
         Cmd::Uninstall { name } => uninstall(&name),
         Cmd::Status { name, harnesses } => {
             print_json(&status(&name, harnesses).await);
@@ -290,6 +318,95 @@ pub fn find_and_pin(
     Ok((path, Some(pin)))
 }
 
+/// `service install`'s labels (K-MULTILOCAL B3, M4a): shown only.
+#[derive(Default)]
+struct Labels {
+    display_name: Option<String>,
+    space_id: Option<String>,
+    space_name: Option<String>,
+}
+
+/// A label as stored: control characters (newlines too) dropped, trimmed,
+/// at most 200 characters; empty = none.
+fn clean_label(v: Option<String>) -> Option<String> {
+    let v: String = v?.chars().filter(|c| !c.is_control()).take(200).collect();
+    let v = v.trim();
+    (!v.is_empty()).then(|| v.to_string())
+}
+
+/// Most characters of the display name in the OS prompt (N5).
+const PROMPT_NAME_MAX: usize = 40;
+
+/// How the OS prompt names the agent (doc b0la N5): one line,
+/// `"<display_name>" (<name>)`, the display name cleaned and cut to 40
+/// characters. It is not signed and another process of the same user can
+/// change it, so the real slot name always follows in brackets. Without
+/// one: `"<name>"` as before.
+fn prompt_agent(name: &str, display_name: Option<&str>) -> String {
+    let shown: String = display_name
+        .unwrap_or_default()
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    let shown = shown.split_whitespace().collect::<Vec<_>>().join(" ");
+    let shown = shown.replace('"', "'");
+    if shown.is_empty() {
+        return format!("\"{name}\"");
+    }
+    let cut = if shown.chars().count() > PROMPT_NAME_MAX {
+        let head: String = shown.chars().take(PROMPT_NAME_MAX - 1).collect();
+        format!("{}…", head.trim_end())
+    } else {
+        shown
+    };
+    format!("\"{cut}\" ({name})")
+}
+
+/// Another installed name on this computer that already runs `agent_id`
+/// (K-MULTILOCAL M3, layer 2): one agent never runs in two slots, they
+/// would answer twice and share `~/.nubi-agents/<agent_id>`. Only names
+/// that are really installed count (N4): `installed` says so (their secret
+/// is stored, or they run); a service.json left by an old uninstall does
+/// not block.
+fn installed_elsewhere(
+    agents_root: &std::path::Path,
+    own: &str,
+    agent_id: &str,
+    installed: impl Fn(&str, &ServiceConfig) -> bool,
+) -> Option<String> {
+    let mut names: Vec<String> = std::fs::read_dir(agents_root)
+        .ok()?
+        .filter_map(|e| e.ok())
+        .filter_map(|e| e.file_name().into_string().ok())
+        .filter(|n| n != own && config::is_valid_name(n))
+        .collect();
+    names.sort();
+    names.into_iter().find(|n| {
+        ServiceConfig::load_from(&agents_root.join(n).join("service.json"))
+            .is_ok_and(|c| c.agent_id == agent_id && installed(n, &c))
+    })
+}
+
+/// Labels for an install: each flag given wins; one left out keeps the
+/// value of the previous install of the same agent (`old`).
+fn keep_labels(new: Labels, old: Option<&ServiceConfig>) -> Labels {
+    let Some(old) = old else { return new };
+    Labels {
+        display_name: new.display_name.or_else(|| old.display_name.clone()),
+        space_id: new.space_id.or_else(|| old.space_id.clone()),
+        space_name: new.space_name.or_else(|| old.space_name.clone()),
+    }
+}
+
+/// Whether name `n` is installed: its secret is stored where its
+/// service.json says, it runs, or its autostart entry is registered (a
+/// locked Linux keyring reads as "not stored", durian rv-b3 L1).
+fn is_installed(n: &str, cfg: &ServiceConfig) -> bool {
+    keychain::exists(n, cfg.secret_backend)
+        || running_pid(n).is_some()
+        || autostart::is_registered(n)
+}
+
 async fn install(
     name: &str,
     owner: &str,
@@ -297,6 +414,7 @@ async fn install(
     mcp_url: Option<String>,
     no_autostart: bool,
     harness: &str,
+    labels: Labels,
 ) -> anyhow::Result<()> {
     check_name(name)?;
     if !crate::agent::is_room_id(owner) {
@@ -311,12 +429,33 @@ async fn install(
     };
     let token = read_token_stdin()?;
     let nubi = crate::nubi::NubiClient::connect(url, &token).await?;
+    // Before anything is stored (M3): the same agent in another slot
+    let agent_id = nubi.agent_id().to_string();
+    let root = config::state_root().join("agents");
+    let other = {
+        let (n, a) = (name.to_string(), agent_id.clone());
+        tokio::task::spawn_blocking(move || installed_elsewhere(&root, &n, &a, is_installed))
+            .await?
+    };
+    if let Some(other) = other {
+        anyhow::bail!(
+            "agent {agent_id} already runs on this computer as \"{other}\": turn that one off first"
+        );
+    }
     if config::harness_kind(harness) == Some(crate::harness::HarnessKind::Claude) {
         // e2e F1: an old CLI would install fine and fail on the first request
         super::detect::claude_supported(&harness_path, &path_env)
             .await
             .map_err(|e| anyhow::anyhow!("{}", e.message()))?;
     }
+    // A reinstall of the same agent without label flags (desktop flag off,
+    // older app) keeps the labels it had (durian rv-b3 L2)
+    let labels = {
+        let old = ServiceConfig::load(name)
+            .ok()
+            .filter(|c| c.agent_id == agent_id);
+        keep_labels(labels, old.as_ref())
+    };
     let mut cfg = ServiceConfig {
         version: CONFIG_VERSION,
         name: name.to_string(),
@@ -333,6 +472,9 @@ async fn install(
         secret_backend: keychain::preferred(),
         harness_pin,
         max_parallel_turns: None,
+        display_name: clean_label(labels.display_name),
+        space_id: clean_label(labels.space_id),
+        space_name: clean_label(labels.space_name),
     };
     let _lock = settings_lock(name)?;
     let mut secret = Secret {
@@ -605,7 +747,7 @@ fn pid_alive(pid: u32) -> bool {
 pub async fn status(name: &str, with_harnesses: bool) -> serde_json::Value {
     let cfg = match ServiceConfig::load(name) {
         Ok(c) => c,
-        Err(_) => return serde_json::json!({ "name": name, "state": "not_installed" }),
+        Err(_) => return not_installed(name),
     };
     let running = running_pid(name).is_some();
     let harness_found = super::detect::which(
@@ -656,7 +798,7 @@ pub async fn status(name: &str, with_harnesses: bool) -> serde_json::Value {
     } else {
         "stopped"
     };
-    serde_json::json!({
+    let mut v = serde_json::json!({
         "name": name,
         "state": state,
         "agent_id": cfg.agent_id,
@@ -693,7 +835,32 @@ pub async fn status(name: &str, with_harnesses: bool) -> serde_json::Value {
         } else {
             serde_json::Value::Null
         },
+    });
+    put_labels(&mut v, &cfg);
+    v
+}
+
+/// Status of a name with no service.json. It still carries the label keys
+/// (null), so the desktop can tell a binary that takes `--display-name` etc.
+/// from an older one before anything is installed (durian rv-b4 N1).
+fn not_installed(name: &str) -> serde_json::Value {
+    serde_json::json!({
+        "name": name,
+        "state": "not_installed",
+        "display_name": null,
+        "space_id": null,
+        "space_name": null,
     })
+}
+
+/// Always present in `service status` (null when unset): labels for the
+/// desktop's list of this computer's agents across spaces (K-MULTILOCAL B3).
+fn put_labels(v: &mut serde_json::Value, cfg: &ServiceConfig) {
+    if let Some(o) = v.as_object_mut() {
+        o.insert("display_name".into(), serde_json::json!(cfg.display_name));
+        o.insert("space_id".into(), serde_json::json!(cfg.space_id));
+        o.insert("space_name".into(), serde_json::json!(cfg.space_name));
+    }
 }
 
 fn logs(name: &str, lines: usize) -> anyhow::Result<()> {
@@ -923,7 +1090,8 @@ fn set(name: &str, ch: SetChange) -> anyhow::Result<()> {
         super::osauth::confirm(
             name,
             &format!(
-                "allow the nubi agent \"{name}\" on this computer: {}{version}",
+                "allow the nubi agent {} on this computer: {}{version}",
+                prompt_agent(name, cfg.display_name.as_deref()),
                 describe_security(&cfg)
             ),
         )?;
@@ -1864,6 +2032,17 @@ pub mod autostart {
         )
     }
 
+    /// Whether an autostart entry this binary writes exists for `name`
+    /// (launchd plist, systemd unit, XDG autostart file). The desktop's
+    /// SMAppService login items live in the app bundle and are not seen
+    /// here; on macOS the keychain answers for those.
+    pub fn is_registered(name: &str) -> bool {
+        [plist_path(name), unit_path(name), xdg_path(name)]
+            .into_iter()
+            .flatten()
+            .any(|p| p.exists())
+    }
+
     /// Register and start; returns which kind.
     pub fn register(cfg: &ServiceConfig) -> anyhow::Result<String> {
         let exe = std::env::current_exe()?;
@@ -2081,7 +2260,140 @@ mod tests {
             secret_backend: Backend::File,
             harness_pin: None,
             max_parallel_turns: None,
+            display_name: None,
+            space_id: None,
+            space_name: None,
         }
+    }
+
+    /// K-MULTILOCAL N5: one line, the real name in brackets, cut to 40.
+    #[test]
+    fn the_os_prompt_names_the_agent_on_one_line() {
+        assert_eq!(prompt_agent("nubi-2", None), "\"nubi-2\"");
+        assert_eq!(prompt_agent("nubi-2", Some("  \n ")), "\"nubi-2\"");
+        assert_eq!(
+            prompt_agent("nubi-2", Some("Alice (laptop 2)")),
+            "\"Alice (laptop 2)\" (nubi-2)"
+        );
+        let p = prompt_agent(
+            "nubi-3",
+            Some("line one\nline \"two\"\r\tand a very long tail that goes on"),
+        );
+        assert!(
+            !p.contains('\n') && !p.contains('\r') && !p.contains('\t'),
+            "{p}"
+        );
+        assert!(p.ends_with("…\" (nubi-3)"), "{p}");
+        let shown = p.trim_end_matches(" (nubi-3)").trim_matches('"');
+        assert_eq!(shown.chars().count(), PROMPT_NAME_MAX, "{shown}");
+        assert!(shown.starts_with("line one line 'two' and"), "{shown}");
+    }
+
+    /// durian rv-b4 N1: an empty slot's status has the label keys too.
+    #[test]
+    fn an_empty_name_still_shows_the_label_keys() {
+        let v = not_installed("nubi-2");
+        assert_eq!(v["name"], "nubi-2");
+        assert_eq!(v["state"], "not_installed");
+        for k in ["display_name", "space_id", "space_name"] {
+            assert!(v.get(k).is_some_and(|x| x.is_null()), "{k}: {v}");
+        }
+    }
+
+    #[test]
+    fn labels_are_cleaned_and_always_in_status() {
+        assert_eq!(clean_label(Some(" a\nb ".into())).as_deref(), Some("ab"));
+        assert_eq!(clean_label(Some(" \t".into())), None);
+        assert_eq!(clean_label(None), None);
+        let home = std::env::temp_dir();
+        let mut c = cfg(&home);
+        let mut v = serde_json::json!({"name": "laptop"});
+        put_labels(&mut v, &c);
+        for k in ["display_name", "space_id", "space_name"] {
+            assert!(v.get(k).is_some_and(|x| x.is_null()), "{k}: {v}");
+        }
+        c.display_name = Some("Alice".into());
+        c.space_id = Some("acme".into());
+        c.space_name = Some("Acme".into());
+        put_labels(&mut v, &c);
+        assert_eq!(v["display_name"], "Alice");
+        assert_eq!(v["space_id"], "acme");
+        assert_eq!(v["space_name"], "Acme");
+    }
+
+    /// durian rv-b3 L2: a reinstall without label flags keeps the labels
+    /// of the same agent; a flag given wins.
+    #[test]
+    fn a_reinstall_without_labels_keeps_the_old_ones() {
+        let mut old = cfg(&std::env::temp_dir());
+        old.display_name = Some("Alice".into());
+        old.space_id = Some("acme".into());
+        old.space_name = Some("Acme".into());
+        let none = || Labels {
+            display_name: None,
+            space_id: None,
+            space_name: None,
+        };
+        let kept = keep_labels(none(), Some(&old));
+        assert_eq!(kept.display_name.as_deref(), Some("Alice"));
+        assert_eq!(kept.space_id.as_deref(), Some("acme"));
+        assert_eq!(kept.space_name.as_deref(), Some("Acme"));
+        let given = keep_labels(
+            Labels {
+                display_name: Some("Bob".into()),
+                ..none()
+            },
+            Some(&old),
+        );
+        assert_eq!(given.display_name.as_deref(), Some("Bob"));
+        assert_eq!(given.space_name.as_deref(), Some("Acme"));
+        assert!(keep_labels(none(), None).display_name.is_none());
+    }
+
+    /// K-MULTILOCAL M3/N4: an agent installed under another name is
+    /// refused; a service.json an old uninstall left (no secret) is not.
+    #[test]
+    fn one_agent_is_installed_under_one_name() {
+        let home = std::env::temp_dir().join(format!("nubi-dup-{}", uuid::Uuid::new_v4()));
+        let root = home.join("agents");
+        let write = |name: &str, agent: &str| {
+            let mut c = cfg(&home);
+            c.name = name.into();
+            c.agent_id = agent.into();
+            std::fs::create_dir_all(root.join(name)).unwrap();
+            std::fs::write(
+                root.join(name).join("service.json"),
+                serde_json::to_vec(&c).unwrap(),
+            )
+            .unwrap();
+        };
+        write("nubi", "alice-pc-1");
+        write("nubi-2", "alice-pc-2");
+        write("nubi-3", "alice-pc-2"); // left by an old uninstall
+        let installed = |n: &str, _: &ServiceConfig| n != "nubi-3";
+        assert_eq!(
+            installed_elsewhere(&root, "nubi-3", "alice-pc-2", installed).as_deref(),
+            Some("nubi-2")
+        );
+        assert_eq!(
+            installed_elsewhere(&root, "nubi-3", "alice-pc-1", installed).as_deref(),
+            Some("nubi")
+        );
+        // Its own name (a reinstall) and the leftover never block
+        assert_eq!(
+            installed_elsewhere(&root, "nubi-2", "alice-pc-2", installed),
+            None
+        );
+        assert_eq!(
+            installed_elsewhere(&root, "nubi", "alice-pc-9", installed),
+            None
+        );
+        // No agents folder yet
+        assert_eq!(
+            installed_elsewhere(&home.join("none"), "nubi", "alice-pc-1", installed),
+            None
+        );
+        let _ = std::fs::remove_dir_all(&home);
     }
 
     /// K-MULTIHARNESS: Claude Code starts as before; a CLI without a tier

@@ -128,6 +128,16 @@ pub struct ServiceConfig {
     /// edit to 50 still runs 4.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_parallel_turns: Option<u8>,
+    /// K-MULTILOCAL B3: labels only, set by `service install` so the
+    /// desktop can list agents of every space on this Mac, and the OS
+    /// prompt names the agent. Not signed: nothing decides a permission
+    /// from them, and a process of the same user can change them (N5).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub space_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub space_name: Option<String>,
 }
 
 /// Most turns a local agent runs at once (D2).
@@ -227,6 +237,25 @@ pub fn catch_up_since(last_alive_ms: Option<u64>, now_ms: u64) -> u64 {
 mod tests {
     use super::*;
 
+    /// K-MULTILOCAL B3: the labels are not signed; an old service.json
+    /// reads without them and writes none back.
+    #[test]
+    fn labels_do_not_change_the_hash() {
+        let c = cfg();
+        let base = c.security_hash();
+        let mut l = c.clone();
+        l.display_name = Some("Alice".into());
+        l.space_id = Some("acme".into());
+        l.space_name = Some("Acme".into());
+        assert_eq!(l.security_hash(), base);
+        let json = serde_json::to_value(&c).unwrap();
+        for k in ["display_name", "space_id", "space_name"] {
+            assert!(json.get(k).is_none(), "{k}");
+        }
+        let back: ServiceConfig = serde_json::from_value(json).unwrap();
+        assert_eq!(back, c);
+    }
+
     fn cfg() -> ServiceConfig {
         ServiceConfig {
             version: CONFIG_VERSION,
@@ -244,6 +273,9 @@ mod tests {
             secret_backend: Backend::File,
             harness_pin: None,
             max_parallel_turns: None,
+            display_name: None,
+            space_id: None,
+            space_name: None,
         }
     }
 

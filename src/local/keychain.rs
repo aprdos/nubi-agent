@@ -313,6 +313,68 @@ pub async fn load_async(name: &str, backend: Backend) -> anyhow::Result<Secret> 
     }
 }
 
+/// Whether agent `name`'s secret is stored in `backend`, without reading
+/// it where the store allows (no keychain prompt on macOS). K-MULTILOCAL
+/// N4: tells an installed name from a service.json an old uninstall left.
+/// A store that cannot say counts as stored: an unknown is never taken as
+/// "free" (the check refuses an install, it never grants anything).
+pub fn exists(name: &str, backend: Backend) -> bool {
+    if backend == Backend::File || forced_dir().is_some() {
+        return fallback_path(name).exists();
+    }
+    os_exists(name, backend)
+}
+
+#[cfg(target_os = "macos")]
+fn os_exists(name: &str, backend: Backend) -> bool {
+    use security_framework::item::{ItemClass, ItemSearchOptions};
+    if backend != Backend::Keychain {
+        return false;
+    }
+    match ItemSearchOptions::new()
+        .class(ItemClass::generic_password())
+        .service(SERVICE)
+        .account(name)
+        .load_attributes(true)
+        .limit(1)
+        .search()
+    {
+        Ok(r) => !r.is_empty(),
+        // errSecItemNotFound
+        Err(e) if e.code() == -25300 => false,
+        Err(_) => true,
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn os_exists(name: &str, backend: Backend) -> bool {
+    if backend != Backend::SecretService {
+        return false;
+    }
+    // `search` lists attributes only. A missing secret-tool or a failing
+    // search counts as stored; a locked keyring answers exit 0 with no
+    // output, which reads as not stored (durian rv-b3 L1): callers that
+    // must not miss an installed name also check its autostart entry.
+    match super::proc::output_timeout(
+        std::process::Command::new("secret-tool")
+            .args(["search", "service", SERVICE, "account", name]),
+        None,
+        super::proc::HELPER_TIMEOUT,
+    ) {
+        Ok(out) if out.status.success() => {
+            let all = [out.stdout.as_slice(), out.stderr.as_slice()].concat();
+            String::from_utf8_lossy(&all).contains("attribute.account")
+        }
+        Ok(out) if out.stdout.is_empty() && out.stderr.is_empty() => false,
+        _ => true,
+    }
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn os_exists(_name: &str, _backend: Backend) -> bool {
+    false
+}
+
 /// Whether a generic-password item for `service` exists, without reading
 /// its data: an attribute-only query never raises a keychain prompt.
 /// None where there is no keychain to ask.
