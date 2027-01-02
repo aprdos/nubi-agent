@@ -840,8 +840,6 @@ pub async fn status(name: &str, with_harnesses: bool) -> serde_json::Value {
     v
 }
 
-/// Always present in `service status` (null when unset): labels for the
-/// desktop's list of this computer's agents across spaces (K-MULTILOCAL B3).
 /// Status of a name with no service.json. It still carries the label keys
 /// (null), so the desktop can tell a binary that takes `--display-name` etc.
 /// from an older one before anything is installed (durian rv-b4 N1).
@@ -855,6 +853,8 @@ fn not_installed(name: &str) -> serde_json::Value {
     })
 }
 
+/// Always present in `service status` (null when unset): labels for the
+/// desktop's list of this computer's agents across spaces (K-MULTILOCAL B3).
 fn put_labels(v: &mut serde_json::Value, cfg: &ServiceConfig) {
     if let Some(o) = v.as_object_mut() {
         o.insert("display_name".into(), serde_json::json!(cfg.display_name));
