@@ -591,22 +591,41 @@ fn clear_paused_in(agent_dir: &Path) -> bool {
     std::fs::remove_file(paused_path_in(agent_dir)).is_ok()
 }
 
-/// `service start`: the marker becomes the resumed note. False when the
-/// agent wasn't paused.
-fn resume_paused_in(agent_dir: &Path) -> bool {
-    if paused_at_in(agent_dir).is_none() {
+/// `service start`: the marker becomes the resumed note, "<paused at>
+/// <turned on at>" (ms). False when the agent wasn't paused.
+fn resume_paused_in(agent_dir: &Path, now_ms: u64) -> bool {
+    let Some(paused_at) = paused_at_in(agent_dir) else {
         return false;
-    }
-    std::fs::rename(paused_path_in(agent_dir), resumed_path_in(agent_dir)).is_ok()
-        || clear_paused_in(agent_dir)
+    };
+    let written =
+        std::fs::write(resumed_path_in(agent_dir), format!("{paused_at} {now_ms}")).is_ok();
+    let _ = std::fs::remove_file(paused_path_in(agent_dir));
+    written
 }
 
-/// The run after a resume: when the pause began, read once.
-fn take_resumed_in(agent_dir: &Path) -> Option<u64> {
+/// The run after a resume: (paused at, turned on at). Kept until catch-up
+/// had its chance (drop_resumed_in), so a relaunch after an early crash
+/// still treats the pause as a pause (durian round 2 L1). A note without
+/// the second number (written by 5ebc53c) counts as turned on at its mtime.
+fn read_resumed_in(agent_dir: &Path) -> Option<(u64, u64)> {
     let path = resumed_path_in(agent_dir);
     let s = std::fs::read_to_string(&path).ok()?;
-    let _ = std::fs::remove_file(&path);
-    s.trim().parse().ok()
+    let mut parts = s.split_whitespace();
+    let paused_at = parts.next()?.parse().ok()?;
+    let on_at = match parts.next().and_then(|v| v.parse().ok()) {
+        Some(v) => v,
+        None => std::fs::metadata(&path)
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(paused_at),
+    };
+    Some((paused_at, on_at))
+}
+
+fn drop_resumed_in(agent_dir: &Path) {
+    let _ = std::fs::remove_file(resumed_path_in(agent_dir));
 }
 
 fn paused_at(name: &str) -> Option<u64> {
@@ -650,11 +669,13 @@ fn start(name: &str) -> anyhow::Result<()> {
     if ServiceConfig::load(name).is_err() {
         anyhow::bail!("not_installed: {name} is not set up on this computer");
     }
-    let was_paused = resume_paused_in(&config::agent_dir(name));
-    let started = if running_pid(name).is_some() {
-        "already_running".to_string()
+    let dir = config::agent_dir(name);
+    let (was_paused, started) = if running_pid(name).is_some() {
+        // A stop still in progress: the live process never reads a resumed
+        // note, so a crash days later must not count as this pause (round 2 L2)
+        (clear_paused_in(&dir), "already_running".to_string())
     } else {
-        autostart::start(name)?
+        (resume_paused_in(&dir, now_ms()), autostart::start(name)?)
     };
     print_json(&serde_json::json!({
         "ok": true,
@@ -1801,13 +1822,16 @@ async fn run_locked(name: &str) -> anyhow::Result<()> {
 
     let now = now_ms();
     let last_alive = config::read_last_alive(name);
-    let paused_since = take_resumed_in(&config::agent_dir(name));
+    let resumed = read_resumed_in(&config::agent_dir(name));
+    let paused_since = resumed.map(|(paused_at, _)| paused_at);
     let since = config::catch_up_since(last_alive, now);
     // last-alive moves only once catch-up had its chance (durian L6): a
-    // crash right after start must not shrink the next start's window.
+    // crash right after start must not shrink the next start's window. The
+    // resumed note goes then too, for the same reason.
     let n2 = name.to_string();
     tokio::spawn(async move {
         tokio::time::sleep(std::time::Duration::from_secs(CATCH_UP_GRACE_SECS)).await;
+        drop_resumed_in(&config::agent_dir(&n2));
         let mut t = tokio::time::interval(std::time::Duration::from_secs(60));
         loop {
             t.tick().await;
@@ -1872,7 +1896,7 @@ async fn run_locked(name: &str) -> anyhow::Result<()> {
         offline_was_pause: paused_since.is_some(),
         // palm #274: after a pause the agent starts from Turn on; nothing
         // sent while it was paused runs, not even the last hour.
-        stale_before_ms: paused_since.map(|_| now),
+        stale_before_ms: resumed.map(|(_, on_at)| on_at),
         clock_skew_ms: engine_skew_ms(&secret.url).await,
         answer_since_ms: Some(since),
         answer_since_all_rooms: false,
@@ -2546,18 +2570,27 @@ mod tests {
         assert_eq!(paused_at_in(&dir), Some(0));
         assert!(clear_paused_in(&dir));
         assert_eq!(paused_at_in(&dir), None);
-        // start: the marker becomes the resumed note, read once by the run
-        assert!(!resume_paused_in(&dir), "not paused: nothing to resume");
+        // start: the marker becomes the resumed note with the Turn on time
+        assert!(
+            !resume_paused_in(&dir, 5_000),
+            "not paused: nothing to resume"
+        );
         write_paused_in(&dir, 3_000).unwrap();
-        assert!(resume_paused_in(&dir));
+        assert!(resume_paused_in(&dir, 5_000));
         assert_eq!(paused_at_in(&dir), None, "resumed is not paused");
-        assert_eq!(take_resumed_in(&dir), Some(3_000));
-        assert_eq!(take_resumed_in(&dir), None, "read once");
+        assert_eq!(read_resumed_in(&dir), Some((3_000, 5_000)));
+        // a relaunch before catch-up ends reads the same note (round 2 L1)
+        assert_eq!(read_resumed_in(&dir), Some((3_000, 5_000)));
+        drop_resumed_in(&dir);
+        assert_eq!(read_resumed_in(&dir), None);
+        // a note from 5ebc53c (pause time only) still reads
+        std::fs::write(resumed_path_in(&dir), "3000").unwrap();
+        assert!(matches!(read_resumed_in(&dir), Some((3_000, t)) if t > 3_000));
         // uninstall/install also drop a resumed note nobody read
         write_paused_in(&dir, 4_000).unwrap();
-        assert!(resume_paused_in(&dir));
+        assert!(resume_paused_in(&dir, 6_000));
         clear_paused_in(&dir);
-        assert_eq!(take_resumed_in(&dir), None);
+        assert_eq!(read_resumed_in(&dir), None);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
