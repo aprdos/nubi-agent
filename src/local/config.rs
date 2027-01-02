@@ -122,7 +122,16 @@ pub struct ServiceConfig {
     /// every other CLI must have one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub harness_pin: Option<Vec<super::pin::PinnedBin>>,
+    /// K-MULTILOCAL A: turns that may run at once across rooms (1..=4,
+    /// absent = 1). Not signed: it changes how many turns run together,
+    /// not what any of them may do (D2). Clamped on every read, so a hand
+    /// edit to 50 still runs 4.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_parallel_turns: Option<u8>,
 }
+
+/// Most turns a local agent runs at once (D2).
+pub const MAX_PARALLEL_TURNS: u8 = 4;
 
 /// K-MULTIHARNESS rollout flag: a CLI other than Claude Code is offered by
 /// `detect` and started by `service run` only with `LOCAL_MULTI_HARNESS=1`
@@ -139,6 +148,15 @@ pub fn harness_kind(name: &str) -> Option<crate::harness::HarnessKind> {
 }
 
 impl ServiceConfig {
+    /// `max_parallel_turns`, absent = 1, clamped to 1..=4.
+    pub fn parallel_turns(&self) -> usize {
+        usize::from(
+            self.max_parallel_turns
+                .unwrap_or(1)
+                .clamp(1, MAX_PARALLEL_TURNS),
+        )
+    }
+
     /// sha256 over the fields that decide what the agent may do.
     pub fn security_hash(&self) -> String {
         let v = serde_json::json!({
@@ -225,6 +243,7 @@ mod tests {
             t2_run_code: vec![],
             secret_backend: Backend::File,
             harness_pin: None,
+            max_parallel_turns: None,
         }
     }
 
@@ -264,6 +283,30 @@ mod tests {
         assert_ne!(pinned, legacy_hash(&c));
         p.harness_pin.as_mut().unwrap()[0].sha256 = "bb".into();
         assert_ne!(p.security_hash(), pinned);
+    }
+
+    #[test]
+    fn parallel_turns_is_optional_unsigned_and_clamped() {
+        let c = cfg();
+        // An old service.json: no key, reads as 1, writes no key back.
+        let raw = serde_json::to_string(&c).unwrap();
+        assert!(!raw.contains("max_parallel_turns"));
+        let back: ServiceConfig = serde_json::from_str(&raw).unwrap();
+        assert_eq!(back.max_parallel_turns, None);
+        assert_eq!(back.parallel_turns(), 1);
+        // Set, it round-trips and leaves the signed hash alone (D2).
+        let mut p = cfg();
+        p.max_parallel_turns = Some(3);
+        assert_eq!(p.security_hash(), legacy_hash(&c));
+        let back: ServiceConfig =
+            serde_json::from_str(&serde_json::to_string(&p).unwrap()).unwrap();
+        assert_eq!(back.max_parallel_turns, Some(3));
+        assert_eq!(back.parallel_turns(), 3);
+        // A hand edit outside 1..=4 is clamped on read.
+        for (raw, want) in [(0u8, 1usize), (1, 1), (4, 4), (9, 4), (255, 4)] {
+            p.max_parallel_turns = Some(raw);
+            assert_eq!(p.parallel_turns(), want, "{raw}");
+        }
     }
 
     #[test]

@@ -13,6 +13,7 @@ pub mod send_guard;
 pub mod skills;
 pub mod status;
 pub mod telemetry;
+pub mod turn_slots;
 pub mod types;
 
 pub use agent::{Agent, AgentConfig, LiveScope};

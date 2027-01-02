@@ -122,6 +122,11 @@ enum Cmd {
         /// code-running commands, harness found again)
         #[arg(long)]
         reset_security: bool,
+        /// Turns that may run at once across rooms, 1..4 (default 1). No
+        /// confirmation: it changes how many run together, not what they
+        /// may do. Applies from the next turn, without a restart
+        #[arg(long, value_parser = clap::value_parser!(u8).range(1..=4))]
+        parallel_turns: Option<u8>,
     },
 }
 
@@ -159,6 +164,7 @@ pub async fn main(argv: Vec<std::ffi::OsString>) -> i32 {
             t2_run_code,
             t2_run_code_clear,
             reset_security,
+            parallel_turns,
         } => set(
             &name,
             SetChange {
@@ -171,6 +177,7 @@ pub async fn main(argv: Vec<std::ffi::OsString>) -> i32 {
                 t2_run_code,
                 t2_run_code_clear,
                 reset_security,
+                parallel_turns,
             },
         ),
     };
@@ -325,6 +332,7 @@ async fn install(
         t2_run_code: Vec::new(),
         secret_backend: keychain::preferred(),
         harness_pin,
+        max_parallel_turns: None,
     };
     let _lock = settings_lock(name)?;
     let mut secret = Secret {
@@ -673,6 +681,9 @@ pub async fn status(name: &str, with_harnesses: bool) -> serde_json::Value {
         "workdirs": cfg.workdirs,
         "t2_allow": cfg.t2_allow,
         "t2_run_code": cfg.t2_run_code,
+        // Always present (also 1): the desktop hides its control for a
+        // binary without it (rv-plan-a A2).
+        "max_parallel_turns": cfg.parallel_turns(),
         "t2_run_code_note": (!cfg.t2_run_code.is_empty())
             .then_some("these T2 commands run code from the work folder with your account"),
         "last_alive_ms": config::read_last_alive(name),
@@ -706,6 +717,8 @@ pub struct SetChange {
     pub t2_run_code: Vec<String>,
     pub t2_run_code_clear: bool,
     pub reset_security: bool,
+    /// K-MULTILOCAL A: 1..=4; never widens (D2).
+    pub parallel_turns: Option<u8>,
 }
 
 /// What `--reset-security` puts back: every security field from scratch,
@@ -799,6 +812,13 @@ pub fn apply_change(
         }
         widened |= ch.t2_run_code.iter().any(|p| !cfg.t2_run_code.contains(p));
         cfg.t2_run_code = ch.t2_run_code.clone();
+    }
+    if let Some(n) = ch.parallel_turns {
+        if !(1..=config::MAX_PARALLEL_TURNS).contains(&n) {
+            anyhow::bail!("--parallel-turns must be 1..{}", config::MAX_PARALLEL_TURNS);
+        }
+        // How many turns run together, not what one may do: no prompt.
+        cfg.max_parallel_turns = Some(n);
     }
     Ok(widened)
 }
@@ -944,6 +964,7 @@ fn set(name: &str, ch: SetChange) -> anyhow::Result<()> {
         "workdirs": cfg.workdirs,
         "t2_allow": cfg.t2_allow,
         "t2_run_code": cfg.t2_run_code,
+        "max_parallel_turns": cfg.parallel_turns(),
         "secret": cfg.secret_backend.as_str(),
         "note": if restarted {
             "PATH or the harness changed: the running service was restarted to pick it up"
@@ -1537,6 +1558,8 @@ async fn run_locked(name: &str) -> anyhow::Result<()> {
         harness,
         harness_auth,
         llm_effort: Some("medium".into()),
+        // Read again before every turn (live resize, durian rv-plan-a M1).
+        max_parallel_turns: cfg.parallel_turns(),
         local: Some(Arc::new(local)),
         ..Default::default()
     };
@@ -2057,6 +2080,7 @@ mod tests {
             t2_run_code: vec![],
             secret_backend: Backend::File,
             harness_pin: None,
+            max_parallel_turns: None,
         }
     }
 
@@ -2089,6 +2113,60 @@ mod tests {
             t2_run_code: vec![],
             t2_run_code_clear: false,
             reset_security: false,
+            parallel_turns: None,
+        }
+    }
+
+    #[test]
+    fn parallel_turns_never_asks_and_stays_in_range() {
+        let home = std::env::temp_dir().join(format!("nubi-par-{}", uuid::Uuid::new_v4()));
+        let mut c = cfg(&home);
+        let hash = c.security_hash();
+        for n in [3u8, 1, 4] {
+            let widened = apply_change(
+                &mut c,
+                &SetChange {
+                    parallel_turns: Some(n),
+                    ..none()
+                },
+                &home,
+                None,
+            )
+            .unwrap();
+            assert!(!widened, "no Touch ID for {n}");
+            assert_eq!(c.max_parallel_turns, Some(n));
+            assert_eq!(c.security_hash(), hash, "unsigned (D2)");
+        }
+        for bad in [0u8, 5, 9] {
+            assert!(apply_change(
+                &mut c,
+                &SetChange {
+                    parallel_turns: Some(bad),
+                    ..none()
+                },
+                &home,
+                None
+            )
+            .is_err());
+        }
+        assert_eq!(c.max_parallel_turns, Some(4));
+    }
+
+    #[test]
+    fn set_parses_parallel_turns_1_to_4() {
+        let parse = |v: &str| {
+            ServiceArgs::try_parse_from(["service", "set", "--name", "n", "--parallel-turns", v])
+        };
+        for ok in ["1", "2", "3", "4"] {
+            match parse(ok).unwrap().cmd {
+                Cmd::Set { parallel_turns, .. } => {
+                    assert_eq!(parallel_turns, Some(ok.parse().unwrap()))
+                }
+                _ => panic!("not set"),
+            }
+        }
+        for bad in ["0", "5", "-1", "x"] {
+            assert!(parse(bad).is_err(), "{bad}");
         }
     }
 
