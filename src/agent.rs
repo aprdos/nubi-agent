@@ -359,6 +359,9 @@ pub struct AgentConfig {
     pub kerja_recheck_ms: Option<u64>,
     /// When the agent went offline (Unix ms), for that line.
     pub offline_since_ms: Option<u64>,
+    /// It was paused on purpose (`service stop`) rather than offline, so the
+    /// line says "paused".
+    pub offline_was_pause: bool,
     /// This computer's clock minus the engine's (ms), so a fast laptop
     /// clock does not make every mention look stale (durian L6).
     pub clock_skew_ms: i64,
@@ -414,6 +417,7 @@ impl Default for AgentConfig {
             stale_after_ms: None,
             kerja_recheck_ms: None,
             offline_since_ms: None,
+            offline_was_pause: false,
             local: None,
             clock_skew_ms: 0,
             harness_auth: Default::default(),
@@ -1982,7 +1986,14 @@ impl Shared {
                 .unwrap_or_default();
             self.post_note(
                 room_id,
-                &format!("I was offline{since}. Mention me again if this still needs doing."),
+                &format!(
+                    "I was {}{since}. Mention me again if this still needs doing.",
+                    if self.config.offline_was_pause {
+                        "paused"
+                    } else {
+                        "offline"
+                    }
+                ),
             )
             .await;
         }
@@ -7437,6 +7448,43 @@ mod tests {
             .filter(|t| t.starts_with("I was offline since"))
             .collect();
         assert_eq!(notes.len(), 1, "{:?}", posted_texts(&engine));
+    }
+
+    #[tokio::test]
+    async fn after_a_pause_the_stale_note_says_paused() {
+        let engine = MockEngine::start(MockState::default()).await;
+        let now = now_ms();
+        let config = AgentConfig {
+            owner: Some("owner".into()),
+            stale_after_ms: Some(3600 * 1000),
+            offline_since_ms: Some(now - 5 * 3600 * 1000),
+            offline_was_pause: true,
+            answer_since_ms: Some(now - 24 * 3600 * 1000),
+            ..AgentConfig::default()
+        };
+        let (agent, fake) = agent(&engine, config).await;
+        agent
+            .shared
+            .ingest(&sse_from(
+                "general",
+                1,
+                "owner",
+                now - 2 * 3600 * 1000,
+                "@support-bot old one",
+            ))
+            .await
+            .unwrap();
+        posts_reach(&engine, 1).await;
+        assert_eq!(fake.runs.load(Ordering::SeqCst), 0);
+        let texts = posted_texts(&engine);
+        assert!(
+            texts.iter().any(|t| t.starts_with("I was paused since")),
+            "{texts:?}"
+        );
+        assert!(
+            !texts.iter().any(|t| t.starts_with("I was offline")),
+            "{texts:?}"
+        );
     }
 
     #[tokio::test]

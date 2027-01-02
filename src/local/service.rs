@@ -579,8 +579,34 @@ fn write_paused_in(agent_dir: &Path, now_ms: u64) -> std::io::Result<()> {
     std::fs::write(paused_path_in(agent_dir), now_ms.to_string())
 }
 
+/// Left by `service start` for the run it starts: when the pause began, so
+/// the rooms hear "I was paused since …" rather than "offline" (durian L1).
+fn resumed_path_in(agent_dir: &Path) -> PathBuf {
+    agent_dir.join("resumed")
+}
+
+/// Uninstall and a new install: no pause, and nothing left to say about one.
 fn clear_paused_in(agent_dir: &Path) -> bool {
+    let _ = std::fs::remove_file(resumed_path_in(agent_dir));
     std::fs::remove_file(paused_path_in(agent_dir)).is_ok()
+}
+
+/// `service start`: the marker becomes the resumed note. False when the
+/// agent wasn't paused.
+fn resume_paused_in(agent_dir: &Path) -> bool {
+    if paused_at_in(agent_dir).is_none() {
+        return false;
+    }
+    std::fs::rename(paused_path_in(agent_dir), resumed_path_in(agent_dir)).is_ok()
+        || clear_paused_in(agent_dir)
+}
+
+/// The run after a resume: when the pause began, read once.
+fn take_resumed_in(agent_dir: &Path) -> Option<u64> {
+    let path = resumed_path_in(agent_dir);
+    let s = std::fs::read_to_string(&path).ok()?;
+    let _ = std::fs::remove_file(&path);
+    s.trim().parse().ok()
 }
 
 fn paused_at(name: &str) -> Option<u64> {
@@ -624,7 +650,7 @@ fn start(name: &str) -> anyhow::Result<()> {
     if ServiceConfig::load(name).is_err() {
         anyhow::bail!("not_installed: {name} is not set up on this computer");
     }
-    let was_paused = clear_paused(name);
+    let was_paused = resume_paused_in(&config::agent_dir(name));
     let started = if running_pid(name).is_some() {
         "already_running".to_string()
     } else {
@@ -1775,6 +1801,7 @@ async fn run_locked(name: &str) -> anyhow::Result<()> {
 
     let now = now_ms();
     let last_alive = config::read_last_alive(name);
+    let paused_since = take_resumed_in(&config::agent_dir(name));
     let since = config::catch_up_since(last_alive, now);
     // last-alive moves only once catch-up had its chance (durian L6): a
     // crash right after start must not shrink the next start's window.
@@ -1841,7 +1868,8 @@ async fn run_locked(name: &str) -> anyhow::Result<()> {
         owner: Some(secret.owner.clone()),
         stale_after_ms: Some(STALE_AFTER_MS),
         kerja_recheck_ms: None,
-        offline_since_ms: last_alive,
+        offline_since_ms: paused_since.or(last_alive),
+        offline_was_pause: paused_since.is_some(),
         clock_skew_ms: engine_skew_ms(&secret.url).await,
         answer_since_ms: Some(since),
         answer_since_all_rooms: false,
@@ -2494,7 +2522,8 @@ mod tests {
     }
 
     /// Pause: the marker holds the first stop's time, survives a second
-    /// stop and goes on start/uninstall/install (all through clear_paused).
+    /// stop, turns into the resumed note on start and goes on
+    /// uninstall/install.
     #[test]
     fn the_pause_marker_is_written_once_and_cleared() {
         let dir = std::env::temp_dir().join(format!("nubi-pause-{}", uuid::Uuid::new_v4()));
@@ -2514,6 +2543,18 @@ mod tests {
         assert_eq!(paused_at_in(&dir), Some(0));
         assert!(clear_paused_in(&dir));
         assert_eq!(paused_at_in(&dir), None);
+        // start: the marker becomes the resumed note, read once by the run
+        assert!(!resume_paused_in(&dir), "not paused: nothing to resume");
+        write_paused_in(&dir, 3_000).unwrap();
+        assert!(resume_paused_in(&dir));
+        assert_eq!(paused_at_in(&dir), None, "resumed is not paused");
+        assert_eq!(take_resumed_in(&dir), Some(3_000));
+        assert_eq!(take_resumed_in(&dir), None, "read once");
+        // uninstall/install also drop a resumed note nobody read
+        write_paused_in(&dir, 4_000).unwrap();
+        assert!(resume_paused_in(&dir));
+        clear_paused_in(&dir);
+        assert_eq!(take_resumed_in(&dir), None);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
