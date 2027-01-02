@@ -2497,7 +2497,7 @@ mod tests {
     /// stop and goes on start/uninstall/install (all through clear_paused).
     #[test]
     fn the_pause_marker_is_written_once_and_cleared() {
-        let dir = std::env::temp_dir().join(format!("nubi-pause-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("nubi-pause-{}", uuid::Uuid::new_v4()));
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(paused_at_in(&dir), None);
         assert!(!clear_paused_in(&dir));
