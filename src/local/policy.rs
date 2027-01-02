@@ -974,6 +974,9 @@ mod tests {
             secret_backend: Backend::File,
             harness_pin: None,
             max_parallel_turns: None,
+            display_name: None,
+            space_id: None,
+            space_name: None,
         };
         let mut secret = Secret {
             token: "t".into(),
@@ -1138,6 +1141,9 @@ mod tests {
             secret_backend: super::super::keychain::Backend::File,
             harness_pin: None,
             max_parallel_turns: None,
+            display_name: None,
+            space_id: None,
+            space_name: None,
         };
         let proxy = super::super::proxy::Proxy::start("http://127.0.0.1:9/mcp", "t")
             .await
@@ -1333,6 +1339,9 @@ mod tests {
             secret_backend: super::super::keychain::Backend::File,
             harness_pin: None,
             max_parallel_turns: None,
+            display_name: None,
+            space_id: None,
+            space_name: None,
         };
         let local = |integrity_ok: bool, sub: &'static str| {
             let (cfg, url, dir) = (cfg.clone(), engine.url.clone(), dir.clone());
@@ -1415,6 +1424,9 @@ mod tests {
             secret_backend: super::super::keychain::Backend::File,
             harness_pin: None,
             max_parallel_turns: None,
+            display_name: None,
+            space_id: None,
+            space_name: None,
         };
         cfg.harness_pin = Some(super::super::pin::pin(std::slice::from_ref(&bin)).unwrap());
         let agent_with = |cfg: ServiceConfig, sub: &str, integrity_ok: bool| {

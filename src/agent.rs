@@ -6427,6 +6427,9 @@ mod tests {
             secret_backend: keychain::Backend::File,
             harness_pin: None,
             max_parallel_turns: None,
+            display_name: None,
+            space_id: None,
+            space_name: None,
         };
         let proxy = crate::local::proxy::Proxy::start("http://127.0.0.1:9/mcp", "t")
             .await
