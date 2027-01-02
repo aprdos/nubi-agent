@@ -269,8 +269,12 @@ nubi-agent service status --name laptop
 nubi-agent service logs --name laptop
 nubi-agent service set --name laptop --max-tier T1   # asks for Touch ID / your password
 nubi-agent service set --name laptop --t2-run-code "npm test:*"   # lets T2 run code from the folder
+nubi-agent service stop --name laptop    # pause: off until `start`, also after a restart
+nubi-agent service start --name laptop   # resume the same agent
 nubi-agent service uninstall --name laptop
 ```
+
+- **Pause vs uninstall.** `stop` keeps the token, settings and autostart entry; `status` says `paused` (with `paused_at_ms`) until `start`. On `start` the agent begins from that moment: nothing sent while it was paused runs (not even the last hour); each room with such a mention gets one line, "I was paused since …. Mention me again if you still need this." `uninstall` forgets the token; revoke it in nubi too.
 
 - **Only its owner.** Anyone else who mentions it gets one line saying so; nothing runs.
 - **Token in the OS keychain** (macOS Keychain, Linux Secret Service), read from stdin at install. Each run reaches nubi through a loopback proxy with a one-run nonce, so at Chat to T2 (without `--t2-run-code`) the coding CLI is never handed the token. Where there is no keychain (Linux without Secret Service, Windows for now) the token sits in a **plaintext** 0600 file, and `status` warns. macOS uses the Keychain only.
