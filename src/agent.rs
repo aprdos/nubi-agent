@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::mpsc;
-use tokio::sync::{OwnedRwLockReadGuard, OwnedRwLockWriteGuard, RwLock as TurnLock, Semaphore};
+use tokio::sync::{OwnedRwLockReadGuard, OwnedRwLockWriteGuard, RwLock as TurnLock};
 use tokio::time::interval;
 
 use crate::live::{Activity, LiveCommand, LiveSession, LiveTurn};
@@ -58,6 +58,10 @@ pub fn coalesce_ms_from(raw: Option<&str>) -> u64 {
 /// a run short (a deploy, a crash, a settings change): the agent then picks
 /// up where it left off without waiting for a new mention.
 pub const RESUME_ENV: &str = "NUBI_RESUME";
+
+/// How often a queued turn reads a local agent's parallel-turns setting
+/// again, so raising it starts the turn without waiting for another.
+const TURN_LIMIT_RECHECK: Duration = Duration::from_secs(2);
 
 /// How long after the stream opens the resume turns are queued, so the
 /// mentions the launcher replays (`answer_since_ms`) are already pending and
@@ -840,7 +844,9 @@ struct Shared {
     kerja_turns: Mutex<HashMap<String, crate::local::intake::KerjaScope>>,
     /// Rooms whose buffer has already been seeded with server history.
     primed: Mutex<HashSet<String>>,
-    replies: Semaphore,
+    /// How many turns run at once; a local agent's limit moves with its
+    /// service.json while it runs (K-MULTILOCAL A).
+    replies: crate::turn_slots::TurnSlots,
     start_time_ms: u64,
     /// The agent's workspace: sessions and the per-room journal live under
     /// its `.nubi/` directory. None when there is no home directory.
@@ -1016,7 +1022,7 @@ impl Agent {
             kerja_turns: Mutex::new(HashMap::new()),
             primed: Mutex::new(HashSet::new()),
             // Fair: permits go out in the order they were asked for.
-            replies: Semaphore::new(parallel_turns),
+            replies: crate::turn_slots::TurnSlots::new(parallel_turns),
             start_time_ms,
             workspace,
             sessions: Mutex::new(sessions),
@@ -2689,6 +2695,33 @@ impl Shared {
     /// Wait on `fut` with the room's typing indicator on, so the people there
     /// see their message was taken while the agent finishes another turn.
     /// Left on at the end: the turn that follows keeps it up and clears it.
+    /// A local agent's parallel-turns setting as service.json says now,
+    /// applied without a restart (durian rv-plan-a M1).
+    fn sync_turn_limit(&self) {
+        let Some(local) = self.config.local.as_ref() else {
+            return;
+        };
+        let n = local.parallel_turns();
+        if self.replies.resize(n) {
+            eprintln!("[nubi-agent] parallel turns now {n}");
+        }
+    }
+
+    /// Wait for a turn slot in arrival order, reading the limit again
+    /// meanwhile so raising it starts a queued turn at once.
+    async fn wait_for_turn_slot(&self) -> crate::turn_slots::TurnSlot<'_> {
+        let slot = self.replies.acquire();
+        tokio::pin!(slot);
+        let mut recheck = interval(TURN_LIMIT_RECHECK);
+        recheck.tick().await;
+        loop {
+            tokio::select! {
+                s = &mut slot => return s,
+                _ = recheck.tick() => self.sync_turn_limit(),
+            }
+        }
+    }
+
     async fn typing_while<T>(&self, room_id: &str, fut: impl std::future::Future<Output = T>) -> T {
         if let Err(e) = self.nubi.set_typing(room_id, true).await {
             tracing::warn!(room = %room_id, error = %e, "set typing failed");
@@ -3297,11 +3330,12 @@ impl Shared {
             room_id: room_id.to_string(),
             indexes: triggers.iter().map(|t| t.index).collect(),
         };
+        self.sync_turn_limit();
         let _permit = match self.replies.try_acquire() {
-            Ok(permit) => permit,
-            Err(_) => {
+            Some(permit) => permit,
+            None => {
                 eprintln!("[nubi-agent] {} queued: another turn is running", room_id);
-                self.typing_while(room_id, self.replies.acquire()).await?
+                self.typing_while(room_id, self.wait_for_turn_slot()).await
             }
         };
 
@@ -6389,6 +6423,7 @@ mod tests {
             t2_run_code: vec!["npm test".into()],
             secret_backend: keychain::Backend::File,
             harness_pin: None,
+            max_parallel_turns: None,
         };
         let proxy = crate::local::proxy::Proxy::start("http://127.0.0.1:9/mcp", "t")
             .await
@@ -8375,6 +8410,70 @@ done
             overlaps.iter().any(|(a, b)| family(a) != family(b)),
             "the DM should not wait for the PR room: {overlaps:?}"
         );
+    }
+
+    /// K-MULTILOCAL A (durian rv-plan-a M1): raising the limit while turns
+    /// wait starts them at once, no restart; lowering it lets the running
+    /// turns finish, then one at a time.
+    #[tokio::test]
+    async fn the_turn_limit_moves_without_a_restart() {
+        let engine = MockEngine::start(MockState::default()).await;
+        let config = AgentConfig {
+            coalesce_ms: 0,
+            ..Default::default()
+        };
+        let (agent, fake) = agent(&engine, config).await;
+        fake.run_ms.store(600, Ordering::SeqCst);
+        let live_reach = |n: usize| {
+            let fake = fake.clone();
+            async move {
+                for _ in 0..300 {
+                    if fake.live.lock().unwrap().len() >= n {
+                        return;
+                    }
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                panic!("never {n} running at once");
+            }
+        };
+        for room in ["room-a", "room-b", "room-c"] {
+            agent.shared.enqueue(room, trigger_at(1, "aprido", "gas"));
+        }
+        live_reach(1).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(fake.live.lock().unwrap().len(), 1, "1 at a time");
+        // What `service set --parallel-turns 3` reaches (sync_turn_limit).
+        assert!(agent.shared.replies.resize(3));
+        // The queued two start while the first still runs.
+        live_reach(3).await;
+        runs_reach(&fake, 3).await;
+        assert!(
+            !fake.overlaps.lock().unwrap().is_empty(),
+            "the two queued turns ran together"
+        );
+
+        // 3 -> 1 while three run: none is cut, then one at a time.
+        fake.overlaps.lock().unwrap().clear();
+        for room in ["room-d", "room-e", "room-f"] {
+            agent.shared.enqueue(room, trigger_at(2, "aprido", "lagi"));
+        }
+        live_reach(3).await;
+        assert!(agent.shared.replies.resize(1));
+        for room in ["room-g", "room-h"] {
+            agent.shared.enqueue(room, trigger_at(3, "aprido", "lagi"));
+        }
+        runs_reach(&fake, 8).await;
+        let overlaps = fake.overlaps.lock().unwrap().clone();
+        for (a, b) in &overlaps {
+            assert!(
+                !(a.contains("room-g")
+                    || a.contains("room-h")
+                    || b.contains("room-g")
+                    || b.contains("room-h")),
+                "after shrinking to 1, {a} ran alongside {b}"
+            );
+        }
+        assert!(!overlaps.is_empty(), "d, e and f ran to the end together");
     }
 
     #[tokio::test]
