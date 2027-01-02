@@ -1870,6 +1870,9 @@ async fn run_locked(name: &str) -> anyhow::Result<()> {
         kerja_recheck_ms: None,
         offline_since_ms: paused_since.or(last_alive),
         offline_was_pause: paused_since.is_some(),
+        // palm #274: after a pause the agent starts from Turn on; nothing
+        // sent while it was paused runs, not even the last hour.
+        stale_before_ms: paused_since.map(|_| now),
         clock_skew_ms: engine_skew_ms(&secret.url).await,
         answer_since_ms: Some(since),
         answer_since_all_rooms: false,

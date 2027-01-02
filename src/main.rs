@@ -575,6 +575,7 @@ async fn async_main() -> anyhow::Result<()> {
         kerja_recheck_ms: None,
         offline_since_ms: None,
         offline_was_pause: false,
+        stale_before_ms: None,
         clock_skew_ms: 0,
         local: None,
     };

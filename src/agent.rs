@@ -362,6 +362,10 @@ pub struct AgentConfig {
     /// It was paused on purpose (`service stop`) rather than offline, so the
     /// line says "paused".
     pub offline_was_pause: bool,
+    /// After a pause (Unix ms, this computer's clock): every mention before
+    /// the resume is stale, however recent. The agent starts from Turn on
+    /// (palm #274).
+    pub stale_before_ms: Option<u64>,
     /// This computer's clock minus the engine's (ms), so a fast laptop
     /// clock does not make every mention look stale (durian L6).
     pub clock_skew_ms: i64,
@@ -418,6 +422,7 @@ impl Default for AgentConfig {
             kerja_recheck_ms: None,
             offline_since_ms: None,
             offline_was_pause: false,
+            stale_before_ms: None,
             local: None,
             clock_skew_ms: 0,
             harness_auth: Default::default(),
@@ -1971,7 +1976,12 @@ impl Shared {
         let engine_now = (now as i64)
             .saturating_sub(self.config.clock_skew_ms)
             .max(0) as u64;
-        if entry.timestamp_ms.saturating_add(stale) >= engine_now {
+        // After a pause, anything sent before the resume is stale too.
+        let before_resume = self.config.stale_before_ms.is_some_and(|b| {
+            let engine_b = (b as i64).saturating_sub(self.config.clock_skew_ms).max(0) as u64;
+            entry.timestamp_ms < engine_b
+        });
+        if !before_resume && entry.timestamp_ms.saturating_add(stale) >= engine_now {
             return false;
         }
         eprintln!(
@@ -1986,14 +1996,11 @@ impl Shared {
                 .unwrap_or_default();
             self.post_note(
                 room_id,
-                &format!(
-                    "I was {}{since}. Mention me again if this still needs doing.",
-                    if self.config.offline_was_pause {
-                        "paused"
-                    } else {
-                        "offline"
-                    }
-                ),
+                &if self.config.offline_was_pause {
+                    format!("I was paused{since}. Mention me again if you still need this.")
+                } else {
+                    format!("I was offline{since}. Mention me again if this still needs doing.")
+                },
             )
             .await;
         }
@@ -7483,6 +7490,45 @@ mod tests {
         );
         assert!(
             !texts.iter().any(|t| t.starts_with("I was offline")),
+            "{texts:?}"
+        );
+    }
+
+    /// palm #274: after a pause nothing sent before Turn on runs, not even
+    /// a mention from ten minutes ago; the room hears "paused" once.
+    #[tokio::test]
+    async fn after_a_pause_even_a_recent_mention_does_not_run() {
+        let engine = MockEngine::start(MockState::default()).await;
+        let now = now_ms();
+        let config = AgentConfig {
+            owner: Some("owner".into()),
+            stale_after_ms: Some(3600 * 1000),
+            offline_since_ms: Some(now - 2 * 3600 * 1000),
+            offline_was_pause: true,
+            stale_before_ms: Some(now),
+            answer_since_ms: Some(now - 24 * 3600 * 1000),
+            ..AgentConfig::default()
+        };
+        let (agent, fake) = agent(&engine, config).await;
+        agent
+            .shared
+            .ingest(&sse_from(
+                "general",
+                1,
+                "owner",
+                now - 10 * 60 * 1000,
+                "@support-bot during the pause",
+            ))
+            .await
+            .unwrap();
+        posts_reach(&engine, 1).await;
+        assert_eq!(fake.runs.load(Ordering::SeqCst), 0);
+        let texts = posted_texts(&engine);
+        assert!(
+            texts
+                .iter()
+                .any(|t| t.starts_with("I was paused since")
+                    && t.ends_with("if you still need this.")),
             "{texts:?}"
         );
     }
