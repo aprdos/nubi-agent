@@ -387,10 +387,24 @@ fn installed_elsewhere(
     })
 }
 
+/// Labels for an install: each flag given wins; one left out keeps the
+/// value of the previous install of the same agent (`old`).
+fn keep_labels(new: Labels, old: Option<&ServiceConfig>) -> Labels {
+    let Some(old) = old else { return new };
+    Labels {
+        display_name: new.display_name.or_else(|| old.display_name.clone()),
+        space_id: new.space_id.or_else(|| old.space_id.clone()),
+        space_name: new.space_name.or_else(|| old.space_name.clone()),
+    }
+}
+
 /// Whether name `n` is installed: its secret is stored where its
-/// service.json says, or it runs.
+/// service.json says, it runs, or its autostart entry is registered (a
+/// locked Linux keyring reads as "not stored", durian rv-b3 L1).
 fn is_installed(n: &str, cfg: &ServiceConfig) -> bool {
-    keychain::exists(n, cfg.secret_backend) || running_pid(n).is_some()
+    keychain::exists(n, cfg.secret_backend)
+        || running_pid(n).is_some()
+        || autostart::is_registered(n)
 }
 
 async fn install(
@@ -434,6 +448,14 @@ async fn install(
             .await
             .map_err(|e| anyhow::anyhow!("{}", e.message()))?;
     }
+    // A reinstall of the same agent without label flags (desktop flag off,
+    // older app) keeps the labels it had (durian rv-b3 L2)
+    let labels = {
+        let old = ServiceConfig::load(name)
+            .ok()
+            .filter(|c| c.agent_id == agent_id);
+        keep_labels(labels, old.as_ref())
+    };
     let mut cfg = ServiceConfig {
         version: CONFIG_VERSION,
         name: name.to_string(),
@@ -1997,6 +2019,17 @@ pub mod autostart {
         )
     }
 
+    /// Whether an autostart entry this binary writes exists for `name`
+    /// (launchd plist, systemd unit, XDG autostart file). The desktop's
+    /// SMAppService login items live in the app bundle and are not seen
+    /// here; on macOS the keychain answers for those.
+    pub fn is_registered(name: &str) -> bool {
+        [plist_path(name), unit_path(name), xdg_path(name)]
+            .into_iter()
+            .flatten()
+            .any(|p| p.exists())
+    }
+
     /// Register and start; returns which kind.
     pub fn register(cfg: &ServiceConfig) -> anyhow::Result<String> {
         let exe = std::env::current_exe()?;
@@ -2262,6 +2295,35 @@ mod tests {
         assert_eq!(v["display_name"], "Alice");
         assert_eq!(v["space_id"], "acme");
         assert_eq!(v["space_name"], "Acme");
+    }
+
+    /// durian rv-b3 L2: a reinstall without label flags keeps the labels
+    /// of the same agent; a flag given wins.
+    #[test]
+    fn a_reinstall_without_labels_keeps_the_old_ones() {
+        let mut old = cfg(&std::env::temp_dir());
+        old.display_name = Some("Alice".into());
+        old.space_id = Some("acme".into());
+        old.space_name = Some("Acme".into());
+        let none = || Labels {
+            display_name: None,
+            space_id: None,
+            space_name: None,
+        };
+        let kept = keep_labels(none(), Some(&old));
+        assert_eq!(kept.display_name.as_deref(), Some("Alice"));
+        assert_eq!(kept.space_id.as_deref(), Some("acme"));
+        assert_eq!(kept.space_name.as_deref(), Some("Acme"));
+        let given = keep_labels(
+            Labels {
+                display_name: Some("Bob".into()),
+                ..none()
+            },
+            Some(&old),
+        );
+        assert_eq!(given.display_name.as_deref(), Some("Bob"));
+        assert_eq!(given.space_name.as_deref(), Some("Acme"));
+        assert!(keep_labels(none(), None).display_name.is_none());
     }
 
     /// K-MULTILOCAL M3/N4: an agent installed under another name is

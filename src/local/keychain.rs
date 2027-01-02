@@ -351,8 +351,10 @@ fn os_exists(name: &str, backend: Backend) -> bool {
     if backend != Backend::SecretService {
         return false;
     }
-    // `search` lists attributes only; a locked keyring or a missing
-    // secret-tool cannot say: counted as stored.
+    // `search` lists attributes only. A missing secret-tool or a failing
+    // search counts as stored; a locked keyring answers exit 0 with no
+    // output, which reads as not stored (durian rv-b3 L1): callers that
+    // must not miss an installed name also check its autostart entry.
     match super::proc::output_timeout(
         std::process::Command::new("secret-tool")
             .args(["search", "service", SERVICE, "account", name]),
