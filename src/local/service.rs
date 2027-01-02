@@ -1,4 +1,4 @@
-//! `nubi-agent service install|uninstall|status|logs|run|set` and
+//! `nubi-agent service install|uninstall|stop|start|status|logs|run|set` and
 //! `nubi-agent detect` (K-LOCALAGENT P1). The desktop app calls these; a
 //! power user can too. The token only ever comes in on stdin and goes to
 //! the keychain; autostart entries carry `service run --name <name>` only.
@@ -73,6 +73,18 @@ enum Cmd {
     },
     /// Stop, remove autostart, forget the token (revoke it in nubi too)
     Uninstall {
+        #[arg(long)]
+        name: String,
+    },
+    /// Pause: stop the agent on this computer and keep it off (also after
+    /// a restart) until `service start`. Keeps its token, settings and
+    /// autostart entry; the agent stays in nubi
+    Stop {
+        #[arg(long)]
+        name: String,
+    },
+    /// Resume an agent paused with `service stop`: the same agent again
+    Start {
         #[arg(long)]
         name: String,
     },
@@ -175,6 +187,8 @@ pub async fn main(argv: Vec<std::ffi::OsString>) -> i32 {
             .await
         }
         Cmd::Uninstall { name } => uninstall(&name),
+        Cmd::Stop { name } => stop(&name),
+        Cmd::Start { name } => start(&name),
         Cmd::Status { name, harnesses } => {
             print_json(&status(&name, harnesses).await);
             Ok(())
@@ -488,6 +502,8 @@ async fn install(
     };
     store_signed(name, &mut cfg, &mut secret)?;
     cfg.save()?;
+    // A new setup runs: a pause of the old one ends here.
+    clear_paused(name);
     // A service already running under this name keeps its old token and
     // limits otherwise (durian L9). It exits non-zero, so launchd
     // (KeepAlive SuccessfulExit=false) and systemd (on-failure) start the
@@ -526,6 +542,7 @@ fn uninstall(name: &str) -> anyhow::Result<()> {
     let _ = std::fs::remove_file(config::config_path(name));
     let _ = std::fs::remove_file(config::last_alive_path(name));
     let _ = std::fs::remove_dir_all(config::agent_dir(name).join("plugin"));
+    clear_paused(name);
     print_json(&serde_json::json!({
         "ok": true,
         "autostart_removed": removed,
@@ -536,6 +553,90 @@ fn uninstall(name: &str) -> anyhow::Result<()> {
 
 fn pid_path(name: &str) -> PathBuf {
     config::agent_dir(name).join("pid")
+}
+
+/// Written by `service stop`, removed by `service start`, uninstall and a
+/// new install. While it exists `service run` exits 0 at once, so launchd
+/// (KeepAlive SuccessfulExit=false), systemd (on-failure) and a logon task
+/// leave the agent off, also after a restart. Holds the ms it was paused.
+fn paused_path_in(agent_dir: &Path) -> PathBuf {
+    agent_dir.join("paused")
+}
+
+/// When the agent in `agent_dir` was paused (ms); a marker that can't be
+/// parsed still counts as paused (0).
+fn paused_at_in(agent_dir: &Path) -> Option<u64> {
+    let s = std::fs::read_to_string(paused_path_in(agent_dir)).ok()?;
+    Some(s.trim().parse().unwrap_or(0))
+}
+
+fn write_paused_in(agent_dir: &Path, now_ms: u64) -> std::io::Result<()> {
+    // Kept from the first stop: a second stop doesn't move the time.
+    if paused_at_in(agent_dir).is_some() {
+        return Ok(());
+    }
+    std::fs::create_dir_all(agent_dir)?;
+    std::fs::write(paused_path_in(agent_dir), now_ms.to_string())
+}
+
+fn clear_paused_in(agent_dir: &Path) -> bool {
+    std::fs::remove_file(paused_path_in(agent_dir)).is_ok()
+}
+
+fn paused_at(name: &str) -> Option<u64> {
+    paused_at_in(&config::agent_dir(name))
+}
+
+fn clear_paused(name: &str) -> bool {
+    clear_paused_in(&config::agent_dir(name))
+}
+
+/// `service stop`: pause. The marker first, so the service manager (or a
+/// restart) that starts it again finds it and exits 0; then the running
+/// process is stopped like uninstall does, nothing else touched.
+fn stop(name: &str) -> anyhow::Result<()> {
+    check_name(name)?;
+    let _settings = settings_lock(name)?;
+    if ServiceConfig::load(name).is_err() {
+        anyhow::bail!("not_installed: {name} is not set up on this computer");
+    }
+    write_paused_in(&config::agent_dir(name), now_ms())?;
+    let was_running = stop_running(name, false);
+    // Windows has no pid check (stop_running is unix only): end the task.
+    #[cfg(windows)]
+    let was_running = autostart::end_task(name) || was_running;
+    print_json(&serde_json::json!({
+        "ok": true,
+        "name": name,
+        "state": "paused",
+        "was_running": was_running,
+        "paused_at_ms": paused_at(name),
+    }));
+    Ok(())
+}
+
+/// `service start`: resume a pause. Removes the marker and asks whatever
+/// registered the agent to start it (the desktop's SMAppService job is
+/// loaded under the same label, so kickstart finds it too).
+fn start(name: &str) -> anyhow::Result<()> {
+    check_name(name)?;
+    let _settings = settings_lock(name)?;
+    if ServiceConfig::load(name).is_err() {
+        anyhow::bail!("not_installed: {name} is not set up on this computer");
+    }
+    let was_paused = clear_paused(name);
+    let started = if running_pid(name).is_some() {
+        "already_running".to_string()
+    } else {
+        autostart::start(name)?
+    };
+    print_json(&serde_json::json!({
+        "ok": true,
+        "name": name,
+        "was_paused": was_paused,
+        "started": started,
+    }));
+    Ok(())
 }
 
 /// The binary the running service was started from, written by it next to
@@ -789,15 +890,13 @@ pub async fn status(name: &str, with_harnesses: bool) -> serde_json::Value {
     let running_exe = std::fs::read_to_string(exe_path(name))
         .ok()
         .filter(|_| running);
-    let state = if !harness_found || !integrity_ok || secret.is_err() || running_error.is_some() {
-        "error"
-    } else if stopped_reason.is_some() {
-        "stopped_error"
-    } else if running {
-        "running"
-    } else {
-        "stopped"
-    };
+    let paused_at_ms = paused_at(name);
+    let state = service_state(
+        !harness_found || !integrity_ok || secret.is_err() || running_error.is_some(),
+        paused_at_ms.is_some(),
+        stopped_reason.is_some(),
+        running,
+    );
     let mut v = serde_json::json!({
         "name": name,
         "state": state,
@@ -813,6 +912,7 @@ pub async fn status(name: &str, with_harnesses: bool) -> serde_json::Value {
         "secret_warning": (cfg.secret_backend == Backend::File)
             .then_some("token kept in a plaintext 0600 file, not the OS keychain"),
         "stopped_reason": stopped_reason,
+        "paused_at_ms": paused_at_ms,
         "integrity_ok": integrity_ok,
         "max_tier": max,
         "remote_tier": remote_tier,
@@ -840,6 +940,24 @@ pub async fn status(name: &str, with_harnesses: bool) -> serde_json::Value {
     v
 }
 
+/// `service status`'s state. Paused (and no longer running) wins: the agent
+/// was turned off on purpose, whatever its settings would say when it runs;
+/// the error fields are still in the status. Still running with the marker
+/// = a stop in progress, so "running".
+fn service_state(error: bool, paused: bool, stopped_error: bool, running: bool) -> &'static str {
+    if paused && !running {
+        "paused"
+    } else if error {
+        "error"
+    } else if stopped_error {
+        "stopped_error"
+    } else if running {
+        "running"
+    } else {
+        "stopped"
+    }
+}
+
 /// Status of a name with no service.json. It still carries the label keys
 /// (null), so the desktop can tell a binary that takes `--display-name` etc.
 /// from an older one before anything is installed (durian rv-b4 N1).
@@ -847,6 +965,7 @@ fn not_installed(name: &str) -> serde_json::Value {
     serde_json::json!({
         "name": name,
         "state": "not_installed",
+        "paused_at_ms": null,
         "display_name": null,
         "space_id": null,
         "space_name": null,
@@ -1498,6 +1617,12 @@ pub fn is_token_refusal(e: &anyhow::Error) -> bool {
 async fn run(name: &str) -> anyhow::Result<()> {
     check_name(name)?;
     log_to_file(name);
+    // Paused: exit 0 before the keychain is read (no Touch ID prompt at
+    // login), so the service manager leaves it off.
+    if paused_at(name).is_some() {
+        eprintln!("[nubi-agent] {name} is paused (service start resumes it); this one exits");
+        return Ok(());
+    }
     let Some(_lock) = single_instance(name)? else {
         eprintln!("[nubi-agent] {name} is already running here; this one exits");
         return Ok(());
@@ -2103,6 +2228,85 @@ pub mod autostart {
         Ok("xdg_autostart".into())
     }
 
+    /// `launchctl` domain of this user's GUI session.
+    fn gui_domain() -> String {
+        let uid = std::env::var("UID")
+            .ok()
+            .or_else(|| {
+                super::super::proc::output_timeout(
+                    std::process::Command::new("id").arg("-u"),
+                    None,
+                    super::super::proc::HELPER_TIMEOUT,
+                )
+                .ok()
+                .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+            })
+            .unwrap_or_default();
+        format!("gui/{uid}")
+    }
+
+    /// `launchctl kickstart` of a loaded job (launchd or SMAppService).
+    pub fn kickstart_args(domain: &str, name: &str) -> Vec<String> {
+        vec!["kickstart".into(), format!("{domain}/{}", label(name))]
+    }
+
+    pub fn systemd_start_args(name: &str) -> Vec<String> {
+        vec![
+            "--user".into(),
+            "start".into(),
+            format!("nubi-agent-{name}.service"),
+        ]
+    }
+
+    pub fn schtasks_run_args(name: &str) -> Vec<String> {
+        vec!["/Run".into(), "/TN".into(), format!("nubi-agent-{name}")]
+    }
+
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn schtasks_end_args(name: &str) -> Vec<String> {
+        vec!["/End".into(), "/TN".into(), format!("nubi-agent-{name}")]
+    }
+
+    fn run_args(cmd: &str, args: &[String]) -> anyhow::Result<()> {
+        let a: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
+        run_cmd(cmd, &a)
+    }
+
+    /// Windows: end the logon task's running instance (pause).
+    #[cfg(windows)]
+    pub fn end_task(name: &str) -> bool {
+        run_args("schtasks", &schtasks_end_args(name)).is_ok()
+    }
+
+    /// Start an installed agent again (resume); returns how. macOS: kickstart
+    /// the loaded job, else load our own plist; with neither (the desktop's
+    /// SMAppService job not registered) `not_loaded`, for the app to
+    /// register it again.
+    pub fn start(name: &str) -> anyhow::Result<String> {
+        if cfg!(target_os = "macos") {
+            let domain = gui_domain();
+            if run_args("launchctl", &kickstart_args(&domain, name)).is_ok() {
+                return Ok("launchd".into());
+            }
+            if let Some(p) = plist_path(name).filter(|p| p.exists()) {
+                run_cmd("launchctl", &["bootstrap", &domain, &p.to_string_lossy()])?;
+                return Ok("launchd".into());
+            }
+            anyhow::bail!("not_loaded: no launchd job for {name}; register it again");
+        }
+        if cfg!(windows) {
+            run_args("schtasks", &schtasks_run_args(name))?;
+            return Ok("task_scheduler".into());
+        }
+        if unit_path(name).is_some_and(|p| p.exists()) {
+            run_args("systemctl", &systemd_start_args(name))?;
+            return Ok("systemd".into());
+        }
+        // xdg autostart or nothing registered: nothing supervises it.
+        super::spawn_detached(name)?;
+        Ok("detached".into())
+    }
+
     /// Registered through xdg autostart only: nothing restarts a stopped
     /// service but us.
     pub fn xdg_only(name: &str) -> bool {
@@ -2287,6 +2491,76 @@ mod tests {
         let shown = p.trim_end_matches(" (nubi-3)").trim_matches('"');
         assert_eq!(shown.chars().count(), PROMPT_NAME_MAX, "{shown}");
         assert!(shown.starts_with("line one line 'two' and"), "{shown}");
+    }
+
+    /// Pause: the marker holds the first stop's time, survives a second
+    /// stop and goes on start/uninstall/install (all through clear_paused).
+    #[test]
+    fn the_pause_marker_is_written_once_and_cleared() {
+        let dir = std::env::temp_dir().join(format!("nubi-pause-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(paused_at_in(&dir), None);
+        assert!(!clear_paused_in(&dir));
+        write_paused_in(&dir, 1_000).unwrap();
+        assert_eq!(paused_at_in(&dir), Some(1_000));
+        write_paused_in(&dir, 2_000).unwrap();
+        assert_eq!(
+            paused_at_in(&dir),
+            Some(1_000),
+            "second stop keeps the time"
+        );
+        // A marker that can't be parsed still pauses.
+        std::fs::write(paused_path_in(&dir), "garbage").unwrap();
+        assert_eq!(paused_at_in(&dir), Some(0));
+        assert!(clear_paused_in(&dir));
+        assert_eq!(paused_at_in(&dir), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn paused_is_its_own_state_not_stopped() {
+        // (error, paused, stopped_error, running)
+        assert_eq!(service_state(false, true, false, false), "paused");
+        assert_eq!(service_state(true, true, true, false), "paused");
+        assert_eq!(service_state(false, true, false, true), "running");
+        assert_eq!(service_state(true, true, false, true), "error");
+        assert_eq!(service_state(false, false, false, false), "stopped");
+        assert_eq!(service_state(false, false, true, false), "stopped_error");
+        assert_eq!(service_state(false, false, false, true), "running");
+        assert_eq!(service_state(true, false, false, false), "error");
+        let v = not_installed("nubi-2");
+        assert!(v.get("paused_at_ms").is_some_and(|x| x.is_null()), "{v}");
+    }
+
+    #[test]
+    fn start_and_stop_address_the_same_job_as_install() {
+        assert_eq!(
+            kickstart_args("gui/501", "nubi-2"),
+            ["kickstart", "gui/501/chat.nubi.agent.nubi-2"]
+        );
+        assert_eq!(
+            systemd_start_args("nubi-2"),
+            ["--user", "start", "nubi-agent-nubi-2.service"]
+        );
+        assert_eq!(
+            schtasks_run_args("nubi-2"),
+            ["/Run", "/TN", "nubi-agent-nubi-2"]
+        );
+        assert_eq!(
+            schtasks_end_args("nubi-2"),
+            ["/End", "/TN", "nubi-agent-nubi-2"]
+        );
+        let create = schtasks_args("nubi-2", Path::new("C:\\n.exe"));
+        assert!(create.contains(&"nubi-agent-nubi-2".to_string()));
+    }
+
+    #[test]
+    fn stop_and_start_parse_as_subcommands() {
+        let a = ServiceArgs::try_parse_from(["s", "stop", "--name", "nubi-2"]).unwrap();
+        assert!(matches!(a.cmd, Cmd::Stop { name } if name == "nubi-2"));
+        let a = ServiceArgs::try_parse_from(["s", "start", "--name", "nubi-2"]).unwrap();
+        assert!(matches!(a.cmd, Cmd::Start { name } if name == "nubi-2"));
+        assert!(ServiceArgs::try_parse_from(["s", "stop"]).is_err());
     }
 
     /// durian rv-b4 N1: an empty slot's status has the label keys too.
