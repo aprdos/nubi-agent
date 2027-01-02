@@ -747,7 +747,7 @@ fn pid_alive(pid: u32) -> bool {
 pub async fn status(name: &str, with_harnesses: bool) -> serde_json::Value {
     let cfg = match ServiceConfig::load(name) {
         Ok(c) => c,
-        Err(_) => return serde_json::json!({ "name": name, "state": "not_installed" }),
+        Err(_) => return not_installed(name),
     };
     let running = running_pid(name).is_some();
     let harness_found = super::detect::which(
@@ -842,6 +842,19 @@ pub async fn status(name: &str, with_harnesses: bool) -> serde_json::Value {
 
 /// Always present in `service status` (null when unset): labels for the
 /// desktop's list of this computer's agents across spaces (K-MULTILOCAL B3).
+/// Status of a name with no service.json. It still carries the label keys
+/// (null), so the desktop can tell a binary that takes `--display-name` etc.
+/// from an older one before anything is installed (durian rv-b4 N1).
+fn not_installed(name: &str) -> serde_json::Value {
+    serde_json::json!({
+        "name": name,
+        "state": "not_installed",
+        "display_name": null,
+        "space_id": null,
+        "space_name": null,
+    })
+}
+
 fn put_labels(v: &mut serde_json::Value, cfg: &ServiceConfig) {
     if let Some(o) = v.as_object_mut() {
         o.insert("display_name".into(), serde_json::json!(cfg.display_name));
@@ -2274,6 +2287,17 @@ mod tests {
         let shown = p.trim_end_matches(" (nubi-3)").trim_matches('"');
         assert_eq!(shown.chars().count(), PROMPT_NAME_MAX, "{shown}");
         assert!(shown.starts_with("line one line 'two' and"), "{shown}");
+    }
+
+    /// durian rv-b4 N1: an empty slot's status has the label keys too.
+    #[test]
+    fn an_empty_name_still_shows_the_label_keys() {
+        let v = not_installed("nubi-2");
+        assert_eq!(v["name"], "nubi-2");
+        assert_eq!(v["state"], "not_installed");
+        for k in ["display_name", "space_id", "space_name"] {
+            assert!(v.get(k).is_some_and(|x| x.is_null()), "{k}: {v}");
+        }
     }
 
     #[test]
